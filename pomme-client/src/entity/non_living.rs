@@ -102,10 +102,17 @@ pub fn is_non_living(kind: EntityKind) -> bool {
                 | EntityKind::EndCrystal
                 | EntityKind::Interaction
                 | EntityKind::Cushion
+                | EntityKind::LeashKnot
+                | EntityKind::LightningBolt
         )
         || super::display::is_display(kind)
 }
 
+/// `LightningBolt.START_LIFE`.
+const LIGHTNING_START_LIFE: i32 = 2;
+/// `LeashFenceKnotEntity.OFFSET_Y`: how far above its block's bottom a knot
+/// sits.
+const KNOT_OFFSET_Y: f64 = 0.375;
 /// `AbstractArrow.SHAKE_TIME`.
 const SHAKE_TIME: i32 = 7;
 /// `AbstractArrow.ID_FLAGS`' crit and no-physics bits.
@@ -210,6 +217,28 @@ pub struct NonLivingEntity {
     interaction_resized: bool,
     /// `Cushion.DATA_COLOR`: a `DyeColor` id.
     pub color: u8,
+    /// `Entity.DATA_SILENT`.
+    silent: bool,
+    pub lightning: Option<LightningState>,
+}
+
+/// What `LightningBolt` keeps on the client: its `life`, the `flashes` it
+/// has left and the `seed` its shape is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightningState {
+    life: i32,
+    flashes: i32,
+    pub seed: i64,
+}
+
+impl LightningState {
+    fn new() -> Self {
+        Self {
+            life: LIGHTNING_START_LIFE,
+            flashes: fastrand::i32(1..=3),
+            seed: fastrand::i64(..),
+        }
+    }
 }
 
 impl NonLivingEntity {
@@ -279,6 +308,8 @@ impl NonLivingEntity {
             interaction_response: false,
             interaction_resized: false,
             color: 0,
+            silent: false,
+            lightning: (kind == EntityKind::LightningBolt).then(LightningState::new),
         }
     }
 
@@ -332,7 +363,11 @@ impl NonLivingEntity {
     /// `HangingEntity.recalculateBoundingBox`: the entity sits at the centre
     /// of the box `calculateBoundingBox` gives for its block and facing.
     fn recalculate_bounding_box(&mut self) {
-        if let Some(aabb) = self.bounding_box() {
+        if self.is_leash_knot() {
+            // `LeashFenceKnotEntity.recalculateBoundingBox`.
+            self.position = Position::from(knot_position(self.block_pos));
+            self.prev_position = self.position;
+        } else if let Some(aabb) = self.bounding_box() {
             let center = aabb.center();
             self.position = Position::from(center);
             self.prev_position = self.position;
@@ -346,6 +381,9 @@ impl NonLivingEntity {
 
     /// `Painting.calculateBoundingBox` and `ItemFrame.createBoundingBox`.
     pub fn bounding_box(&self) -> Option<Aabb> {
+        if self.is_leash_knot() {
+            return Some(EntityDimensions::of(self.kind).make_bounding_box(*self.position));
+        }
         let direction = self.direction;
         let center = self.block_pos.center() - direction.step() * 0.46875;
         let (center, width, height) = match self.kind {
@@ -402,6 +440,16 @@ impl NonLivingEntity {
         self.kind == EntityKind::Painting || is_item_frame(self.kind)
     }
 
+    pub fn is_leash_knot(&self) -> bool {
+        self.kind == EntityKind::LeashKnot
+    }
+
+    /// A `BlockAttachedEntity` whose `setPos` re-derives its position from
+    /// the block the point is in.
+    pub fn is_block_anchored(&self) -> bool {
+        self.is_hanging() || self.is_leash_knot()
+    }
+
     /// `AbstractArrow.setInGround`: the client's own `set`, which fires
     /// `onSyncedDataUpdated` only for a change.
     fn set_in_ground(&mut self, in_ground: bool) {
@@ -422,7 +470,7 @@ impl NonLivingEntity {
     /// `Entity.isPickable`: `BlockAttachedEntity`, `EndCrystal`,
     /// `Interaction`, and `Projectile` for a `#redirectable_projectile`.
     pub fn is_pickable(&self) -> bool {
-        self.is_hanging()
+        self.is_block_anchored()
             || self.picks_by_its_box()
             || tags::entities::REDIRECTABLE_PROJECTILE.contains(&self.kind)
     }
@@ -446,7 +494,7 @@ impl NonLivingEntity {
     /// The box a pick ray tests: the bounding box grown by `getPickRadius`,
     /// 1 for a pickable projectile.
     pub fn pick_box(&self) -> Option<Aabb> {
-        if self.is_hanging() {
+        if self.is_block_anchored() {
             self.bounding_box()
         } else if self.picks_by_its_box() {
             Some(self.dimensions_box(*self.position))
@@ -488,7 +536,7 @@ impl NonLivingEntity {
     /// `may_snap` for a position sync or teleport, which snap a jump over 64
     /// blocks where a move packet always eases.
     fn set_position(&mut self, position: Position, may_snap: bool) {
-        if self.is_hanging() {
+        if self.is_block_anchored() {
             self.block_pos = BlockPos::containing(*position);
             self.recalculate_bounding_box();
         } else if self.snaps_moves()
@@ -611,6 +659,11 @@ pub struct NonLivingStore {
     /// Where lit TNT asked for a `SMOKE` particle this tick, until
     /// [`Self::take_smoke`] drains them.
     smoke: Vec<DVec3>,
+    /// Where lightning struck this tick, for its thunder and impact sounds,
+    /// until [`Self::take_strikes`] drains them.
+    strikes: Vec<Position>,
+    /// A bolt flashed the sky this tick, until [`Self::take_sky_flash`].
+    sky_flash: bool,
 }
 
 impl NonLivingStore {
@@ -633,6 +686,17 @@ impl NonLivingStore {
     /// The `SMOKE` particles lit TNT asked for since the last call.
     pub fn take_smoke(&mut self) -> Vec<DVec3> {
         std::mem::take(&mut self.smoke)
+    }
+
+    /// The strikes whose sounds `LightningBolt.tick` plays since the last
+    /// call.
+    pub fn take_strikes(&mut self) -> Vec<Position> {
+        std::mem::take(&mut self.strikes)
+    }
+
+    /// Whether a bolt's `setSkyFlashTime(2)` ran since the last call.
+    pub fn take_sky_flash(&mut self) -> bool {
+        std::mem::take(&mut self.sky_flash)
     }
 
     pub fn get(&self, id: i32) -> Option<&NonLivingEntity> {
@@ -661,6 +725,9 @@ impl NonLivingStore {
         if entity.is_hanging() {
             entity.block_pos = BlockPos::containing(*position);
             entity.set_direction(Direction::from_3d(data));
+        } else if entity.is_leash_knot() {
+            entity.block_pos = BlockPos::containing(*position);
+            entity.recalculate_bounding_box();
         } else if kind == EntityKind::FallingBlock {
             // `FallingBlockEntity.recreateFromPacket`.
             entity.block_state = Some(data as u32);
@@ -678,7 +745,7 @@ impl NonLivingStore {
     /// which the caller passes only if that entity is loaded.
     pub fn set_owner(&mut self, id: i32, owner: i32) {
         if let Some(e) = self.entities.get_mut(&id)
-            && !e.is_hanging()
+            && !e.is_block_anchored()
             && e.kind != EntityKind::ExperienceOrb
         {
             e.owner = Some(owner);
@@ -779,6 +846,7 @@ impl NonLivingStore {
         };
         match (index, value) {
             (0, MetaValue::Byte(flags)) => e.shared_flags = flags,
+            (4, MetaValue::Bool(silent)) => e.silent = silent,
             (5, MetaValue::Bool(no_gravity)) => e.no_gravity = no_gravity,
             // `HangingEntity.DATA_DIRECTION`.
             (8, MetaValue::Direction(direction)) if e.is_hanging() => {
@@ -921,6 +989,7 @@ impl NonLivingStore {
     pub fn tick(&mut self, world: &TickWorld<'_>) -> Vec<i32> {
         let mut discarded = Vec::new();
         let smoke = &mut self.smoke;
+        let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
         self.entities.retain(|&id, e| {
             // Entities outside loaded chunks don't tick.
             if !super::chunk_loaded(world.chunks, *e.position) {
@@ -956,6 +1025,7 @@ impl NonLivingStore {
                     e.crystal_time += 1;
                     true
                 }
+                EntityKind::LightningBolt => tick_lightning(e, strikes, sky_flash),
                 _ if let Some(display) = &mut e.display => {
                     display.tick(e.tick_count);
                     true
@@ -1523,6 +1593,43 @@ fn tick_tnt(e: &mut NonLivingEntity, world: &TickWorld<'_>, smoke: &mut Vec<DVec
     true
 }
 
+/// `LeashFenceKnotEntity.recalculateBoundingBox`'s position for a knot on
+/// `block`: the middle of it, `KNOT_OFFSET_Y` up.
+fn knot_position(block: BlockPos) -> DVec3 {
+    block.corner() + DVec3::new(0.5, KNOT_OFFSET_Y, 0.5)
+}
+
+/// `LightningBolt.tick` as the client runs it: the sounds of the first tick
+/// pushed to `strikes`, a new `seed` for each flash it has left, and the
+/// sky flashing while it lives. False once its last flash has faded.
+fn tick_lightning(
+    e: &mut NonLivingEntity,
+    strikes: &mut Vec<Position>,
+    sky_flash: &mut bool,
+) -> bool {
+    let Some(bolt) = &mut e.lightning else {
+        return true;
+    };
+    if bolt.life == LIGHTNING_START_LIFE && !e.silent {
+        strikes.push(e.position);
+    }
+    bolt.life -= 1;
+    if bolt.life < 0 {
+        if bolt.flashes == 0 {
+            return false;
+        }
+        if bolt.life < -fastrand::i32(0..10) {
+            bolt.flashes -= 1;
+            bolt.life = 1;
+            bolt.seed = fastrand::i64(..);
+        }
+    }
+    if bolt.life >= 0 {
+        *sky_flash = true;
+    }
+    true
+}
+
 /// `ExperienceOrb.tick` as the client runs it: merging, unsticking and
 /// pickup are server-side.
 fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
@@ -1588,6 +1695,56 @@ fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leash_knot_sits_on_its_block_at_its_offset() {
+        let mut store = spawn(EntityKind::LeashKnot, DVec3::new(3.0, 64.0, -2.0), 0);
+        let knot = store.get(1).unwrap();
+        assert_eq!(*knot.position, DVec3::new(3.5, 64.375, -1.5));
+        let aabb = knot.bounding_box().unwrap();
+        assert_eq!(aabb.min, DVec3::new(3.5 - 0.1875, 64.375, -1.5 - 0.1875));
+        assert_eq!(aabb.max, DVec3::new(3.5 + 0.1875, 64.875, -1.5 + 0.1875));
+        assert!(knot.is_pickable());
+        let pick = knot.pick_box().unwrap();
+        assert_eq!((pick.min, pick.max), (aabb.min, aabb.max));
+        store.teleport(1, Position::from(DVec3::new(5.0, 70.0, 5.0)), None);
+        assert_eq!(
+            *store.get(1).unwrap().position,
+            DVec3::new(5.5, 70.375, 5.5)
+        );
+    }
+
+    /// The first tick makes the thunder, every tick it lives flashes the sky,
+    /// and it is discarded once its flashes are spent.
+    #[test]
+    fn lightning_thunders_once_flashes_the_sky_and_fades() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::LightningBolt, DVec3::new(0.5, 64.0, 0.5), 0);
+        assert!(store.tick(&world).is_empty());
+        assert_eq!(store.take_strikes().len(), 1);
+        assert!(store.take_sky_flash());
+        assert!(store.tick(&world).is_empty());
+        assert!(store.take_strikes().is_empty());
+        assert!(store.take_sky_flash());
+        let mut ticks = 2;
+        while store.contains(1) {
+            store.tick(&world);
+            ticks += 1;
+            assert!(ticks < 200, "the bolt never faded");
+        }
+    }
+
+    #[test]
+    fn a_silent_bolt_makes_no_thunder() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::LightningBolt, DVec3::new(0.5, 64.0, 0.5), 0);
+        store.apply_entity_data(1, 4, MetaValue::Bool(true));
+        store.tick(&world);
+        assert!(store.take_strikes().is_empty());
+        assert!(store.take_sky_flash());
+    }
 
     #[test]
     fn lit_tnt_falls_with_drag_and_settles_on_the_ground() {
