@@ -3562,6 +3562,7 @@ pub fn is_living_mob(kind: &EntityKind) -> bool {
                 | EntityKind::Silverfish
                 | EntityKind::Ravager
                 | EntityKind::Endermite
+                | EntityKind::Tadpole
                 | EntityKind::Vex
                 | EntityKind::Villager
                 | EntityKind::Enderman
@@ -4338,6 +4339,15 @@ mod tests {
         let happy = &store.living[&2];
         assert!(happy.is_baby && happy.is_leash_holder);
         assert_eq!(living_entity_dimensions(happy).width, 4.0 * 0.2375);
+    }
+
+    /// `Tadpole.AGE_LOCKED` (17), past `AbstractFish.FROM_BUCKET`.
+    #[test]
+    fn a_tadpole_locks_its_age_at_index_17() {
+        let mut store = EntityStore::new();
+        spawn(&mut store, 1, EntityKind::Tadpole, Position::default());
+        store.apply_entity_data(1, 17, MetaValue::Bool(true));
+        assert!(store.living[&1].age_locked);
     }
 
     /// `Vex.DATA_FLAGS_ID` (16): bit 1 is `isCharging`, which picks its
