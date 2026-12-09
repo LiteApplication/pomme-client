@@ -1,7 +1,8 @@
-//! Arrows and the thrown trident (`ArrowModel`, `TridentModel`) and wither
-//! skulls (`SkullModel`). None of their renderers flips the model (each
-//! submits it straight after its own rotations), so they bake in vanilla's
-//! literal y-up space.
+//! Arrows and the thrown trident (`ArrowModel`, `TridentModel`), wither
+//! skulls (`SkullModel`) and llama spit (`LlamaSpitModel`). None of their
+//! renderers flips the model (each submits it straight after its own
+//! rotations), so they bake in vanilla's literal y-up space. Evoker fangs
+//! (`EvokerFangsModel`) flip it like a mob's.
 
 use std::f32::consts::{FRAC_PI_4, PI};
 
@@ -129,6 +130,97 @@ pub fn wither_skull_body_transform(y_rot_deg: f32, x_rot_deg: f32) -> Mat4 {
         * Mat4::from_rotation_x(x_rot_deg.to_radians())
 }
 
+/// `LlamaSpitRenderer.submit`'s lift.
+const LLAMA_SPIT_LIFT: f32 = 0.15;
+
+/// Vanilla `LlamaSpitModel.createBodyLayer`, 64x32: seven 2-texel cubes
+/// round a centre one.
+pub fn bake_llama_spit_model() -> BakedEntityModel {
+    let cube = |x, y, z| vbox((0, 0), (x, y, z), (2.0, 2.0, 2.0));
+    bake_model_y_up(
+        vec![vpart(
+            "main",
+            None,
+            Vec3::ZERO,
+            vec![
+                cube(-4.0, 0.0, 0.0),
+                cube(0.0, -4.0, 0.0),
+                cube(0.0, 0.0, -4.0),
+                cube(0.0, 0.0, 0.0),
+                cube(2.0, 0.0, 0.0),
+                cube(0.0, 2.0, 0.0),
+                cube(0.0, 0.0, 2.0),
+            ],
+        )],
+        64,
+        32,
+    )
+}
+
+/// Vanilla `EvokerFangsModel.createBodyLayer`, 64x32, under a cubeless
+/// root.
+pub fn bake_evoker_fangs_model() -> BakedEntityModel {
+    let jaw = || vec![vbox((40, 0), (0.0, 0.0, 0.0), (4.0, 14.0, 8.0))];
+    bake_model(
+        vec![
+            vpart("root", None, Vec3::ZERO, vec![]),
+            vpart(
+                "base",
+                Some(0),
+                Vec3::new(-5.0, 24.0, -5.0),
+                vec![vbox((0, 0), (0.0, 0.0, 0.0), (10.0, 12.0, 10.0))],
+            ),
+            rotated(
+                vpart("upper_jaw", Some(1), Vec3::new(6.5, 0.0, 1.0), jaw()),
+                Vec3::new(0.0, 0.0, 2.042_035),
+            ),
+            rotated(
+                vpart("lower_jaw", Some(1), Vec3::new(3.5, 0.0, 9.0), jaw()),
+                Vec3::new(0.0, PI, 4.241_150_4),
+            ),
+        ],
+        64,
+        32,
+    )
+}
+
+/// `LlamaSpitRenderer.submit`: lifted, then turned by the pitch about z
+/// (the yaw is the entity matrix's).
+pub fn llama_spit_body_transform(x_rot_deg: f32) -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, LLAMA_SPIT_LIFT, 0.0))
+        * Mat4::from_rotation_z(x_rot_deg.to_radians())
+}
+
+/// Vanilla `EvokerFangsModel.setupAnim`: the jaws snap shut, the base rises
+/// and the whole model shrinks away over the last tenth.
+pub fn compute_evoker_fangs_anim(model: &BakedEntityModel, bite_progress: f32) -> PartAnim {
+    let mut anim = PartAnim::default();
+    let open = 1.0 - (bite_progress * 2.0).min(1.0).powi(3);
+    let jaw_close = open * FANGS_JAW_CLOSE * PI;
+    for (name, z) in [("upper_jaw", PI - jaw_close), ("lower_jaw", PI + jaw_close)] {
+        if let Some(i) = find_part(&model.parts, name) {
+            let rest = model.parts[i].default_rotation;
+            anim.rotation.push((i, Vec3::new(rest.x, rest.y, z)));
+        }
+    }
+    if let Some(i) = find_part(&model.parts, "base") {
+        let rise = (bite_progress + mth_sin(bite_progress * 2.7)) * FANGS_RISE;
+        anim.translation.push((i, Vec3::new(0.0, -rise, 0.0)));
+    }
+    let mut pre_scale = 1.0;
+    if bite_progress > FANGS_SHRINK_FROM {
+        pre_scale *= (1.0 - bite_progress) / (1.0 - FANGS_SHRINK_FROM);
+    }
+    if let Some(i) = find_part(&model.parts, "root") {
+        anim.translation.push((
+            i,
+            Vec3::new(0.0, FANGS_ROOT_Y - FANGS_ROOT_DROP * pre_scale, 0.0),
+        ));
+        anim.scale.push((i, Vec3::splat(pre_scale)));
+    }
+    anim
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +249,43 @@ mod tests {
             turned
                 .transform_vector3(Vec3::Z)
                 .abs_diff_eq(-Vec3::X, 1e-6)
+        );
+    }
+
+    #[test]
+    fn llama_spit_is_seven_cubes() {
+        let model = bake_llama_spit_model();
+        let (_, count) = model.part_ranges[0];
+        assert!(count > 0 && count % 7 == 0);
+    }
+
+    #[test]
+    fn llama_spit_lifts_then_pitches() {
+        let m = llama_spit_body_transform(0.0);
+        assert!(
+            m.transform_point3(Vec3::ZERO)
+                .abs_diff_eq(Vec3::new(0.0, 0.15, 0.0), 1e-6)
+        );
+    }
+
+    /// The jaws start open, close over the first half, and the fangs shrink
+    /// to nothing at the end.
+    #[test]
+    fn fangs_snap_shut_and_shrink_away() {
+        let model = bake_evoker_fangs_model();
+        let jaw_z = |anim: &PartAnim, name| anim.rotation_of(&model, name).z;
+        let start = compute_evoker_fangs_anim(&model, 0.0);
+        assert!((jaw_z(&start, "upper_jaw") - 2.042_035).abs() < 1e-5);
+        assert!((jaw_z(&start, "lower_jaw") - 4.241_150_4).abs() < 1e-5);
+        let shut = compute_evoker_fangs_anim(&model, 0.5);
+        assert!((jaw_z(&shut, "upper_jaw") - PI).abs() < 1e-5);
+        assert!((jaw_z(&shut, "lower_jaw") - PI).abs() < 1e-5);
+        let end = compute_evoker_fangs_anim(&model, 1.0);
+        assert_eq!(end.scale, vec![(0, Vec3::ZERO)]);
+        assert_eq!(start.scale, vec![(0, Vec3::ONE)]);
+        assert_eq!(
+            start.translation_of(&model, "root"),
+            Vec3::new(0.0, 4.0, 0.0)
         );
     }
 
