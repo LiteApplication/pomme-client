@@ -32,8 +32,6 @@ use crate::entity::{
 };
 use crate::net::connection::ConnectionHandle;
 use crate::net::user_properties;
-use crate::particle::ServerParticleKind;
-use crate::net::item_codec::SessionNames;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, play_block_sound, send_use_swing,
 };
