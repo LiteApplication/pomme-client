@@ -3390,8 +3390,8 @@ fn run_ticks(
             game.particle_store.add_server_particle(
                 particle.kind,
                 false,
-                pos,
-                glam::DVec3::ZERO,
+                particle.pos,
+                particle.velocity,
                 camera_pos,
             );
         }
@@ -3413,16 +3413,6 @@ fn run_ticks(
         }
         if game.non_living_store.take_sky_flash() {
             game.sky_flash_time = SKY_FLASH_TIME;
-        }
-        // `ShulkerBullet.tick`'s `END_ROD`.
-        for pos in game.non_living_store.take_end_rod() {
-            game.particle_store.add_server_particle(
-                ServerParticleKind::EndRod,
-                false,
-                pos,
-                glam::DVec3::ZERO,
-                camera_pos,
-            );
         }
         // `ClientLevel.tick`'s explosion tracker, after the entities.
         game.particle_store.tick_explosions(
@@ -6627,6 +6617,9 @@ mod dropped_item_tests {
 
 /// `LightningBolt.tick`'s `setSkyFlashTime` argument.
 const SKY_FLASH_TIME: i32 = 2;
+/// `BlockEntityRenderer.getViewDistance`'s default.
+const BLOCK_ENTITY_VIEW_DISTANCE: f64 = 64.0;
+
 /// A dropped item, which no living entity holds.
 const DROPPED_ITEM: ItemContext = ItemContext::new(DisplayContext::Ground, None);
 

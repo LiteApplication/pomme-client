@@ -272,6 +272,17 @@ fn push_entity(
             light: light(),
             ..Default::default()
         }),
+        // `LeashKnotRenderer`: no shadow.
+        EntityKind::LeashKnot => out.entities.push(EntityRenderInfo {
+            position: (*position).into(),
+            entity_kind: e.kind,
+            // `entity_matrix` turns by 180 minus this: no turn.
+            body_y_rot_deg: 180.0,
+            body_transform: Some(leash_knot_body_transform()),
+            outline_color: outline,
+            light: light(),
+            ..Default::default()
+        }),
         EntityKind::LightningBolt => {
             if let Some(bolt) = &e.lightning {
                 lightning::push(&mut out.quads, relative, bolt.seed);

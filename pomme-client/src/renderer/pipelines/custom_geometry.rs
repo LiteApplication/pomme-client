@@ -41,6 +41,8 @@ pub enum CustomTexture {
     EndCrystalBeam,
     /// `GuardianRenderer.GUARDIAN_BEAM_LOCATION`.
     GuardianBeam,
+    /// A white texel, for the lead, which `rendertype_leash` draws untextured.
+    White,
     /// Geometry with no texture, drawn with the missing one bound.
     Untextured,
 }

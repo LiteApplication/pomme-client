@@ -123,14 +123,23 @@ pub fn is_non_living(kind: EntityKind) -> bool {
                 | EntityKind::EndCrystal
                 | EntityKind::Interaction
                 | EntityKind::Cushion
-                | EntityKind::LightningBolt
                 | EntityKind::ShulkerBullet
                 | EntityKind::LeashKnot
+                | EntityKind::LightningBolt
         )
         || is_minecart(kind)
         || super::display::is_display(kind)
 }
 
+/// `MinecartFurnace.tick`'s `LARGE_SMOKE` height.
+const FURNACE_SMOKE_HEIGHT: f64 = 0.8;
+/// `MinecartTNT.tick`'s `SMOKE` height.
+const TNT_SMOKE_HEIGHT: f64 = 0.5;
+/// `AbstractWindCharge.makeBoundingBox`' drop of the box below its position.
+const WIND_CHARGE_BOX_DROP: f64 = -0.15f32 as f64;
+/// `LeashFenceKnotEntity.OFFSET_Y`: how far above its block's bottom a knot
+/// sits.
+const KNOT_OFFSET_Y: f64 = 0.375;
 /// `LightningBolt.START_LIFE`.
 const LIGHTNING_START_LIFE: i32 = 2;
 /// `AbstractArrow.SHAKE_TIME`.
@@ -802,17 +811,34 @@ pub struct TridentOwner {
 pub struct NonLivingStore {
     entities: HashMap<i32, NonLivingEntity>,
     pickups: Vec<NonLivingPickup>,
-    /// Where lit TNT asked for a `SMOKE` particle this tick, until
-    /// [`Self::take_smoke`] drains them.
-    smoke: Vec<DVec3>,
+    /// The particles entities asked for this tick, until
+    /// [`Self::take_particles`] drains them.
+    particles: Vec<EntityParticle>,
+    /// `AbstractMinecart.useExperimentalMovement`, from the enabled features.
+    experimental_minecarts: bool,
     /// Where lightning struck this tick, for its thunder and impact sounds,
     /// until [`Self::take_strikes`] drains them.
     strikes: Vec<Position>,
     /// A bolt flashed the sky this tick, until [`Self::take_sky_flash`].
     sky_flash: bool,
-    /// Where a shulker bullet asked for an `END_ROD` particle this tick,
-    /// until [`Self::take_end_rod`] drains them.
-    end_rod: Vec<DVec3>,
+}
+
+/// A particle an entity's tick adds to the level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityParticle {
+    pub kind: ServerParticleKind,
+    pub pos: DVec3,
+    pub velocity: DVec3,
+}
+
+impl EntityParticle {
+    fn at_rest(kind: ServerParticleKind, pos: DVec3) -> Self {
+        Self {
+            kind,
+            pos,
+            velocity: DVec3::ZERO,
+        }
+    }
 }
 
 impl NonLivingStore {
@@ -864,6 +890,25 @@ impl NonLivingStore {
         std::mem::take(&mut self.particles)
     }
 
+    /// `AbstractMinecart.animateHurt`, from a hurt animation packet.
+    pub fn animate_hurt(&mut self, id: i32) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && is_minecart(e.kind)
+        {
+            e.minecart.hurt.animate();
+        }
+    }
+
+    /// `MinecartTNT.handleEntityEvent`: the event that primes the fuse.
+    pub fn handle_event(&mut self, id: i32, event: i8) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && e.kind == EntityKind::TntMinecart
+            && event == PRIME_FUSE_EVENT
+        {
+            e.fuse = PRIMED_FUSE;
+        }
+    }
+
     /// The strikes whose sounds `LightningBolt.tick` plays since the last
     /// call.
     pub fn take_strikes(&mut self) -> Vec<Position> {
@@ -873,11 +918,6 @@ impl NonLivingStore {
     /// Whether a bolt's `setSkyFlashTime(2)` ran since the last call.
     pub fn take_sky_flash(&mut self) -> bool {
         std::mem::take(&mut self.sky_flash)
-    }
-
-    /// The `END_ROD` particles shulker bullets asked for since the last call.
-    pub fn take_end_rod(&mut self) -> Vec<DVec3> {
-        std::mem::take(&mut self.end_rod)
     }
 
     pub fn get(&self, id: i32) -> Option<&NonLivingEntity> {
@@ -1198,9 +1238,9 @@ impl NonLivingStore {
     /// spent TNT, a falling block of air).
     pub fn tick(&mut self, world: &TickWorld<'_>) -> Vec<i32> {
         let mut discarded = Vec::new();
+        let particles = &mut self.particles;
         let smoke = &mut self.smoke;
         let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
-        let end_rod = &mut self.end_rod;
         self.entities.retain(|&id, e| {
             // Entities outside loaded chunks don't tick.
             if !super::chunk_loaded(world.chunks, *e.position) {
@@ -1254,11 +1294,8 @@ impl NonLivingStore {
                     e.crystal_time += 1;
                     true
                 }
-                EntityKind::LightningBolt => tick_lightning(e, strikes, sky_flash),
-                EntityKind::ShulkerBullet => {
-                    tick_shulker_bullet(e, particles);
-                    true
-                }
+        let particles = &mut self.particles;
+        let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
                 _ if let Some(display) = &mut e.display => {
                     display.tick(e.tick_count);
                     true
@@ -1954,6 +1991,52 @@ fn tick_tnt(
     true
 }
 
+/// `AbstractMinecart.tick` and its subclasses' as the client runs it: the
+/// hurt countdowns, a lit furnace's `LARGE_SMOKE` and a primed TNT's `SMOKE`;
+/// the movement is the server's.
+fn tick_minecart(
+    e: &mut NonLivingEntity,
+    world: &TickWorld<'_>,
+    particles: &mut Vec<EntityParticle>,
+) {
+    e.minecart.hurt.tick();
+    if let Some(lerp) = e.minecart.lerp.as_mut() {
+        // `NewMinecartBehavior.tick`'s client branch.
+        if let Some(cart) = lerp.tick(*e.position, e.velocity, e.y_rot, e.x_rot) {
+            e.position = cart.position.into();
+            e.velocity = cart.movement;
+            e.x_rot = cart.x_rot;
+            e.y_rot = cart.y_rot;
+        }
+        e.minecart.on_rails = is_on_rails(world.chunks, world.block_state_table, *e.position);
+    } else if e.interpolation.is_none() {
+        // `OldMinecartBehavior.tick`, once no interpolation is left.
+        e.x_rot %= 360.0;
+        e.y_rot %= 360.0;
+    }
+    let at = |y: f64| DVec3::new(e.position.x, e.position.y + y, e.position.z);
+    match e.kind {
+        EntityKind::FurnaceMinecart if e.minecart.has_fuel && fastrand::i32(0..4) == 0 => {
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::LargeSmoke,
+                at(FURNACE_SMOKE_HEIGHT),
+            ));
+        }
+        EntityKind::TntMinecart if e.fuse > 0 => {
+            e.fuse -= 1;
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::Smoke,
+                at(TNT_SMOKE_HEIGHT),
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// `LeashFenceKnotEntity.recalculateBoundingBox`'s position for a knot on
+/// `block`: the middle of it, `KNOT_OFFSET_Y` up.
+fn knot_position(block: BlockPos) -> DVec3 {
+    block.corner() + DVec3::new(0.5, KNOT_OFFSET_Y, 0.5)
 /// `LightningBolt.tick` as the client runs it: the sounds of the first tick
 /// pushed to `strikes`, a new `seed` for each flash it has left, and the
 /// sky flashing while it lives. False once its last flash has faded.
