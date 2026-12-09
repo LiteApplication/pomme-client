@@ -2760,13 +2760,14 @@ fn mob_definitions() -> Vec<MobDef> {
         resource_id!("minecraft:textures/entity/projectiles/spectral_arrow.png"),
     ]];
     const END_CRYSTAL_TEX: &[&[ResourceId]] = tex_table!("end_crystal" => "end_crystal");
-    const EVOKER_FANGS_TEX: &[&[ResourceId]] = tex_table!("illager" => "evoker_fangs");
+    const MINECART_TEX: &[&[ResourceId]] = tex_table!("minecart" => "minecart");
     const SHULKER_BULLET_TEX: &[&[ResourceId]] = tex_table!("shulker" => "spark");
     // The texture was `spit.png` on 1.21.11 and older.
     const LLAMA_SPIT_TEX: &[&[ResourceId]] = &[&[
         resource_id!("minecraft:textures/entity/llama/llama_spit.png"),
         resource_id!("minecraft:textures/entity/llama/spit.png"),
     ]];
+    const EVOKER_FANGS_TEX: &[&[ResourceId]] = tex_table!("illager" => "evoker_fangs");
     // `CushionRenderer.TEXTURES_BY_COLOR`, in `DyeColor` id order.
     const CUSHION_TEX: &[&[ResourceId]] = tex_table!("cushion" => "white_cushion",
         "orange_cushion", "magenta_cushion", "light_blue_cushion", "yellow_cushion",
@@ -2959,16 +2960,6 @@ fn mob_definitions() -> Vec<MobDef> {
             AnimationType::Static,
             opaque(entity_model::bake_cushion_model(), CUSHION_TEX, 64),
         ),
-        // `EvokerFangsRenderer`.
-        single(
-            EntityKind::EvokerFangs,
-            AnimationType::EvokerFangs,
-            opaque(
-                entity_model::bake_evoker_fangs_model(),
-                EVOKER_FANGS_TEX,
-                64,
-            ),
-        ),
         // `ShulkerBulletRenderer`: the core, and the glow `entityTranslucent` over it.
         MobDef {
             kind: EntityKind::ShulkerBullet,
@@ -3003,6 +2994,16 @@ fn mob_definitions() -> Vec<MobDef> {
             EntityKind::LeashKnot,
             AnimationType::Static,
             opaque(entity_model::bake_leash_knot_model(), LEASH_KNOT_TEX, 32),
+        ),
+        // `EvokerFangsRenderer`.
+        single(
+            EntityKind::EvokerFangs,
+            AnimationType::EvokerFangs,
+            opaque(
+                entity_model::bake_evoker_fangs_model(),
+                EVOKER_FANGS_TEX,
+                64,
+            ),
         ),
         // `EndCrystalRenderer`.
         single(

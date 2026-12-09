@@ -180,6 +180,29 @@ fn push_entity(
         kind if is_arrow(kind) => out
             .entities
             .push(arrow(e, position, partial, outline, light())),
+        // `WindChargeRenderer`: no turn, just the model's own spin.
+        kind if is_wind_charge(kind) => out.entities.push(EntityRenderInfo {
+            position,
+            entity_kind: kind,
+            // `entity_matrix` turns by 180 minus this: no turn.
+            body_y_rot_deg: 180.0,
+            age_in_ticks: e.tick_count as f32 + partial,
+            outline_color: outline,
+            light: light(),
+            ..Default::default()
+        }),
+        EntityKind::WitherSkull => {
+            out.entities
+                .push(wither_skull(e, position, partial, outline, light()))
+        }
+        EntityKind::DragonFireball => {
+            out.quads
+                .push(dragon_fireball(relative, frame.orientation, light()));
+        }
+        EntityKind::LlamaSpit => {
+            out.entities
+                .push(llama_spit(e, position, partial, outline, light()))
+        }
         EntityKind::EvokerFangs => {
             // `EvokerFangsRenderer.submit`: nothing until the bite starts.
             let bite_progress = e.bite_progress(partial);

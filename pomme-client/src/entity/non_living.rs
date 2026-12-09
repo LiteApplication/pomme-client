@@ -114,6 +114,7 @@ pub fn is_non_living(kind: EntityKind) -> bool {
         || matches!(
             kind,
             EntityKind::FireworkRocket
+                | EntityKind::LlamaSpit
                 | EntityKind::EvokerFangs
                 | EntityKind::ExperienceOrb
                 | EntityKind::Painting
@@ -143,6 +144,10 @@ const SHAKE_TIME: i32 = 7;
 /// `AbstractArrow.ID_FLAGS`' crit and no-physics bits.
 const FLAG_CRIT: u8 = 1;
 const FLAG_NO_PHYSICS: u8 = 2;
+/// `ProjectileUtil.rotateTowardsMovement`'s rotation speed.
+const HURTING_ROTATION_SPEED: f32 = 0.2;
+/// `LlamaSpit.getDefaultGravity`.
+const LLAMA_SPIT_GRAVITY: f64 = 0.06;
 /// `EvokerFangs.lifeTicks`' start and the `LIFE_OFFSET` its animation
 /// counts down to.
 const FANGS_LIFE_TICKS: i32 = 22;
@@ -206,6 +211,8 @@ pub struct NonLivingEntity {
     /// `Arrow.ID_EFFECT_COLOR`.
     pub arrow_color: i32,
     pub trident_loyalty: u8,
+    /// `WitherSkull.DATA_DANGEROUS`.
+    pub dangerous: bool,
     /// `EvokerFangs.clientSideAttackStarted`.
     fangs_attacking: bool,
     /// `EvokerFangs.lifeTicks`.
@@ -300,6 +307,7 @@ impl NonLivingEntity {
             pierced: Vec::new(),
             arrow_color: -1,
             trident_loyalty: 0,
+            dangerous: false,
             fangs_attacking: false,
             fangs_life_ticks: FANGS_LIFE_TICKS,
             attached_to: None,
@@ -1227,6 +1235,7 @@ impl NonLivingStore {
                     tick_firework(e, world);
                     true
                 }
+                EntityKind::LlamaSpit => tick_llama_spit(e, id, world),
                 EntityKind::EvokerFangs => {
                     tick_evoker_fangs(e);
                     true
@@ -1714,15 +1723,6 @@ fn tick_thrown(
     }
 }
 
-/// `EvokerFangs.tick` on the client: once the bite started, its life counts
-/// down.
-// TODO: the 12 CRIT particles when `lifeTicks` reaches 14.
-fn tick_evoker_fangs(e: &mut NonLivingEntity) {
-    if e.fangs_attacking {
-        e.fangs_life_ticks -= 1;
-    }
-}
-
 /// `ShulkerBullet.tick` on the client: it drifts along its velocity, turns
 /// halfway towards it and leaves an `END_ROD` where it was; homing and hits
 /// are server-side.
@@ -1784,6 +1784,15 @@ fn touches_no_air(e: &NonLivingEntity, world: &TickWorld<'_>) -> bool {
     !(min.x..=max.x)
         .flat_map(|x| (min.y..=max.y).flat_map(move |y| (min.z..=max.z).map(move |z| (x, y, z))))
         .any(|(x, y, z)| is_air(x, y, z))
+}
+
+/// `EvokerFangs.tick` on the client: once the bite started, its life counts
+/// down.
+// TODO: the 12 CRIT particles when `lifeTicks` reaches 14.
+fn tick_evoker_fangs(e: &mut NonLivingEntity) {
+    if e.fangs_attacking {
+        e.fangs_life_ticks -= 1;
+    }
 }
 
 /// `FireworkRocketEntity.tick`'s free flight; an attached rocket isn't drawn.
