@@ -170,7 +170,8 @@ pub fn interact_on(target: Target, clicker: Clicker) -> Option<Taken> {
 /// item on it: `ItemFrame.interact` takes the click when the frame or the
 /// hand holds something (`fixed` isn't synced, so it's never set on the
 /// client), `Interaction.interact` always takes it, swinging only when it
-/// responds, and a painting's `Entity.interact` passes.
+/// responds, `LeashFenceKnotEntity.interact` always does on the client, and
+/// a painting's `Entity.interact` passes.
 pub fn non_living_interact(
     entity: &NonLivingEntity,
     passengers: usize,
@@ -186,33 +187,10 @@ pub fn non_living_interact(
             Taken::Quiet
         });
     }
-    swing_if(is_item_frame(entity.kind) && (entity.item.is_some() || clicker.held.is_some()))
-}
-
-/// Whether a click with `held` on `entity` makes `MinecartFurnace.addFuel`
-/// take an item: a fuel with room for it in the cart.
-pub fn furnace_takes_fuel(entity: &NonLivingEntity, held: Option<&ItemStackData>) -> bool {
-    entity.kind == EntityKind::FurnaceMinecart
-        && entity.minecart.has_room_for_fuel()
-        && held.is_some_and(|stack| tags::items::FURNACE_MINECART_FUEL.contains(&stack.kind))
-}
-
-/// `Minecart.interact` seats a sneaking-free player in an empty cart
-/// (`CONSUME` on the client); a furnace cart (`MinecartFurnace.interact`)
-/// and the container carts (`interactWithContainerVehicle`) always take the
-/// click, and a command block cart one from a game master
-/// (`MinecartCommandBlock.interact`); the rest pass.
-// TODO: a command block cart's edit screen (`openMinecartCommandBlock`)
-// needs the command block screens pomme lacks.
-fn minecart_interact(kind: EntityKind, passengers: usize, clicker: Clicker) -> Option<Taken> {
-    match kind {
-        EntityKind::Minecart => quiet_if(!clicker.sneaking && passengers == 0),
-        EntityKind::FurnaceMinecart | EntityKind::ChestMinecart | EntityKind::HopperMinecart => {
-            SWING
-        }
-        EntityKind::CommandBlockMinecart => swing_if(clicker.game_master),
-        _ => None,
+    if entity.is_leash_knot() {
+        return SWING;
     }
+    swing_if(is_item_frame(entity.kind) && (entity.item.is_some() || held.is_some()))
 }
 
 /// Vanilla `AbstractBoat.interact` and `AbstractChestBoat.interact`.
