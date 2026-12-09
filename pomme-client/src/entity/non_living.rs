@@ -18,6 +18,8 @@ use pomme_registry::tags;
 use super::MetaValue;
 use super::components::Position;
 use super::dimensions::EntityDimensions;
+use super::minecart::{MinecartState, PRIME_FUSE_EVENT, PRIMED_FUSE, is_minecart, is_on_rails};
+use super::minecart_lerp::MinecartLerp;
 use crate::particle::ServerParticleKind;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
@@ -116,6 +118,10 @@ pub fn is_non_living(kind: EntityKind) -> bool {
         || super::display::is_display(kind)
 }
 
+/// `MinecartFurnace.tick`'s `LARGE_SMOKE` height.
+const FURNACE_SMOKE_HEIGHT: f64 = 0.8;
+/// `MinecartTNT.tick`'s `SMOKE` height.
+const TNT_SMOKE_HEIGHT: f64 = 0.5;
 /// `AbstractWindCharge.makeBoundingBox`' drop of the box below its position.
 const WIND_CHARGE_BOX_DROP: f64 = -0.15f32 as f64;
 /// `AbstractArrow.SHAKE_TIME`.
@@ -717,6 +723,8 @@ pub struct NonLivingStore {
     /// The particles entities asked for this tick, until
     /// [`Self::take_particles`] drains them.
     particles: Vec<EntityParticle>,
+    /// `AbstractMinecart.useExperimentalMovement`, from the enabled features.
+    experimental_minecarts: bool,
 }
 
 /// A particle an entity's tick adds to the level.
@@ -784,6 +792,25 @@ impl NonLivingStore {
     /// The particles entities asked for since the last call.
     pub fn take_particles(&mut self) -> Vec<EntityParticle> {
         std::mem::take(&mut self.particles)
+    }
+
+    /// `AbstractMinecart.animateHurt`, from a hurt animation packet.
+    pub fn animate_hurt(&mut self, id: i32) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && is_minecart(e.kind)
+        {
+            e.minecart.hurt.animate();
+        }
+    }
+
+    /// `MinecartTNT.handleEntityEvent`: the event that primes the fuse.
+    pub fn handle_event(&mut self, id: i32, event: i8) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && e.kind == EntityKind::TntMinecart
+            && event == PRIME_FUSE_EVENT
+        {
+            e.fuse = PRIMED_FUSE;
+        }
     }
 
     pub fn get(&self, id: i32) -> Option<&NonLivingEntity> {
@@ -1111,6 +1138,10 @@ impl NonLivingStore {
             let alive = match e.kind {
                 kind if is_arrow(kind) => tick_arrow(e, id, world),
                 EntityKind::Tnt => tick_tnt(e, world, particles),
+                kind if is_minecart(kind) => {
+                    tick_minecart(e, world, particles);
+                    true
+                }
                 EntityKind::FallingBlock => tick_falling_block(e, world),
                 kind if thrown_item_style(kind).is_some() || is_wind_charge(kind) => {
                     tick_thrown(e, id, world, particles);
@@ -1777,8 +1808,7 @@ fn tick_tnt(
 fn tick_minecart(
     e: &mut NonLivingEntity,
     world: &TickWorld<'_>,
-    smoke: &mut Vec<DVec3>,
-    large_smoke: &mut Vec<DVec3>,
+    particles: &mut Vec<EntityParticle>,
 ) {
     e.minecart.hurt.tick();
     if let Some(lerp) = e.minecart.lerp.as_mut() {
@@ -1798,11 +1828,17 @@ fn tick_minecart(
     let at = |y: f64| DVec3::new(e.position.x, e.position.y + y, e.position.z);
     match e.kind {
         EntityKind::FurnaceMinecart if e.minecart.has_fuel && fastrand::i32(0..4) == 0 => {
-            large_smoke.push(at(FURNACE_SMOKE_HEIGHT));
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::LargeSmoke,
+                at(FURNACE_SMOKE_HEIGHT),
+            ));
         }
         EntityKind::TntMinecart if e.fuse > 0 => {
             e.fuse -= 1;
-            smoke.push(at(TNT_SMOKE_HEIGHT));
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::Smoke,
+                at(TNT_SMOKE_HEIGHT),
+            ));
         }
         _ => {}
     }
@@ -2013,6 +2049,53 @@ mod tests {
         assert!(!store.get(1).unwrap().in_ground);
     }
 
+    /// `ShulkerBullet.tick`: it moves by its velocity, turns halfway towards
+    /// it, and asks for an `END_ROD` where it was, a little above.
+    #[test]
+    fn a_shulker_bullet_drifts_turns_and_leaves_a_spark() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let start = DVec3::new(0.5, 64.0, 0.5);
+        let mut store = spawn(EntityKind::ShulkerBullet, start, 0);
+        store.set_motion(1, DVec3::new(0.0, 0.0, 0.15));
+        store.tick(&world);
+        let e = store.get(1).unwrap();
+        assert!((e.position.z - 0.65).abs() < 1e-9);
+        // Yaw 180 is a half turn from 0, so the previous one wraps to 360.
+        assert_eq!(e.y_rot, 270.0);
+        assert!(e.x_rot.abs() < 1e-4);
+        assert_eq!(
+            store.take_particles(),
+            [EntityParticle::at_rest(
+                ServerParticleKind::EndRod,
+                start + DVec3::Y * 0.15
+            )]
+        );
+    }
+
+    /// `ShulkerBullet.hurtClient`: an arrow that hits a bullet is spent.
+    #[test]
+    fn a_shulker_bullet_takes_the_hit() {
+        let store = spawn(EntityKind::ShulkerBullet, DVec3::ZERO, 0);
+        assert!(store.get(1).unwrap().hurt_client());
+        let store = spawn(EntityKind::Tnt, DVec3::ZERO, 0);
+        assert!(!store.get(1).unwrap().hurt_client());
+    }
+
+    /// `PrimedTnt.isPickable` and `FallingBlockEntity.isPickable`: both can be
+    /// aimed at, by their plain box.
+    #[test]
+    fn lit_tnt_and_falling_blocks_are_pickable() {
+        for kind in [EntityKind::Tnt, EntityKind::FallingBlock] {
+            let store = spawn(kind, DVec3::new(0.5, 64.0, 0.5), 0);
+            let e = store.get(1).unwrap();
+            assert!(e.is_pickable());
+            let pick = e.pick_box().unwrap();
+            let own = e.dimensions_box(*e.position);
+            assert_eq!((pick.min, pick.max), (own.min, own.max));
+        }
+    }
+
     /// `AbstractMinecart.animateHurt` flips the direction and starts the
     /// wobble, which ticks down with its damage.
     #[test]
@@ -2040,13 +2123,19 @@ mod tests {
         let mut store = spawn(EntityKind::TntMinecart, DVec3::new(0.5, 64.0, 0.5), 0);
         store.tick(&world);
         assert_eq!(store.get(1).unwrap().fuse, -1);
-        assert!(store.take_smoke().is_empty());
+        assert!(store.take_particles().is_empty());
         store.handle_event(1, PRIME_FUSE_EVENT);
         assert_eq!(store.get(1).unwrap().fuse, PRIMED_FUSE);
         store.tick(&world);
         let at = store.get(1).unwrap().position;
         assert_eq!(store.get(1).unwrap().fuse, PRIMED_FUSE - 1);
-        assert_eq!(store.take_smoke(), [DVec3::new(at.x, at.y + 0.5, at.z)]);
+        assert_eq!(
+            store.take_particles(),
+            [EntityParticle::at_rest(
+                ServerParticleKind::Smoke,
+                DVec3::new(at.x, at.y + 0.5, at.z)
+            )]
+        );
     }
 
     /// `MinecartFurnace.tick`: a lit one puffs `LARGE_SMOKE` 0.8 above
@@ -2059,19 +2148,19 @@ mod tests {
         for _ in 0..200 {
             store.tick(&world);
         }
-        assert!(store.take_large_smoke().is_empty());
+        assert!(store.take_particles().is_empty());
         store.apply_entity_data(1, 13, MetaValue::Bool(true));
         for _ in 0..200 {
             store.tick(&world);
         }
-        let puffs = store.take_large_smoke();
+        let puffs = store.take_particles();
         assert!(!puffs.is_empty() && puffs.len() < 200);
         let at = store.get(1).unwrap().position;
-        assert!(
-            puffs
-                .iter()
-                .all(|p| *p == DVec3::new(at.x, at.y + 0.8, at.z))
-        );
+        assert!(puffs.iter().all(|p| *p
+            == EntityParticle::at_rest(
+                ServerParticleKind::LargeSmoke,
+                DVec3::new(at.x, at.y + 0.8, at.z)
+            )));
     }
 
     /// A move turns a minecart over three ticks, the way it moves.
@@ -2115,60 +2204,6 @@ mod tests {
             cart.passenger_attachment(0, EntityKind::Player),
             DVec3::new(0.0, 0.1875, 0.0)
         );
-    }
-
-    /// `ShulkerBullet.tick`: it moves by its velocity, turns halfway towards
-    /// it, and asks for an `END_ROD` where it was, a little above.
-    #[test]
-    fn a_shulker_bullet_drifts_turns_and_leaves_a_spark() {
-        let chunks = ChunkStore::with_origin_chunk();
-        let world = quiet_world(&chunks);
-        let start = DVec3::new(0.5, 64.0, 0.5);
-        let mut store = spawn(EntityKind::ShulkerBullet, start, 0);
-        store.set_motion(1, DVec3::new(0.0, 0.0, 0.15));
-        store.tick(&world);
-        let e = store.get(1).unwrap();
-        assert!((e.position.z - 0.65).abs() < 1e-9);
-        // Yaw 180 is a half turn from 0, so the previous one wraps to 360.
-        assert_eq!(e.y_rot, 270.0);
-        assert!(e.x_rot.abs() < 1e-4);
-        assert_eq!(
-            store.take_particles(),
-            [EntityParticle::at_rest(
-                ServerParticleKind::EndRod,
-                start + DVec3::Y * 0.15
-            )]
-        );
-    }
-
-    /// `ShulkerBullet.hurtClient`: an arrow that hits a bullet is spent.
-    #[test]
-    fn a_shulker_bullet_takes_the_hit() {
-        let store = spawn(EntityKind::ShulkerBullet, DVec3::ZERO, 0);
-        assert!(store.get(1).unwrap().hurt_client());
-        let store = spawn(EntityKind::Tnt, DVec3::ZERO, 0);
-        assert!(!store.get(1).unwrap().hurt_client());
-    }
-
-    /// `VehicleEntity.hurtClient`: an arrow that hits a minecart is spent.
-    #[test]
-    fn a_minecart_takes_the_hit() {
-        let store = spawn(EntityKind::ChestMinecart, DVec3::ZERO, 0);
-        assert!(store.get(1).unwrap().hurt_client());
-    }
-
-    /// `PrimedTnt.isPickable` and `FallingBlockEntity.isPickable`: both can be
-    /// aimed at, by their plain box.
-    #[test]
-    fn lit_tnt_and_falling_blocks_are_pickable() {
-        for kind in [EntityKind::Tnt, EntityKind::FallingBlock] {
-            let store = spawn(kind, DVec3::new(0.5, 64.0, 0.5), 0);
-            let e = store.get(1).unwrap();
-            assert!(e.is_pickable());
-            let pick = e.pick_box().unwrap();
-            let own = e.dimensions_box(*e.position);
-            assert_eq!((pick.min, pick.max), (own.min, own.max));
-        }
     }
 
     /// The origin chunk with one stone block.

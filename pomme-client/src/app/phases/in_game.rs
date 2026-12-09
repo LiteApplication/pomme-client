@@ -7,8 +7,9 @@ use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
-use pomme_registry::builtin::{BlockEntityKind, EntityKind};
+use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
+use uuid::Uuid;
 
 use crate::app::core::{AppCore, PlayerInputState, credits_key_mask};
 use crate::app::input::{Action, InputKey, KeyBindings};
@@ -29,7 +30,8 @@ use crate::entity::{
     living_entity_dimensions,
 };
 use crate::net::connection::ConnectionHandle;
-use crate::player::LocalPlayer;
+use crate::particle::ServerParticleKind;
+use crate::net::item_codec::SessionNames;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, send_use_swing,
 };

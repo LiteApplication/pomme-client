@@ -11,6 +11,7 @@ use pomme_registry::builtin::EntityKind;
 use crate::entity::components::Position;
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::entity_light;
+use crate::entity::minecart::{is_minecart, rail_points};
 use crate::entity::non_living::{
     self, NonLivingEntity, PaintingShape, is_arrow, is_item_frame, is_wind_charge,
 };

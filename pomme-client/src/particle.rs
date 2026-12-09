@@ -55,6 +55,10 @@ enum Kind {
     /// 8-frame animation by age, opaque layer, drifting up on its negative
     /// gravity.
     Poof,
+    /// `FlameParticle` (a `RisingParticle`): no collision, a fixed sprite,
+    /// a quad that shrinks over its life and block light that rises with it,
+    /// opaque layer.
+    Flame,
     /// `BubbleParticle`: a 0.02 box with collision, world-lit, opaque layer,
     /// rising until it leaves water.
     Bubble,
@@ -293,6 +297,10 @@ impl Particle {
                     * ((self.age as f32 + partial_tick) / self.lifetime as f32 * 32.0)
                         .clamp(0.0, 1.0)
             }
+            Kind::Flame => {
+                let progress = (self.age as f32 + partial_tick) / self.lifetime as f32;
+                self.size * (1.0 - progress * progress * 0.5)
+            }
             Kind::Terrain
             | Kind::EndRod
             | Kind::Explosion
@@ -307,7 +315,7 @@ impl Particle {
     fn light(&self, world: &WorldLight) -> LightLevels {
         match self.kind {
             // `Particle.getLightCoords`: sky light alone outside loaded chunks.
-            Kind::Terrain | Kind::Smoke | Kind::Poof | Kind::Bubble => {
+            Kind::Terrain | Kind::Smoke | Kind::Poof | Kind::Flame | Kind::Bubble => {
                 let at = self.pos.floor().as_ivec3();
                 let loaded = world
                     .chunks
@@ -421,7 +429,7 @@ impl Particle {
             self.vel.z *= 0.7;
         }
         match self.kind {
-            Kind::Terrain | Kind::Bubble | Kind::Gust | Kind::SmallGust => {}
+            Kind::Terrain | Kind::Flame | Kind::Bubble | Kind::Gust | Kind::SmallGust => {}
             // `BaseAshSmokeParticle.tick`: `setSpriteFromAge`.
             Kind::Smoke | Kind::Poof => {
                 self.set_sprite(&sprites.generic[self.sprite_index(sprites.generic.len())])
@@ -569,6 +577,7 @@ pub fn atlas_sprites<'a>() -> impl Iterator<Item = &'a str> {
         END_ROD_SPRITES.as_slice(),
         &GENERIC_SPRITES,
         &EXPLOSION_SPRITES,
+        &[FLAME_SPRITE],
         &[BUBBLE_SPRITE],
         &GUST_SPRITES,
         &SMALL_GUST_SPRITES,
@@ -585,6 +594,7 @@ struct ParticleSprites {
     /// `smoke` and `poof`.
     generic: [AtlasRegion; 8],
     explosion: [AtlasRegion; 16],
+    flame: AtlasRegion,
     bubble: AtlasRegion,
     gust: [AtlasRegion; 12],
     small_gust: [AtlasRegion; 7],
@@ -686,6 +696,9 @@ impl ExplosionEmitter {
     }
 }
 
+/// `LargeSmokeParticle`'s scale over `SmokeParticle.Provider`'s.
+const LARGE_SMOKE_SCALE: f32 = 2.5;
+
 /// A `GustSeedParticle.Provider`'s arguments.
 #[derive(Clone, Copy)]
 struct GustEmitterKind {
@@ -773,6 +786,7 @@ impl ServerParticleKind {
             27 => Some(Self::EndRod),
             29 => Some(Self::ExplosionEmitter),
             30 => Some(Self::Explosion),
+            65 => Some(Self::LargeSmoke),
             31 => Some(Self::Gust),
             32 => Some(Self::SmallGust),
             33 => Some(Self::GustEmitterLarge),
@@ -787,7 +801,12 @@ impl ServerParticleKind {
     /// Vanilla `ParticleType.getOverrideLimiter`.
     fn override_limiter(self) -> bool {
         match self {
-            Self::EndRod | Self::Smoke | Self::Bubble | Self::SmallGust => false,
+            Self::EndRod
+            | Self::Smoke
+            | Self::Flame
+            | Self::LargeSmoke
+            | Self::Bubble
+            | Self::SmallGust => false,
             // `ParticleTypes.register("gust", true)`.
             Self::Gust | Self::GustEmitterLarge | Self::GustEmitterSmall => true,
             // `ParticleTypes.register("poof", true)`.
@@ -851,6 +870,7 @@ impl ParticleStore {
             end_rod: END_ROD_SPRITES.map(|k| uv_map.get_region(k)),
             generic: GENERIC_SPRITES.map(|k| uv_map.get_region(k)),
             explosion: EXPLOSION_SPRITES.map(|k| uv_map.get_region(k)),
+            flame: uv_map.get_region(FLAME_SPRITE),
             bubble: uv_map.get_region(BUBBLE_SPRITE),
             gust: GUST_SPRITES.map(|k| uv_map.get_region(k)),
             small_gust: SMALL_GUST_SPRITES.map(|k| uv_map.get_region(k)),
@@ -1197,6 +1217,13 @@ impl ParticleStore {
             ServerParticleKind::Smoke => {
                 self.push(Particle::smoke(pos, vel, &self.sprites.generic, 1.0))
             }
+            ServerParticleKind::LargeSmoke => self.push(Particle::smoke(
+                pos,
+                vel,
+                &self.sprites.generic,
+                LARGE_SMOKE_SCALE,
+            )),
+            ServerParticleKind::Flame => self.push(Particle::flame(pos, vel, &self.sprites.flame)),
             ServerParticleKind::Gust => self.push(Particle::gust(pos, false, &self.sprites.gust)),
             ServerParticleKind::SmallGust => {
                 self.push(Particle::gust(pos, true, &self.sprites.small_gust))
@@ -1480,6 +1507,7 @@ mod tests {
             end_rod: numbered_frames(),
             generic: numbered_frames(),
             explosion: numbered_frames(),
+            flame: AtlasRegion::UNIT,
             bubble: AtlasRegion::UNIT,
             gust: numbered_frames(),
             small_gust: numbered_frames(),
@@ -1656,6 +1684,44 @@ mod tests {
         while p.tick(&chunks, BlockStateTable::native(), &sprites) {}
     }
 
+    /// `ParticleTypes`' registration order names the ids the server sends.
+    #[test]
+    fn the_server_particle_ids_name_their_kinds() {
+        use pomme_protocol::registries::{ClientRegistry, RegistryTable};
+        let named = |name: &str| {
+            RegistryTable::native()
+                .id_of(ClientRegistry::ParticleType, name)
+                .and_then(ServerParticleKind::from_id)
+        };
+        assert_eq!(named("large_smoke"), Some(ServerParticleKind::LargeSmoke));
+        assert_eq!(named("smoke"), Some(ServerParticleKind::Smoke));
+        assert_eq!(named("flame"), Some(ServerParticleKind::Flame));
+        assert_eq!(named("end_rod"), Some(ServerParticleKind::EndRod));
+        assert_eq!(named("poof"), Some(ServerParticleKind::Poof));
+        assert_eq!(named("explosion"), Some(ServerParticleKind::Explosion));
+        assert_eq!(
+            named("explosion_emitter"),
+            Some(ServerParticleKind::ExplosionEmitter)
+        );
+    }
+
+    /// `LargeSmokeParticle`: the smoke at 2.5 times the size, living as
+    /// much longer.
+    #[test]
+    fn large_smoke_is_smoke_two_and_a_half_times_over() {
+        for _ in 0..200 {
+            let p = Particle::smoke(
+                DVec3::ZERO,
+                DVec3::ZERO,
+                &numbered_frames(),
+                LARGE_SMOKE_SCALE,
+            );
+            assert!((20..=100).contains(&p.lifetime), "{}", p.lifetime);
+            let size = 0.75 * LARGE_SMOKE_SCALE;
+            assert!(p.size >= 0.1 * 0.5 * 2.0 * size && p.size <= 0.1 * 2.0 * size);
+        }
+    }
+
     /// `BubbleParticle`'s constructor: a fifth of the spawn velocity plus up
     /// to 0.02 of jitter an axis, a lifetime of at least 8, and the quad scaled
     /// to 0.2 to 0.8 of the default 0.1 to 0.2.
@@ -1681,6 +1747,8 @@ mod tests {
             ServerParticleKind::EndRod => "minecraft:end_rod",
             ServerParticleKind::ExplosionEmitter => "minecraft:explosion_emitter",
             ServerParticleKind::Explosion => "minecraft:explosion",
+            ServerParticleKind::Flame => "minecraft:flame",
+            ServerParticleKind::LargeSmoke => "minecraft:large_smoke",
             ServerParticleKind::Gust => "minecraft:gust",
             ServerParticleKind::SmallGust => "minecraft:small_gust",
             ServerParticleKind::GustEmitterLarge => "minecraft:gust_emitter_large",
@@ -1692,7 +1760,7 @@ mod tests {
             .iter()
             .filter_map(|&p| Some((p, ServerParticleKind::from_id(p as u32)?)))
             .collect();
-        assert_eq!(mapped.len(), 10);
+        assert_eq!(mapped.len(), 12);
         for (particle, kind) in mapped {
             assert_eq!(particle.to_str(), name(kind));
         }
