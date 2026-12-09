@@ -114,7 +114,7 @@ pub fn is_non_living(kind: EntityKind) -> bool {
         || matches!(
             kind,
             EntityKind::FireworkRocket
-                | EntityKind::LlamaSpit
+                | EntityKind::EvokerFangs
                 | EntityKind::ExperienceOrb
                 | EntityKind::Painting
                 | EntityKind::Tnt
@@ -143,10 +143,12 @@ const SHAKE_TIME: i32 = 7;
 /// `AbstractArrow.ID_FLAGS`' crit and no-physics bits.
 const FLAG_CRIT: u8 = 1;
 const FLAG_NO_PHYSICS: u8 = 2;
-/// `ProjectileUtil.rotateTowardsMovement`'s rotation speed.
-const HURTING_ROTATION_SPEED: f32 = 0.2;
-/// `LlamaSpit.getDefaultGravity`.
-const LLAMA_SPIT_GRAVITY: f64 = 0.06;
+/// `EvokerFangs.lifeTicks`' start and the `LIFE_OFFSET` its animation
+/// counts down to.
+const FANGS_LIFE_TICKS: i32 = 22;
+const FANGS_LIFE_OFFSET: i32 = 2;
+/// `EvokerFangs.ATTACK_DURATION`.
+const FANGS_ATTACK_DURATION: f32 = 20.0;
 /// `LinearInterpolationHandler`'s default step count.
 const INTERPOLATION_STEPS: u32 = 3;
 /// `ItemPickupParticle.LIFE_TIME`.
@@ -204,8 +206,10 @@ pub struct NonLivingEntity {
     /// `Arrow.ID_EFFECT_COLOR`.
     pub arrow_color: i32,
     pub trident_loyalty: u8,
-    /// `WitherSkull.DATA_DANGEROUS`.
-    pub dangerous: bool,
+    /// `EvokerFangs.clientSideAttackStarted`.
+    fangs_attacking: bool,
+    /// `EvokerFangs.lifeTicks`.
+    fangs_life_ticks: i32,
     // Fireworks.
     /// `FireworkRocketEntity.DATA_ATTACHED_TO_TARGET`: the entity it boosts.
     pub attached_to: Option<i32>,
@@ -296,7 +300,8 @@ impl NonLivingEntity {
             pierced: Vec::new(),
             arrow_color: -1,
             trident_loyalty: 0,
-            dangerous: false,
+            fangs_attacking: false,
+            fangs_life_ticks: FANGS_LIFE_TICKS,
             attached_to: None,
             shot_at_angle: false,
             xp_value: 0,
@@ -374,6 +379,19 @@ impl NonLivingEntity {
     /// `Entity.getXRot(partial)`: a plain lerp, unlike the yaw's.
     pub fn lerped_x_rot(&self, partial: f32) -> f32 {
         glam::FloatExt::lerp(self.prev_x_rot, self.x_rot, partial)
+    }
+
+    /// `EvokerFangs.getAnimationProgress`: 0 until the attack event.
+    pub fn bite_progress(&self, partial: f32) -> f32 {
+        if !self.fangs_attacking {
+            return 0.0;
+        }
+        let remaining = self.fangs_life_ticks - FANGS_LIFE_OFFSET;
+        if remaining <= 0 {
+            1.0
+        } else {
+            1.0 - (remaining as f32 - partial) / FANGS_ATTACK_DURATION
+        }
     }
 
     /// `ExperienceOrb.getIcon`.
@@ -960,6 +978,17 @@ impl NonLivingStore {
         }
     }
 
+    /// `EvokerFangs.handleEntityEvent`'s event 4: the bite starts. Returns
+    /// where it was, for the sound.
+    pub fn start_fangs_attack(&mut self, id: i32) -> Option<Position> {
+        let e = self
+            .entities
+            .get_mut(&id)
+            .filter(|e| e.kind == EntityKind::EvokerFangs)?;
+        e.fangs_attacking = true;
+        Some(e.position)
+    }
+
     /// `DATA_POSE`, whose `refreshDimensions` takes an interaction's size
     /// into its `dimensions`.
     pub fn set_pose(&mut self, id: i32) {
@@ -1198,7 +1227,10 @@ impl NonLivingStore {
                     tick_firework(e, world);
                     true
                 }
-                EntityKind::LlamaSpit => tick_llama_spit(e, id, world),
+                EntityKind::EvokerFangs => {
+                    tick_evoker_fangs(e);
+                    true
+                }
                 EntityKind::ExperienceOrb => {
                     tick_orb(e, world);
                     true
@@ -1679,6 +1711,15 @@ fn tick_thrown(
             ServerParticleKind::Smoke,
             *e.position + DVec3::Y * 0.5,
         ));
+    }
+}
+
+/// `EvokerFangs.tick` on the client: once the bite started, its life counts
+/// down.
+// TODO: the 12 CRIT particles when `lifeTicks` reaches 14.
+fn tick_evoker_fangs(e: &mut NonLivingEntity) {
+    if e.fangs_attacking {
+        e.fangs_life_ticks -= 1;
     }
 }
 
@@ -2670,6 +2711,27 @@ mod tests {
         assert_eq!(display.interpolation, None);
         assert_eq!(*display.prev_position, DVec3::X);
         assert_eq!((display.prev_y_rot, display.prev_x_rot), (90.0, 10.0));
+    }
+
+    /// The fangs' bite stays at 0 until the event, then counts the life
+    /// down to its offset.
+    #[test]
+    fn fangs_bite_progress_follows_their_life() {
+        let mut store = spawn(EntityKind::EvokerFangs, DVec3::ZERO, 0);
+        assert_eq!(store.get(1).unwrap().bite_progress(0.0), 0.0);
+        assert!(store.start_fangs_attack(1).is_some());
+        let fangs = store.entities.get_mut(&1).unwrap();
+        assert_eq!(fangs.bite_progress(0.0), 0.0);
+        fangs.fangs_life_ticks = 12;
+        assert_eq!(fangs.bite_progress(0.0), 0.5);
+        fangs.fangs_life_ticks = FANGS_LIFE_OFFSET;
+        assert_eq!(fangs.bite_progress(0.0), 1.0);
+    }
+
+    #[test]
+    fn only_fangs_take_the_bite_event() {
+        let mut store = spawn(EntityKind::Snowball, DVec3::ZERO, 0);
+        assert!(store.start_fangs_attack(1).is_none());
     }
 
     #[test]
