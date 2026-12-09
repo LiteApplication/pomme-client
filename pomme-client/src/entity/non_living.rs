@@ -1160,8 +1160,11 @@ impl NonLivingStore {
                     true
                 }
                 EntityKind::FallingBlock => tick_falling_block(e, world),
-                kind if thrown_item_style(kind).is_some() || is_hurting_projectile(kind) => {
-                    tick_thrown(e, id, world, smoke);
+                kind if thrown_item_style(kind).is_some()
+                    || is_wind_charge(kind)
+                    || is_hurting_projectile(kind) =>
+                {
+                    tick_thrown(e, id, world, particles);
                     true
                 }
                 EntityKind::FireworkRocket => {
@@ -1581,9 +1584,13 @@ const BUBBLES_IN_WATER: usize = 4;
 
 /// `ThrowableProjectile.tick`, `AbstractHurtingProjectile.tick` and
 /// `EyeOfEnder.tick` movement; hits are server-side.
-// TODO: the particles they spawn: underwater bubbles and an eye of ender's
-// PORTAL trail.
-fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &mut Vec<DVec3>) {
+// TODO: an eye of ender's PORTAL trail.
+fn tick_thrown(
+    e: &mut NonLivingEntity,
+    id: i32,
+    world: &TickWorld<'_>,
+    particles: &mut Vec<EntityParticle>,
+) {
     let in_water = e.in_water;
     if in_water && e.kind != EntityKind::EyeOfEnder {
         // `applyInertia`: four bubbles trailing the flight.
@@ -1599,6 +1606,8 @@ fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &
     match e.kind {
         // `EyeOfEnder.tick` runs `baseTick` before it moves.
         EntityKind::EyeOfEnder => update_in_water(e, world, true),
+        // No `accelerationPower` and an inertia of 1: it flies on unchanged.
+        EntityKind::WindCharge | EntityKind::BreezeWindCharge => {}
         kind if is_hurting_projectile(kind) => {
             // `accelerationPower` stays its default on the client.
             let inertia = f64::from(if in_water {
@@ -1636,9 +1645,12 @@ fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &
     // `super.tick()`: `Projectile.checkLeftOwner`, then `baseTick`.
     check_left_owner(e, id, world);
     update_in_water(e, world, true);
-    // `createParticleTrail`.
+    // `AbstractHurtingProjectile.createParticleTrail`: smoke half a block up.
     if is_hurting_projectile(e.kind) {
-        smoke.push(DVec3::new(e.position.x, e.position.y + 0.5, e.position.z));
+        particles.push(EntityParticle::at_rest(
+            ServerParticleKind::Smoke,
+            *e.position + DVec3::Y * 0.5,
+        ));
     }
 }
 
