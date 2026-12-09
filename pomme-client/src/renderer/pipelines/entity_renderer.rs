@@ -1155,6 +1155,7 @@ enum AnimationType {
     Spider,
     Silverfish,
     Endermite,
+    Tadpole,
     Vex,
     EndCrystal,
     Villager,
@@ -1560,6 +1561,7 @@ fn mob_definitions() -> Vec<MobDef> {
     const SILVERFISH_TEX: &[&[ResourceId]] = tex_table!("silverfish" => "silverfish");
     const RAVAGER_TEX: &[&[ResourceId]] = tex_table!("illager" => "ravager");
     const ENDERMITE_TEX: &[&[ResourceId]] = tex_table!("endermite" => "endermite");
+    const TADPOLE_TEX: &[&[ResourceId]] = tex_table!("tadpole" => "tadpole");
     // Indexed by `VexRenderState.isCharging`.
     const VEX_TEX: &[&[ResourceId]] = tex_table!("illager" => "vex", "vex_charging");
     const DRAGON_TEX: &[&[ResourceId]] = tex_table!("enderdragon" => "dragon");
@@ -2294,6 +2296,15 @@ fn mob_definitions() -> Vec<MobDef> {
                 ENDERMITE_TEX,
                 64,
             )],
+            baby: None,
+            adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
+        // Vanilla `TadpoleRenderer`: no layers.
+        MobDef {
+            kind: EntityKind::Tadpole,
+            anim: AnimationType::Tadpole,
+            adult: vec![opaque(entity_model::bake_tadpole_model(), TADPOLE_TEX, 16)],
             baby: None,
             adult_overlays: vec![],
             baby_overlays: vec![],
@@ -3613,6 +3624,9 @@ impl EntityRenderer {
             ),
             AnimationType::Endermite => {
                 entity_model::compute_endermite_anim(model, info.age_in_ticks)
+            }
+            AnimationType::Tadpole => {
+                entity_model::compute_tadpole_anim(model, info.age_in_ticks, info.is_in_water)
             }
             AnimationType::Vex => entity_model::compute_vex_anim(
                 model,

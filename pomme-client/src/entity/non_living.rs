@@ -1239,7 +1239,6 @@ impl NonLivingStore {
     pub fn tick(&mut self, world: &TickWorld<'_>) -> Vec<i32> {
         let mut discarded = Vec::new();
         let particles = &mut self.particles;
-        let smoke = &mut self.smoke;
         let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
         self.entities.retain(|&id, e| {
             // Entities outside loaded chunks don't tick.
@@ -1294,8 +1293,11 @@ impl NonLivingStore {
                     e.crystal_time += 1;
                     true
                 }
-        let particles = &mut self.particles;
-        let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
+                EntityKind::ShulkerBullet => {
+                    tick_shulker_bullet(e, particles);
+                    true
+                }
+                EntityKind::LightningBolt => tick_lightning(e, strikes, sky_flash),
                 _ if let Some(display) = &mut e.display => {
                     display.tick(e.tick_count);
                     true
@@ -2037,6 +2039,8 @@ fn tick_minecart(
 /// `block`: the middle of it, `KNOT_OFFSET_Y` up.
 fn knot_position(block: BlockPos) -> DVec3 {
     block.corner() + DVec3::new(0.5, KNOT_OFFSET_Y, 0.5)
+}
+
 /// `LightningBolt.tick` as the client runs it: the sounds of the first tick
 /// pushed to `strikes`, a new `seed` for each flash it has left, and the
 /// sky flashing while it lives. False once its last flash has faded.
