@@ -1142,17 +1142,27 @@ impl InteractionState {
                 return UseResult::Success { swing: false };
             }
         }
-        // Vanilla `EnderEyeItem.useOn`: `SUCCESS` on the client for a frame
-        // without an eye, which ends the click before the other hand is tried.
-        if held.is_some_and(|stack| stack.kind == ItemKind::EnderEye) {
-            let target = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
-            let data = block_registry.block_state_data(target);
-            if data.id() == "end_portal_frame" && data.properties().get("eye") == Some("false") {
-                return UseResult::Success { swing: true };
-            }
+        // Vanilla `performUseItemOn`: an item on cooldown passes before
+        // `useOn`.
+        if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
+            return UseResult::Pass;
         }
-        // TODO: other `Item.useOn` successes (hoes, flint and steel, bone
-        // meal, ...) pass here and fall through to `useItem`.
+        // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
+        // bone meal, paintings, ...) pass here and fall through to `useItem`.
+        if let Some(stack) = held
+            && let Some(result) = self.item_use_on(
+                world,
+                audio,
+                hit,
+                stack,
+                id,
+                blocking_intent,
+                player_pos,
+                dirty_chunks,
+            )
+        {
+            return result;
+        }
         if place_block.is_none() {
             return UseResult::Pass;
         }
@@ -1207,6 +1217,12 @@ impl InteractionState {
         }
         if item == "compass" && target_id == LODESTONE {
             return success;
+        }
+        if stack.kind == ItemKind::EnderEye && target_id == "end_portal_frame" {
+            let frame = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
+            if table.block_state_data(frame).properties().get("eye") == Some("false") {
+                return success;
+            }
         }
         if !transforms_as_hoe(stack) || blocking_intent {
             return None;
