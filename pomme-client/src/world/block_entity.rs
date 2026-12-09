@@ -326,9 +326,11 @@ pub fn rendered_kind(name: &str) -> Option<BlockEntityKind> {
         s if s == "shulker_box" || s.ends_with("_shulker_box") => Some(BlockEntityKind::ShulkerBox),
         s if s.ends_with("_banner") => Some(BlockEntityKind::Banner),
         "decorated_pot" => Some(BlockEntityKind::DecoratedPot),
+        s if SkullKind::from_block(s).is_some() => Some(BlockEntityKind::Skull),
         "lectern" => Some(BlockEntityKind::Lectern),
         "end_portal" => Some(BlockEntityKind::EndPortal),
         "end_gateway" => Some(BlockEntityKind::EndGateway),
+        "conduit" => Some(BlockEntityKind::Conduit),
         "conduit" => Some(BlockEntityKind::Conduit),
         _ => None,
     }
@@ -376,6 +378,8 @@ fn is_synthesized(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::ShulkerBox
             | BlockEntityKind::Banner
             | BlockEntityKind::DecoratedPot
+            | BlockEntityKind::Conduit
+            | BlockEntityKind::Skull
             | BlockEntityKind::Lectern
             | BlockEntityKind::Sign
             | BlockEntityKind::HangingSign

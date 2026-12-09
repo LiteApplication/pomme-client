@@ -353,6 +353,17 @@ const DECORATED_POT_DIR: &str = "textures/entity/decorated_pot";
 
 /// `Sheets.DECORATED_POT_SIDE`: a side with no pattern.
 const POT_SIDE_BLANK: &str = "minecraft:decorated_pot_side";
+/// `SkullBlockRenderer.SKIN_BY_TYPE`, in `SkullKind::ALL` order.
+// TODO: the crumbling overlay while a skull is broken.
+const SKULL_TEXTURES: &[&[ResourceId]] = &[
+    &[SkullKind::Skeleton.texture()],
+    &[SkullKind::WitherSkeleton.texture()],
+    &[SkullKind::Player.texture()],
+    &[SkullKind::Zombie.texture()],
+    &[SkullKind::Creeper.texture()],
+    &[SkullKind::Piglin.texture()],
+    &[SkullKind::Dragon.texture()],
+];
 /// `EnchantTableRenderer.BOOK_TEXTURE`, the book a lectern holds.
 const BOOK_TEXTURES: &[&[ResourceId]] = &[&[resource_id!(
     "minecraft:textures/entity/enchantment/enchanting_table_book.png"
@@ -539,10 +550,11 @@ fn base_part_count(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> us
 /// The parts' pose: a chest's or shulker box's lid, a banner's flag, or a
 /// skull's jaw or ears.
 fn part_anim(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> PartAnim {
-    match (&info.banner, info.kind) {
-        (Some(banner), _) => flag_anim(model, banner.phase),
-        (None, BlockEntityKind::Lectern) => block_entity_model::lectern_book_pose(),
-        (None, kind) => lid_anim(kind, info.lid_open),
+    match (&info.banner, info.skull_animation, info.kind) {
+        (Some(banner), _, _) => flag_anim(model, banner.phase),
+        (None, Some(animation), _) => block_entity_model::skull_pose(model, animation),
+        (None, None, BlockEntityKind::Lectern) => block_entity_model::lectern_book_pose(),
+        (None, None, kind) => lid_anim(kind, info.lid_open),
     }
 }
 
@@ -775,6 +787,7 @@ fn base_kind_definitions() -> Vec<KindDef> {
             models: vec![block_entity_model::bake_book_model()],
             tex_variants: BOOK_TEXTURES,
             tex_size: 64,
+            mip_frame_height: None,
         },
     ]
 }
