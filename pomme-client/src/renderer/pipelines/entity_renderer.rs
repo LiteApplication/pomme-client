@@ -1155,7 +1155,7 @@ enum AnimationType {
     Spider,
     Silverfish,
     Endermite,
-    Tadpole,
+    Vex,
     EndCrystal,
     Villager,
     Illager,
@@ -1560,7 +1560,8 @@ fn mob_definitions() -> Vec<MobDef> {
     const SILVERFISH_TEX: &[&[ResourceId]] = tex_table!("silverfish" => "silverfish");
     const RAVAGER_TEX: &[&[ResourceId]] = tex_table!("illager" => "ravager");
     const ENDERMITE_TEX: &[&[ResourceId]] = tex_table!("endermite" => "endermite");
-    const TADPOLE_TEX: &[&[ResourceId]] = tex_table!("tadpole" => "tadpole");
+    // Indexed by `VexRenderState.isCharging`.
+    const VEX_TEX: &[&[ResourceId]] = tex_table!("illager" => "vex", "vex_charging");
     const DRAGON_TEX: &[&[ResourceId]] = tex_table!("enderdragon" => "dragon");
     const DRAGON_EYES_TEX: &[&[ResourceId]] = tex_table!("enderdragon" => "dragon_eyes");
     const ENDERMAN_TEX: &[&[ResourceId]] = tex_table!("enderman" => "enderman");
@@ -2297,11 +2298,11 @@ fn mob_definitions() -> Vec<MobDef> {
             adult_overlays: vec![],
             baby_overlays: vec![],
         },
-        // Vanilla `TadpoleRenderer`: no layers.
+        // Vanilla `VexRenderer`: `entityTranslucent` body, `ItemInHandLayer`.
         MobDef {
-            kind: EntityKind::Tadpole,
-            anim: AnimationType::Tadpole,
-            adult: vec![opaque(entity_model::bake_tadpole_model(), TADPOLE_TEX, 16)],
+            kind: EntityKind::Vex,
+            anim: AnimationType::Vex,
+            adult: vec![translucent(entity_model::bake_vex_model(), VEX_TEX, 32)],
             baby: None,
             adult_overlays: vec![],
             baby_overlays: vec![],
@@ -3613,9 +3614,17 @@ impl EntityRenderer {
             AnimationType::Endermite => {
                 entity_model::compute_endermite_anim(model, info.age_in_ticks)
             }
-            AnimationType::Tadpole => {
-                entity_model::compute_tadpole_anim(model, info.age_in_ticks, info.is_in_water)
-            }
+            AnimationType::Vex => entity_model::compute_vex_anim(
+                model,
+                &entity_model::VexState {
+                    head_x_rot_deg: info.head_x_rot_deg,
+                    local_head_y_rot_deg: local_head_y,
+                    age_in_ticks: info.age_in_ticks,
+                    is_charging: info.variant_index != 0,
+                    item_in_right_hand: info.held_items[0].is_some(),
+                    item_in_left_hand: info.held_items[1].is_some(),
+                },
+            ),
             AnimationType::Silverfish => {
                 entity_model::compute_silverfish_anim(model, info.age_in_ticks)
             }
@@ -4071,15 +4080,23 @@ impl EntityRenderer {
                 | EntityKind::Evoker
                 | EntityKind::Illusioner
                 | EntityKind::ArmorStand
+                | EntityKind::Vex
         ) {
             return None;
         }
         let [right, left] = self.part_frames(info, anchor, ["right_arm", "left_arm"])?;
         // `ItemInHandLayer.useBabyOffset`: never for an armor stand.
         let baby_offset = info.is_baby && info.entity_kind != EntityKind::ArmorStand;
+        let to_hand = |right_arm: bool| {
+            if info.entity_kind == EntityKind::Vex {
+                entity_model::vex_hand_transform(right_arm)
+            } else {
+                glam::Mat4::IDENTITY
+            }
+        };
         Some([
-            right * held_item::arm_to_item(true, baby_offset),
-            left * held_item::arm_to_item(false, baby_offset),
+            right * to_hand(true) * held_item::arm_to_item(true, baby_offset),
+            left * to_hand(false) * held_item::arm_to_item(false, baby_offset),
         ])
     }
 

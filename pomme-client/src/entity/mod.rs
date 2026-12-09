@@ -1335,14 +1335,19 @@ pub(crate) fn living_entity_aabb(entity: &LivingEntity) -> Aabb {
 
 /// Per-kind `pushEntities` / `doPush` overrides. Team rules, spectators and
 /// shared vehicles are the caller's `pusher_allowed` filter.
-// TODO: once these kinds are modeled: Vex ticks with noPhysics (no push),
-// and Warden / Creaking gate the reciprocal impulse in isPushable.
+// TODO: once these kinds are modeled: Warden / Creaking gate the reciprocal
+// impulse in isPushable.
 fn pushes_local_player(entity: &LivingEntity) -> bool {
     // `Parrot.doPush` skips players; `ArmorStand.isPushable` keeps stands out
-    // of the player's `getPushableEntities`; the dragon has `noPhysics`.
+    // of the player's `getPushableEntities`; the dragon and `Vex.tick` run with
+    // `noPhysics`.
     !matches!(
         entity.entity_type,
-        EntityKind::Bat | EntityKind::Parrot | EntityKind::ArmorStand | EntityKind::EnderDragon
+        EntityKind::Bat
+            | EntityKind::Parrot
+            | EntityKind::ArmorStand
+            | EntityKind::EnderDragon
+            | EntityKind::Vex
     )
 }
 
@@ -2877,7 +2882,7 @@ impl EntityStore {
             }
             (EntityKind::Wither, 19, Int(t)) => entity.wither.invulnerable_ticks = t,
             (EntityKind::Ghast, 16, Bool(b)) => entity.is_charging = b,
-            (EntityKind::Blaze, 16, Byte(f)) => entity.is_charging = f & 1 != 0,
+            (EntityKind::Blaze | EntityKind::Vex, 16, Byte(f)) => entity.is_charging = f & 1 != 0,
             (EntityKind::Piglin, 17, Bool(b)) => entity.is_baby = b,
             (EntityKind::Piglin, 18, Bool(b)) => entity.is_charging_crossbow = b,
             (EntityKind::Piglin, 19, Bool(b)) => entity.is_dancing = b,
@@ -3557,7 +3562,7 @@ pub fn is_living_mob(kind: &EntityKind) -> bool {
                 | EntityKind::Silverfish
                 | EntityKind::Ravager
                 | EntityKind::Endermite
-                | EntityKind::Tadpole
+                | EntityKind::Vex
                 | EntityKind::Villager
                 | EntityKind::Enderman
                 | EntityKind::Slime
@@ -4335,13 +4340,16 @@ mod tests {
         assert_eq!(living_entity_dimensions(happy).width, 4.0 * 0.2375);
     }
 
-    /// `Tadpole.AGE_LOCKED` (17), past `AbstractFish.FROM_BUCKET`.
+    /// `Vex.DATA_FLAGS_ID` (16): bit 1 is `isCharging`, which picks its
+    /// texture.
     #[test]
-    fn a_tadpole_locks_its_age_at_index_17() {
+    fn a_vex_charges_with_flag_one() {
         let mut store = EntityStore::new();
-        spawn(&mut store, 1, EntityKind::Tadpole, Position::default());
-        store.apply_entity_data(1, 17, MetaValue::Bool(true));
-        assert!(store.living[&1].age_locked);
+        spawn(&mut store, 1, EntityKind::Vex, Position::default());
+        store.apply_entity_data(1, 16, MetaValue::Byte(0x01));
+        assert!(store.living[&1].is_charging);
+        store.apply_entity_data(1, 16, MetaValue::Byte(0x00));
+        assert!(!store.living[&1].is_charging);
     }
 
     /// `Blaze.DATA_FLAGS_ID` (16): bit 1 is `isCharged`, which `Blaze.isOnFire`
