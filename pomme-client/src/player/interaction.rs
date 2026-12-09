@@ -115,6 +115,8 @@ pub struct EntityUse<'a> {
     /// Every vehicle's passengers.
     pub passengers: &'a HashMap<i32, Vec<i32>>,
     pub item_tags: &'a ItemTags,
+    /// Whether a tab list entry is in spectator mode.
+    pub is_spectator: &'a dyn Fn(&crate::entity::LivingEntity) -> bool,
     /// The dimension's `WATER_EVAPORATES`, which a bucket of water reads.
     pub water_evaporates: bool,
 }
@@ -1049,6 +1051,7 @@ impl InteractionState {
                     self.use_item(
                         sender,
                         audio,
+                        &world,
                         player_pos,
                         eye_pos,
                         look,
@@ -1171,9 +1174,13 @@ impl InteractionState {
                 return UseResult::Success { swing: false };
             }
         }
+        // Vanilla `performUseItemOn`: an item on cooldown passes before
+        // `useOn`.
+        if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
+            return UseResult::Pass;
+        }
         if let Some(stack) = held
             && let Some(fire) = FireItem::of(stack.kind)
-            && !self.item_cooldowns.is_on_cooldown(stack)
         {
             let table = block_registry.block_state_table();
             return if use_fire_item(fire, table, chunks, audio, hit) {
@@ -1182,8 +1189,22 @@ impl InteractionState {
                 UseResult::Fail
             };
         }
-        // TODO: other `Item.useOn` successes (hoes, bone meal, ...) pass here
-        // and fall through to `useItem`.
+        // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
+        // bone meal, paintings, ...) pass here and fall through to `useItem`.
+        if let Some(stack) = held
+            && let Some(result) = self.item_use_on(
+                world,
+                audio,
+                hit,
+                stack,
+                id,
+                blocking_intent,
+                player_pos,
+                dirty_chunks,
+            )
+        {
+            return result;
+        }
         if place_block.is_none() {
             let placed = held.is_some_and(|stack| {
                 predict_place_sound(
@@ -1370,6 +1391,14 @@ impl InteractionState {
             } else {
                 UseResult::Fail
             };
+        }
+        let item = item_resource_name(stack.kind);
+        let view = look.as_vec().as_dvec3();
+        if is_boat_item(&item) {
+            return self.boat_use(world, stack, eye_pos, view);
+        }
+        if is_spawn_egg_item(&item) {
+            return self.spawn_egg_use(world, eye_pos, view);
         }
 
         if stack.kind == ItemKind::Bow {
