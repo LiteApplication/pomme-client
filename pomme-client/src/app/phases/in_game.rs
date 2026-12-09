@@ -3385,6 +3385,7 @@ fn run_ticks(
             .tick(&game.chunk_store, game.block_registry.block_state_table());
         game.block_entity_anim.tick();
         game.chunk_store.block_entities.tick_client();
+        tick_spawners(game, gfx.renderer.camera_render_position());
         crate::world::conduit::tick_conduits(
             &mut game.chunk_store,
             game.block_registry.block_state_table(),
@@ -5955,6 +5956,13 @@ pub fn update_game(
                                     .map(|transformation| (0, transformation))
                             }),
                         banner: banner.map(|banner| banner_render(banner, be, *pos)),
+                        pot: (be.kind == BlockEntityKind::DecoratedPot).then(|| {
+                            let [back, left, right, front] =
+                                decorated_pot_patterns(&be.nbt, &game.registries);
+                            PotRender {
+                                sides: [front, back, left, right],
+                            }
+                        }),
                         conduit: be.conduit.as_ref().map(|conduit| {
                             crate::renderer::ConduitRender {
                                 is_active: conduit.is_active,
