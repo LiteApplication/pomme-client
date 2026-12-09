@@ -7,8 +7,8 @@ use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
-use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
-use uuid::Uuid;
+use pomme_registry::builtin::{BlockEntityKind, EntityKind};
+use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
 
 use crate::app::core::{AppCore, PlayerInputState, credits_key_mask};
 use crate::app::input::{Action, InputKey, KeyBindings};
@@ -29,7 +29,7 @@ use crate::entity::{
     living_entity_dimensions,
 };
 use crate::net::connection::ConnectionHandle;
-use crate::particle::ServerParticleKind;
+use crate::player::LocalPlayer;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, send_use_swing,
 };
@@ -3356,32 +3356,13 @@ fn run_ticks(
         core.remove_entities(&mut gfx.renderer, game, &discarded);
         game.position_non_living_riders();
         let camera_pos = gfx.renderer.camera_render_position();
-        // `PrimedTnt.tick`'s `SMOKE`, added during `tickEntities`.
-        for pos in game.non_living_store.take_smoke() {
+        // The particles entities add during `tickEntities`.
+        for particle in game.non_living_store.take_particles() {
             game.particle_store.add_server_particle(
-                ServerParticleKind::Smoke,
+                particle.kind,
                 false,
-                pos,
-                glam::DVec3::ZERO,
-                camera_pos,
-            );
-        }
-        for pos in game.non_living_store.take_large_smoke() {
-            game.particle_store.add_server_particle(
-                ServerParticleKind::LargeSmoke,
-                false,
-                pos,
-                glam::DVec3::ZERO,
-                camera_pos,
-            );
-        }
-        // `ShulkerBullet.tick`'s `END_ROD`.
-        for pos in game.non_living_store.take_end_rod() {
-            game.particle_store.add_server_particle(
-                ServerParticleKind::EndRod,
-                false,
-                pos,
-                glam::DVec3::ZERO,
+                particle.pos,
+                particle.velocity,
                 camera_pos,
             );
         }
@@ -5525,6 +5506,7 @@ pub fn update_game(
                     guardian: guardian_anims(e, partial_tick, game, camera_eye),
                     creaking: extras.creaking,
                     warden: extras.warden,
+                    breeze: extras.breeze,
                     arrow_shake: 0.0,
                     crystal_shows_bottom: true,
                     crystal_beam: e.ender_dragon.nearest_crystal.map(|crystal| {
@@ -6960,6 +6942,7 @@ struct EntityExtras {
     illager: crate::renderer::entity_model::IllagerAnims,
     creaking: crate::renderer::entity_model::CreakingAnims,
     warden: crate::renderer::entity_model::WardenAnims,
+    breeze: crate::renderer::entity_model::BreezeAnims,
     golem_attack_ticks: f32,
     golem_offer_flower_ticks: u32,
 }
@@ -6968,6 +6951,12 @@ struct EntityExtras {
 const SLOT0_TINTS: [Option<[f32; 4]>; MAX_OVERLAYS] = {
     let mut tints = [None; MAX_OVERLAYS];
     tints[0] = Some(WHITE_TINT);
+    tints
+};
+
+const SLOT01_TINTS: [Option<[f32; 4]>; MAX_OVERLAYS] = {
+    let mut tints = SLOT0_TINTS;
+    tints[1] = Some(WHITE_TINT);
     tints
 };
 
@@ -7281,6 +7270,23 @@ fn entity_extras(
         // `PhantomRenderer.extractRenderState`, `setupRotations` and `scale`,
         // and its `PhantomEyesLayer`.
         EntityKind::Warden => warden_extras(e, alpha),
+        // `BreezeRenderer.extractRenderState` and its wind and eyes layers.
+        EntityKind::Breeze => {
+            let b = &e.breeze;
+            let clock = |start: Option<u32>| start.map(|start| anim_clock_secs(e, start, alpha));
+            EntityExtras {
+                breeze: crate::renderer::entity_model::BreezeAnims {
+                    idle: clock(b.idle_start()),
+                    shoot: clock(b.shoot_start()),
+                    slide: clock(b.slide_start()),
+                    slide_back: clock(b.slide_back_start()),
+                    inhale: clock(b.inhale_start()),
+                    long_jump: clock(b.long_jump_start()),
+                },
+                overlay_tints: SLOT01_TINTS,
+                ..Default::default()
+            }
+        }
         // `CreakingRenderer.extractRenderState` and its eyes layer.
         EntityKind::Creaking => {
             let c = &e.creaking;
@@ -8498,6 +8504,7 @@ fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
             root: root(game.player.entity_id),
             is_player: true,
             takes_arrow: false,
+            deflects_arrows: false,
         });
     }
     for (&id, e) in &game.entity_store.living {
@@ -8511,6 +8518,7 @@ fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
                 is_player: e.entity_type == EntityKind::Player,
                 // `VehicleEntity.hurtClient` and `RemotePlayer.hurtClient`.
                 takes_arrow: boat || e.entity_type == EntityKind::Player,
+                deflects_arrows: DEFLECTS_PROJECTILES.contains(&e.entity_type),
             });
         }
     }
@@ -8525,6 +8533,7 @@ fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
                 root: root(id),
                 is_player: false,
                 takes_arrow: e.hurt_client(),
+                deflects_arrows: false,
             });
         }
     }
@@ -8537,6 +8546,7 @@ fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
             root: root(id),
             is_player: false,
             takes_arrow: false,
+            deflects_arrows: false,
         });
     }
     targets
