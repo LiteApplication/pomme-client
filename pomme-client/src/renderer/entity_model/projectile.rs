@@ -1,5 +1,6 @@
-//! Arrows and the thrown trident (`ArrowModel`, `TridentModel`) and llama
-//! spit (`LlamaSpitModel`). None of their renderers flips the model (each
+//! Arrows and the thrown trident (`ArrowModel`, `TridentModel`), wither
+//! skulls (`SkullModel`) and llama spit (`LlamaSpitModel`). None of their
+//! renderers flips the model (each
 //! submits it straight after its own rotations), so they bake in vanilla's
 //! literal y-up space.
 
@@ -91,6 +92,29 @@ pub fn bake_trident_model() -> BakedEntityModel {
         ),
     ];
     bake_model_y_up(parts, 32, 32)
+}
+
+/// Vanilla `WitherSkullRenderer.createSkullLayer`, 64x64.
+pub fn bake_wither_skull_model() -> BakedEntityModel {
+    bake_model_y_up(
+        vec![vpart(
+            "head",
+            None,
+            Vec3::ZERO,
+            vec![vbox((0, 35), (-4.0, -8.0, -4.0), (8.0, 8.0, 8.0))],
+        )],
+        64,
+        64,
+    )
+}
+
+/// `WitherSkullRenderer.submit`'s `scale(-1, -1, 1)` and
+/// `SkullModel.setupAnim`'s head turn, from the entity's yaw and pitch in
+/// degrees.
+pub fn wither_skull_body_transform(y_rot_deg: f32, x_rot_deg: f32) -> Mat4 {
+    Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
+        * Mat4::from_rotation_y(y_rot_deg.to_radians())
+        * Mat4::from_rotation_x(x_rot_deg.to_radians())
 }
 
 /// `LlamaSpitRenderer.submit`'s lift.

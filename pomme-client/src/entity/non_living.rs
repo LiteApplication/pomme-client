@@ -139,6 +139,8 @@ const SHAKE_TIME: i32 = 7;
 /// `AbstractArrow.ID_FLAGS`' crit and no-physics bits.
 const FLAG_CRIT: u8 = 1;
 const FLAG_NO_PHYSICS: u8 = 2;
+/// `ProjectileUtil.rotateTowardsMovement`'s rotation speed.
+const HURTING_ROTATION_SPEED: f32 = 0.2;
 /// `LlamaSpit.getDefaultGravity`.
 const LLAMA_SPIT_GRAVITY: f64 = 0.06;
 /// `LinearInterpolationHandler`'s default step count.
@@ -1656,6 +1658,33 @@ fn tick_thrown(
     }
 }
 
+/// `ShulkerBullet.tick` on the client: it drifts along its velocity, turns
+/// halfway towards it and leaves an `END_ROD` where it was; homing and hits
+/// are server-side.
+fn tick_shulker_bullet(e: &mut NonLivingEntity, particles: &mut Vec<EntityParticle>) {
+    let movement = e.velocity;
+    e.position += movement;
+    rotate_towards_movement(e, 0.5);
+    particles.push(EntityParticle::at_rest(
+        ServerParticleKind::EndRod,
+        *e.position - movement + DVec3::Y * 0.15,
+    ));
+}
+
+/// `ProjectileUtil.rotateTowardsMovement`.
+fn rotate_towards_movement(e: &mut NonLivingEntity, speed: f32) {
+    let movement = e.velocity;
+    if movement.length_squared() == 0.0 {
+        return;
+    }
+    let y_rot = atan2_degrees(movement.z, movement.x) + 90.0;
+    let x_rot = atan2_degrees(movement.x.hypot(movement.z), movement.y) - 90.0;
+    e.prev_x_rot = wrap_towards(e.prev_x_rot, x_rot);
+    e.prev_y_rot = wrap_towards(e.prev_y_rot, y_rot);
+    e.x_rot = glam::FloatExt::lerp(e.prev_x_rot, x_rot, speed);
+    e.y_rot = glam::FloatExt::lerp(e.prev_y_rot, y_rot, speed);
+}
+
 /// `LlamaSpit.tick` as the client runs it: false once it touches no air or
 /// water, which it discards; hits are the server's.
 // TODO: its SPIT particles on spawn (`recreateFromPacket`).
@@ -1690,33 +1719,6 @@ fn touches_no_air(e: &NonLivingEntity, world: &TickWorld<'_>) -> bool {
     !(min.x..=max.x)
         .flat_map(|x| (min.y..=max.y).flat_map(move |y| (min.z..=max.z).map(move |z| (x, y, z))))
         .any(|(x, y, z)| is_air(x, y, z))
-}
-
-/// `ShulkerBullet.tick` on the client: it drifts along its velocity, turns
-/// halfway towards it and leaves an `END_ROD` where it was; homing and hits
-/// are server-side.
-fn tick_shulker_bullet(e: &mut NonLivingEntity, particles: &mut Vec<EntityParticle>) {
-    let movement = e.velocity;
-    e.position += movement;
-    rotate_towards_movement(e, 0.5);
-    particles.push(EntityParticle::at_rest(
-        ServerParticleKind::EndRod,
-        *e.position - movement + DVec3::Y * 0.15,
-    ));
-}
-
-/// `ProjectileUtil.rotateTowardsMovement`.
-fn rotate_towards_movement(e: &mut NonLivingEntity, speed: f32) {
-    let movement = e.velocity;
-    if movement.length_squared() == 0.0 {
-        return;
-    }
-    let y_rot = atan2_degrees(movement.z, movement.x) + 90.0;
-    let x_rot = atan2_degrees(movement.x.hypot(movement.z), movement.y) - 90.0;
-    e.prev_x_rot = wrap_towards(e.prev_x_rot, x_rot);
-    e.prev_y_rot = wrap_towards(e.prev_y_rot, y_rot);
-    e.x_rot = glam::FloatExt::lerp(e.prev_x_rot, x_rot, speed);
-    e.y_rot = glam::FloatExt::lerp(e.prev_y_rot, y_rot, speed);
 }
 
 /// `FireworkRocketEntity.tick`'s free flight; an attached rocket isn't drawn.

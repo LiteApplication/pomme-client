@@ -21,7 +21,7 @@ use crate::renderer::Renderer;
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
 use crate::renderer::chunk::mesher::MeshDispatcher;
 use crate::renderer::chunk::moving_blocks::MovingBlockRender;
-use crate::renderer::entity_model::llama_spit_body_transform;
+use crate::renderer::entity_model::{llama_spit_body_transform, wither_skull_body_transform};
 use crate::renderer::pipelines::custom_geometry::{
     CustomQuad, CustomRender, CustomTexture, CustomVertex,
 };
@@ -178,6 +178,25 @@ fn push_entity(
         kind if is_arrow(kind) => out
             .entities
             .push(arrow(e, position, partial, outline, light())),
+        // `WindChargeRenderer`: no turn, just the model's own spin.
+        kind if is_wind_charge(kind) => out.entities.push(EntityRenderInfo {
+            position,
+            entity_kind: kind,
+            // `entity_matrix` turns by 180 minus this: no turn.
+            body_y_rot_deg: 180.0,
+            age_in_ticks: e.tick_count as f32 + partial,
+            outline_color: outline,
+            light: light(),
+            ..Default::default()
+        }),
+        EntityKind::WitherSkull => {
+            out.entities
+                .push(wither_skull(e, position, partial, outline, light()))
+        }
+        EntityKind::DragonFireball => {
+            out.quads
+                .push(dragon_fireball(relative, frame.orientation, light()));
+        }
         EntityKind::LlamaSpit => {
             out.entities
                 .push(llama_spit(e, position, partial, outline, light()))
@@ -401,6 +420,59 @@ fn arrow(
         outline_color,
         light,
         ..Default::default()
+    }
+}
+
+/// `WitherSkullRenderer`: the skull model, `dangerous` picking the
+/// invulnerable texture.
+fn wither_skull(
+    e: &NonLivingEntity,
+    position: Position,
+    partial: f32,
+    outline_color: Option<u32>,
+    light: LightLevels,
+) -> EntityRenderInfo {
+    EntityRenderInfo {
+        position,
+        entity_kind: e.kind,
+        // `entity_matrix` turns by 180 - this: no turn.
+        body_y_rot_deg: 180.0,
+        body_transform: Some(wither_skull_body_transform(
+            e.lerped_y_rot(partial),
+            e.lerped_x_rot(partial),
+        )),
+        variant_index: u32::from(e.dangerous),
+        outline_color,
+        light,
+        ..Default::default()
+    }
+}
+
+/// `DragonFireballRenderer.submit`: a camera-facing quad of the texture,
+/// doubled, its middle a quarter block above the entity's feet.
+fn dragon_fireball(relative: Vec3, orientation: Mat3, light: LightLevels) -> CustomQuad {
+    let pose = Mat4::from_translation(relative)
+        * Mat4::from_scale(Vec3::splat(DRAGON_FIREBALL_SCALE))
+        * Mat4::from_mat3(orientation);
+    let normal = crate::renderer::entity_model::pack_normal(orientation * Vec3::Y);
+    let vertex = |x: f32, y: f32, u: f32, v: f32| CustomVertex {
+        position: pose
+            .transform_point3(Vec3::new(x - 0.5, y - 0.25, 0.0))
+            .into(),
+        uv: [u, v],
+        color: [255; 4],
+        normal,
+        light: light.lane(),
+    };
+    CustomQuad {
+        texture: CustomTexture::DragonFireball,
+        render: CustomRender::CutoutNoCull,
+        corners: [
+            vertex(0.0, 0.0, 0.0, 1.0),
+            vertex(1.0, 0.0, 1.0, 1.0),
+            vertex(1.0, 1.0, 1.0, 0.0),
+            vertex(0.0, 1.0, 0.0, 0.0),
+        ],
     }
 }
 
