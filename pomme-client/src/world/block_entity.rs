@@ -16,6 +16,7 @@ use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::block_entity_model::SkullKind;
 use crate::ui::common::HeadProfile;
 use crate::world::block::{BlockStateData, PropMap};
+use crate::world::conduit::ConduitState;
 use crate::world::spawner::{Spawner, TrialSpawner, TrialSpawnerState};
 
 #[derive(Clone)]
@@ -87,8 +88,8 @@ impl StoredBlockEntity {
 
     /// `BlockEntity.loadWithComponents` on the entity already at its
     /// position: a gateway keeps its cooldown, a spawner, a trial spawner
-    /// and a vault their spin and a pot its wobble, which their data doesn't
-    /// carry.
+    /// and a vault their spin, a pot its wobble and a skull its animation,
+    /// which their data doesn't carry.
     pub fn load_over(mut self, old: Option<&Self>) -> Self {
         if let (Some(gateway), Some(old)) = (&mut self.gateway, old.and_then(|old| old.gateway)) {
             gateway.teleport_cooldown = old.teleport_cooldown;
