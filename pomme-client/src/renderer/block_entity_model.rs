@@ -563,6 +563,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_decorated_pot_is_its_base_then_four_one_face_sides() {
+        let model = bake_decorated_pot_model();
+        let names: Vec<_> = model.parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["neck", "top", "bottom", "front", "back", "left", "right"]
+        );
+        let counts: Vec<_> = model.part_ranges.iter().map(|&(_, count)| count).collect();
+        // Two boxes of six faces; each plane's six faces, one split where the
+        // texture wraps; one face for each side.
+        assert_eq!(counts, [72, 42, 42, 6, 6, 6, 6]);
+    }
+
+    #[test]
     fn the_conduit_has_a_part_for_each_of_its_models() {
         let [shell, cage, wind, eye] = bake_conduit_models();
         assert!(shell.parts[0].cubes.len() == 1);

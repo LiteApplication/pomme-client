@@ -34,7 +34,17 @@ pub struct BlockEntityRenderInfo {
     /// `yaw`.
     pub placement: Option<(u32, glam::Mat4)>,
     pub banner: Option<BannerRender>,
+    pub pot: Option<PotRender>,
     pub conduit: Option<ConduitRender>,
+}
+
+/// A decorated pot's four sides.
+pub struct PotRender {
+    /// `DecoratedPotRenderer.getSideSprite`'s pattern `asset_id` per side, in
+    /// front, back, left, right; `None` is the blank side.
+    pub sides: [Option<String>; 4],
+}
+
 }
 
 /// `ConduitRenderState`, with the camera the eye faces and the tick the wind
@@ -739,6 +749,7 @@ fn base_kind_definitions() -> Vec<KindDef> {
             models: vec![block_entity_model::bake_decorated_pot_model()],
             tex_variants: DECORATED_POT_TEXTURES,
             tex_size: 32,
+            mip_frame_height: None,
         },
     ]
 }
@@ -823,23 +834,27 @@ impl BlockEntityPipeline {
             );
             entries.insert(def.kind, entry);
         }
-        let banner_patterns = banner_pattern_ids(resources)
-            .into_iter()
-            .map(|(asset_id, id)| {
-                let slot = build_texture_slot(
-                    device,
-                    texture_layout,
-                    texture_sampler,
-                    resources,
-                    &[id],
-                    64,
-                    None,
-                    &mut pending_uploads,
-                    &mut staging_to_free,
-                );
-                (asset_id, slot)
-            })
-            .collect();
+        let mut texture_set = |dir| {
+            entity_texture_ids(resources, dir)
+                .into_iter()
+                .map(|(asset_id, id)| {
+                    let slot = build_texture_slot(
+                        device,
+                        texture_layout,
+                        texture_sampler,
+                        resources,
+                        &[id],
+                        64,
+                        None,
+                        &mut pending_uploads,
+                        &mut staging_to_free,
+                    );
+                    (asset_id, slot)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let banner_patterns = texture_set(BANNER_PATTERN_DIR);
+        let pot_sides = texture_set(DECORATED_POT_DIR);
 
         util::upload_images_batched(device, &pending_uploads);
 
@@ -925,8 +940,49 @@ impl BlockEntityPipeline {
         self.draw_banner_patterns(pass, frame, anchor, items);
     }
 
+    /// `DecoratedPotRenderer.submit`: each side in its pattern's texture.
+    fn draw_pot_sides(
+        &self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        anchor: glam::DVec3,
+        items: &[BlockEntityRenderInfo],
+    ) {
+        let Some(entry) = self.entries.get(&BlockEntityKind::DecoratedPot) else {
+            return;
+        };
+        for (info, pot) in items
+            .iter()
+            .filter_map(|info| Some((info, info.pot.as_ref()?)))
+        {
+            let model = placed_model(entry, info);
+            let model_mat = model_matrix(info, model, anchor);
+            let transforms = model.compute_part_transforms(&PartAnim::default());
+            pass.set_vertex_buffer(0, entry.vertex_buffer.handle());
+            for (side, asset_id) in pot.sides.iter().enumerate() {
+                let part = block_entity_model::POT_BASE_PARTS + side;
+                let Some(slot) = self
+                    .pot_sides
+                    .get(asset_id.as_deref().unwrap_or(POT_SIDE_BLANK))
+                    .or_else(|| self.pot_sides.get(POT_SIDE_BLANK))
+                else {
+                    continue;
+                };
+                let (start, count) = model.part_ranges[part];
+                self.bind_texture(pass, frame, slot.set);
+                push_part(pass, model_mat * transforms[part], WHITE_TINT, info.light);
+                pass.draw(count, 1, start, 0);
+            }
+            }
+        }
+    }
+
     /// `ConduitRenderer.submit`.
     fn draw_conduit(
+        &self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        anchor: glam::DVec3,
         &self,
         pass: &mut rhi::backend::RenderPassEncoder,
         frame: usize,
