@@ -35,6 +35,12 @@ pub struct StoredBlockEntity {
     pub pot_wobble: Option<PotWobble>,
     /// A vault's display item and its spin.
     pub vault: Option<VaultDisplay>,
+    /// A conduit's animation state.
+    pub conduit: Option<ConduitState>,
+    /// A skull's mouth and ear animation.
+    pub skull: Option<SkullAnimation>,
+    /// A skull's owner, whose skin a player head draws.
+    pub owner: Option<HeadProfile>,
     /// A shelf's items.
     pub shelf: Option<ShelfDisplay>,
 }
@@ -55,6 +61,9 @@ impl StoredBlockEntity {
         let spawner = (kind == BlockEntityKind::MobSpawner).then(|| Spawner::from_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
+        let conduit = (kind == BlockEntityKind::Conduit).then(|| ConduitState::from_nbt(&nbt));
+        let skull = (kind == BlockEntityKind::Skull).then(SkullAnimation::default);
+        let owner = skull.and_then(|_| HeadProfile::of_skull_nbt(&nbt));
         let shelf =
             (kind == BlockEntityKind::Shelf).then(|| ShelfDisplay::from_nbt(&nbt, registries));
         Self {
@@ -65,6 +74,9 @@ impl StoredBlockEntity {
             spawner,
             pot_wobble: None,
             vault,
+            conduit,
+            skull,
+            owner,
             shelf,
         }
     }
@@ -135,15 +147,6 @@ impl PotWobble {
     }
 }
 
-/// An enchantment's place in the connection's registry.
-fn enchantment_ids(registries: &RegistryHolder) -> impl Fn(&Identifier) -> Option<Enchantment> {
-    move |name| {
-        registries
-            .index_of(&ENCHANTMENT_REGISTRY.into(), name)
-            .map(Enchantment::new_raw)
-    }
-}
-
 /// Vanilla `ShelfBlockEntity`'s items and whether they sit on the shelf's
 /// bottom.
 #[derive(Clone, Debug, Default)]
@@ -159,7 +162,6 @@ impl ShelfDisplay {
     /// `ShelfBlockEntity.loadAdditional`: `ContainerHelper.loadAllItems`'
     /// slotted stacks and `align_items_to_bottom`.
     fn from_nbt(nbt: &NbtCompound, registries: &RegistryHolder) -> Self {
-        let enchantments = enchantment_ids(registries);
         let mut items: [Option<ItemStackData>; Self::SLOTS] = Default::default();
         for entry in nbt
             .list("Items")
@@ -169,7 +171,8 @@ impl ShelfDisplay {
         {
             let slot = usize::from(entry.byte("Slot").unwrap_or(0) as u8);
             if let Some(item) = items.get_mut(slot) {
-                *item = stack_from_nbt(entry, &enchantments);
+                *item = ItemStack::from_nbt(entry, &SessionNames(registries))
+                    .and_then(|stack| stack.as_present().cloned());
             }
         }
         Self {
@@ -197,7 +200,8 @@ impl VaultDisplay {
         let item = nbt
             .compound("shared_data")
             .and_then(|shared| shared.compound("display_item"))
-            .and_then(|item| stack_from_nbt(item, &enchantment_ids(registries)));
+            .and_then(|item| ItemStack::from_nbt(item, &SessionNames(registries)))
+            .and_then(|stack| stack.as_present().cloned());
         Self {
             item,
             ..Self::default()

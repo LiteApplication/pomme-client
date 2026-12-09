@@ -11,7 +11,7 @@ pub use pomme_protocol::serverbound::InteractionHand;
 use pomme_protocol::serverbound::{BlockHit, GamePacket, PlayerAction as Action};
 use pomme_protocol::wire;
 use pomme_registry::HolderSet;
-use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
+use pomme_registry::builtin::{BlockEntityKind, DataComponentKind, EntityKind, ItemKind};
 
 use crate::app::input::{self, InputState};
 use crate::attribute::{AttributeKind, AttributeMap};
