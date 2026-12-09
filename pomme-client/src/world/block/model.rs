@@ -13,7 +13,7 @@ use super::json_bundle::JsonBundle;
 use super::render_assets::{FaceTextures, LoadProgress, Tint};
 use crate::assets::AssetId;
 use crate::renderer::block_entity_model::{
-    POT_BASE_PARTS, SkullKind, bake_decorated_pot_model, bake_shield_model, bake_skull_model,
+    SkullKind, bake_conduit_models, bake_shield_model, bake_skull_model,
 };
 use crate::renderer::chunk::mesher::Colormap;
 use crate::renderer::entity_model::{PartAnim, cube_face_positions, cube_face_uvs};
@@ -1172,14 +1172,19 @@ pub fn bake_item_models(
     );
     register_special("shield", &shield, model);
 
-    // `DecoratedPotSpecialRenderer` with the blank sides; `pot_item_variant`
-    // gives the stacks with sherds theirs.
-    let pot = resolve_model("item/decorated_pot", inputs, &mut model_cache);
-    register_special(
-        "decorated_pot",
-        &pot,
-        bake_decorated_pot_item_model(pot.gui_transform, pot.gui_light),
+    // `ConduitSpecialRenderer`: the shell under the item's translation
+    // (0.5, 0.5, 0.5).
+    let conduit = resolve_model("item/conduit", inputs, &mut model_cache);
+    let [shell, ..] = bake_conduit_models();
+    let model = bake_entity_item_model(
+        &shell,
+        Mat4::from_translation(Vec3::splat(0.5)),
+        "entity/conduit/base",
+        (32, 16),
+        conduit.gui_transform,
+        conduit.gui_light,
     );
+    register_special("conduit", &conduit, model);
 
     // `BlockStateDefinitions.getItemFrameFakeState`'s models, which
     // `ItemFrameRenderer` draws the frame with.

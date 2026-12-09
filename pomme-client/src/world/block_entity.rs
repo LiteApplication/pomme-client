@@ -13,8 +13,8 @@ use crate::net::item_codec::SessionNames;
 use crate::net::registry_holder::RegistryHolder;
 use crate::physics::movement::mth_sin;
 use crate::position::{BlockPos, ChunkPos};
-use crate::world::block::{BlockStateData, PropMap};
-use crate::world::spawner::Spawner;
+use crate::world::block::BlockStateData;
+use crate::world::conduit::ConduitState;
 
 #[derive(Clone)]
 pub struct StoredBlockEntity {
@@ -26,10 +26,7 @@ pub struct StoredBlockEntity {
     pub sign: Option<Box<SignTexts>>,
     /// An end gateway's beam timers.
     pub gateway: Option<GatewayBeam>,
-    /// A mob spawner's spin and delay.
-    pub spawner: Option<Spawner>,
-    /// A decorated pot's last wobble.
-    pub pot_wobble: Option<PotWobble>,
+    pub conduit: Option<ConduitState>,
     /// A vault's display item and its spin.
     pub vault: Option<VaultDisplay>,
 }
@@ -47,7 +44,7 @@ impl StoredBlockEntity {
         let sign = matches!(kind, BlockEntityKind::Sign | BlockEntityKind::HangingSign)
             .then(|| Box::new(SignTexts::from_nbt(&nbt)));
         let gateway = (kind == BlockEntityKind::EndGateway).then(|| GatewayBeam::from_nbt(&nbt));
-        let spawner = (kind == BlockEntityKind::MobSpawner).then(|| Spawner::from_nbt(&nbt));
+        let conduit = (kind == BlockEntityKind::Conduit).then(|| ConduitState::from_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
         Self {
@@ -55,8 +52,7 @@ impl StoredBlockEntity {
             nbt,
             sign,
             gateway,
-            spawner,
-            pot_wobble: None,
+            conduit,
             vault,
         }
     }
@@ -68,12 +64,11 @@ impl StoredBlockEntity {
         if let (Some(gateway), Some(old)) = (&mut self.gateway, old.and_then(|old| old.gateway)) {
             gateway.teleport_cooldown = old.teleport_cooldown;
         }
-        if let (Some(spawner), Some(old)) =
-            (&mut self.spawner, old.and_then(|old| old.spawner.as_ref()))
+        if let (Some(conduit), Some(old)) =
+            (&mut self.conduit, old.and_then(|old| old.conduit.as_ref()))
         {
-            spawner.keep_spin(old);
+            *conduit = std::mem::take(conduit).load_over(old);
         }
-        self.pot_wobble = old.and_then(|old| old.pot_wobble);
         if let (Some(vault), Some(old)) = (&mut self.vault, old.and_then(|old| old.vault.as_ref()))
         {
             vault.spin = old.spin;
@@ -225,6 +220,7 @@ pub fn rendered_kind(name: &str) -> Option<BlockEntityKind> {
         "decorated_pot" => Some(BlockEntityKind::DecoratedPot),
         "end_portal" => Some(BlockEntityKind::EndPortal),
         "end_gateway" => Some(BlockEntityKind::EndGateway),
+        "conduit" => Some(BlockEntityKind::Conduit),
         _ => None,
     }
 }
@@ -264,7 +260,7 @@ fn is_synthesized(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::EnderChest
             | BlockEntityKind::ShulkerBox
             | BlockEntityKind::Banner
-            | BlockEntityKind::DecoratedPot
+            | BlockEntityKind::Conduit
             | BlockEntityKind::Sign
             | BlockEntityKind::HangingSign
     )
@@ -343,19 +339,13 @@ impl BlockEntities {
         }
     }
 
-    /// `Level.tickBlockEntities` for the mob spawners: each one's
-    /// `clientTick`, with the positions of those throwing smoke and flame.
-    pub fn tick_spawners(&mut self, players: &[glam::DVec3]) -> Vec<BlockPos> {
-        let mut smoking = Vec::new();
-        for (pos, entity) in self.columns.values_mut().flat_map(HashMap::iter_mut) {
-            if let Some(spawner) = &mut entity.spawner {
-                let near = spawner.is_near_player(pos.corner(), players.iter().copied());
-                if spawner.tick(near) {
-                    smoking.push(*pos);
-                }
-            }
-        }
-        smoking
+    pub fn conduit_positions(&self) -> Vec<BlockPos> {
+        self.columns
+            .values()
+            .flatten()
+            .filter(|(_, entity)| entity.conduit.is_some())
+            .map(|(pos, _)| *pos)
+            .collect()
     }
 
     /// The block entities of every column within `blocks` of `center` on X
