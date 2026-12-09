@@ -29,7 +29,7 @@ use crate::entity::minecart::is_minecart;
 use crate::entity::ravager;
 use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, NetworkEvent};
-use crate::particle::ServerParticleKind;
+use crate::particle::{ServerParticleKind, next_gaussian};
 use crate::physics::movement;
 use crate::player::LocalPlayer;
 use crate::player::skin::{self, SkinData};
@@ -5000,6 +5000,7 @@ impl AppCore {
                 non_living: &game.non_living_store,
                 passengers: &game.vehicle_passengers,
                 item_tags: game.recipe_book.item_tags(),
+                is_spectator: &|e| game.tab_list.is_spectator(e),
                 water_evaporates: game.environment.water_evaporates,
             },
             &mut effects,
