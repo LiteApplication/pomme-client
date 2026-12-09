@@ -1,7 +1,8 @@
-//! Arrows and the thrown trident: `ArrowModel` and `TridentModel`. Neither
-//! renderer flips the model (`ArrowRenderer` and `ThrownTridentRenderer`
-//! submit it straight after their two rotations), so both bake in vanilla's
-//! literal y-up space. Evoker fangs (`EvokerFangsModel`) flip it like a mob's.
+//! Arrows and the thrown trident (`ArrowModel`, `TridentModel`), wither
+//! skulls (`SkullModel`) and llama spit (`LlamaSpitModel`). None of their
+//! renderers flips the model (each submits it straight after its own
+//! rotations), so they bake in vanilla's literal y-up space. Evoker fangs
+//! (`EvokerFangsModel`) flip it like a mob's.
 
 use std::f32::consts::{FRAC_PI_4, PI};
 
@@ -106,6 +107,56 @@ pub fn bake_trident_model() -> BakedEntityModel {
     bake_model_y_up(parts, 32, 32)
 }
 
+/// Vanilla `WitherSkullRenderer.createSkullLayer`, 64x64.
+pub fn bake_wither_skull_model() -> BakedEntityModel {
+    bake_model_y_up(
+        vec![vpart(
+            "head",
+            None,
+            Vec3::ZERO,
+            vec![vbox((0, 35), (-4.0, -8.0, -4.0), (8.0, 8.0, 8.0))],
+        )],
+        64,
+        64,
+    )
+}
+
+/// `WitherSkullRenderer.submit`'s `scale(-1, -1, 1)` and
+/// `SkullModel.setupAnim`'s head turn, from the entity's yaw and pitch in
+/// degrees.
+pub fn wither_skull_body_transform(y_rot_deg: f32, x_rot_deg: f32) -> Mat4 {
+    Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
+        * Mat4::from_rotation_y(y_rot_deg.to_radians())
+        * Mat4::from_rotation_x(x_rot_deg.to_radians())
+}
+
+/// `LlamaSpitRenderer.submit`'s lift.
+const LLAMA_SPIT_LIFT: f32 = 0.15;
+
+/// Vanilla `LlamaSpitModel.createBodyLayer`, 64x32: seven 2-texel cubes
+/// round a centre one.
+pub fn bake_llama_spit_model() -> BakedEntityModel {
+    let cube = |x, y, z| vbox((0, 0), (x, y, z), (2.0, 2.0, 2.0));
+    bake_model_y_up(
+        vec![vpart(
+            "main",
+            None,
+            Vec3::ZERO,
+            vec![
+                cube(-4.0, 0.0, 0.0),
+                cube(0.0, -4.0, 0.0),
+                cube(0.0, 0.0, -4.0),
+                cube(0.0, 0.0, 0.0),
+                cube(2.0, 0.0, 0.0),
+                cube(0.0, 2.0, 0.0),
+                cube(0.0, 0.0, 2.0),
+            ],
+        )],
+        64,
+        32,
+    )
+}
+
 /// Vanilla `EvokerFangsModel.createBodyLayer`, 64x32, under a cubeless
 /// root.
 pub fn bake_evoker_fangs_model() -> BakedEntityModel {
@@ -131,6 +182,13 @@ pub fn bake_evoker_fangs_model() -> BakedEntityModel {
         64,
         32,
     )
+}
+
+/// `LlamaSpitRenderer.submit`: lifted, then turned by the pitch about z
+/// (the yaw is the entity matrix's).
+pub fn llama_spit_body_transform(x_rot_deg: f32) -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, LLAMA_SPIT_LIFT, 0.0))
+        * Mat4::from_rotation_z(x_rot_deg.to_radians())
 }
 
 /// Vanilla `EvokerFangsModel.setupAnim`: the jaws snap shut, the base rises
@@ -178,6 +236,36 @@ mod tests {
             .map(|v| f32::from(v.tex_coords[1]) / 65535.0)
             .fold(0.0, f32::max);
         assert!((max_v - 4.0 / 25.6).abs() < 1e-3, "{max_v}");
+    }
+
+    /// A skull faces along the entity's yaw: with none its head is turned
+    /// upside down by the flip alone.
+    #[test]
+    fn a_skull_flips_and_turns_with_the_entity() {
+        let flip = wither_skull_body_transform(0.0, 0.0);
+        assert!(flip.transform_vector3(Vec3::Y).abs_diff_eq(-Vec3::Y, 1e-6));
+        let turned = wither_skull_body_transform(90.0, 0.0);
+        assert!(
+            turned
+                .transform_vector3(Vec3::Z)
+                .abs_diff_eq(-Vec3::X, 1e-6)
+        );
+    }
+
+    #[test]
+    fn llama_spit_is_seven_cubes() {
+        let model = bake_llama_spit_model();
+        let (_, count) = model.part_ranges[0];
+        assert!(count > 0 && count % 7 == 0);
+    }
+
+    #[test]
+    fn llama_spit_lifts_then_pitches() {
+        let m = llama_spit_body_transform(0.0);
+        assert!(
+            m.transform_point3(Vec3::ZERO)
+                .abs_diff_eq(Vec3::new(0.0, 0.15, 0.0), 1e-6)
+        );
     }
 
     /// The jaws start open, close over the first half, and the fangs shrink
