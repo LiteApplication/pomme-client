@@ -16,7 +16,7 @@ use crate::app::input;
 use crate::app::input::{Action, InputKey, KeyBindings};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::{Gfx, spawner};
-use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
+use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, CATEGORY_WEATHER, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
@@ -3455,6 +3455,7 @@ fn run_ticks(
                 game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
                 game.clocks.tick(game.sky_state.game_time);
                 game.sync_day_time();
+                game.sky_flash_time = (game.sky_flash_time - 1).max(0);
             }
             game.sample_biomes(camera_pos);
             game.environment_probe.tick(game.resolve_environment());
@@ -3478,6 +3479,16 @@ fn run_ticks(
             game.block_entity_anim.tick();
             game.chunk_store.block_entities.tick_client();
             tick_spawners(game, gfx.renderer.camera_render_position());
+            crate::world::conduit::tick_conduits(
+                &mut game.chunk_store,
+                game.block_registry.block_state_table(),
+                &game.entity_store,
+                &mut game.particle_store,
+                game.sky_state.game_time as i64,
+                camera_pos,
+            );
+            tick_skulls(game);
+            play_trial_spawner_ambience(&core.audio, game);
             crate::app::core::tick_moving_pistons(game);
         }
         crate::app::core::play_movement_sounds(&core.audio, game);
