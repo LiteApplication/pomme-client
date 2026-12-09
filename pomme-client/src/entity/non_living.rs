@@ -152,6 +152,14 @@ const FLAG_CRIT: u8 = 1;
 const FLAG_NO_PHYSICS: u8 = 2;
 /// `ProjectileUtil.rotateTowardsMovement`'s rotation speed.
 const HURTING_ROTATION_SPEED: f32 = 0.2;
+/// `LlamaSpit.getDefaultGravity`.
+const LLAMA_SPIT_GRAVITY: f64 = 0.06;
+/// `EvokerFangs.lifeTicks`' start and the `LIFE_OFFSET` its animation
+/// counts down to.
+const FANGS_LIFE_TICKS: i32 = 22;
+const FANGS_LIFE_OFFSET: i32 = 2;
+/// `EvokerFangs.ATTACK_DURATION`.
+const FANGS_ATTACK_DURATION: f32 = 20.0;
 /// `LinearInterpolationHandler`'s default step count.
 const INTERPOLATION_STEPS: u32 = 3;
 /// `ItemPickupParticle.LIFE_TIME`.
@@ -211,6 +219,10 @@ pub struct NonLivingEntity {
     pub trident_loyalty: u8,
     /// `WitherSkull.DATA_DANGEROUS`.
     pub dangerous: bool,
+    /// `EvokerFangs.clientSideAttackStarted`.
+    fangs_attacking: bool,
+    /// `EvokerFangs.lifeTicks`.
+    fangs_life_ticks: i32,
     // Fireworks.
     /// `FireworkRocketEntity.DATA_ATTACHED_TO_TARGET`: the entity it boosts.
     pub attached_to: Option<i32>,
@@ -324,6 +336,8 @@ impl NonLivingEntity {
             arrow_color: -1,
             trident_loyalty: 0,
             dangerous: false,
+            fangs_attacking: false,
+            fangs_life_ticks: FANGS_LIFE_TICKS,
             attached_to: None,
             shot_at_angle: false,
             xp_value: 0,
@@ -1258,8 +1272,11 @@ impl NonLivingStore {
                     true
                 }
                 EntityKind::FallingBlock => tick_falling_block(e, world),
-                kind if thrown_item_style(kind).is_some() || is_hurting_projectile(kind) => {
-                    tick_thrown(e, id, world, smoke);
+                kind if thrown_item_style(kind).is_some()
+                    || is_wind_charge(kind)
+                    || is_hurting_projectile(kind) =>
+                {
+                    tick_thrown(e, id, world, particles);
                     true
                 }
                 EntityKind::FireworkRocket => {
@@ -1685,9 +1702,14 @@ const BUBBLES_IN_WATER: usize = 4;
 
 /// `ThrowableProjectile.tick`, `AbstractHurtingProjectile.tick` and
 /// `EyeOfEnder.tick` movement; hits are server-side.
-// TODO: the particles they spawn: underwater bubbles, a dragon fireball's
-// DRAGON_BREATH trail and an eye of ender's PORTAL trail.
-fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &mut Vec<DVec3>) {
+// TODO: a dragon fireball's DRAGON_BREATH trail and an eye of ender's PORTAL
+// trail.
+fn tick_thrown(
+    e: &mut NonLivingEntity,
+    id: i32,
+    world: &TickWorld<'_>,
+    particles: &mut Vec<EntityParticle>,
+) {
     let in_water = e.in_water;
     if in_water && e.kind != EntityKind::EyeOfEnder {
         // `applyInertia`: four bubbles trailing the flight.
@@ -1703,6 +1725,8 @@ fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &
     match e.kind {
         // `EyeOfEnder.tick` runs `baseTick` before it moves.
         EntityKind::EyeOfEnder => update_in_water(e, world, true),
+        // No `accelerationPower` and an inertia of 1: it flies on unchanged.
+        EntityKind::WindCharge | EntityKind::BreezeWindCharge => {}
         kind if is_hurting_projectile(kind) => {
             // `accelerationPower` stays its default on the client.
             let inertia = f64::from(if in_water {
@@ -1740,9 +1764,12 @@ fn tick_thrown(e: &mut NonLivingEntity, id: i32, world: &TickWorld<'_>, smoke: &
     // `super.tick()`: `Projectile.checkLeftOwner`, then `baseTick`.
     check_left_owner(e, id, world);
     update_in_water(e, world, true);
-    // `createParticleTrail`.
+    // `AbstractHurtingProjectile.createParticleTrail`: smoke half a block up.
     if is_hurting_projectile(e.kind) && e.kind != EntityKind::DragonFireball {
-        smoke.push(DVec3::new(e.position.x, e.position.y + 0.5, e.position.z));
+        particles.push(EntityParticle::at_rest(
+            ServerParticleKind::Smoke,
+            *e.position + DVec3::Y * 0.5,
+        ));
     }
 }
 

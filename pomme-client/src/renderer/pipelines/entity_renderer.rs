@@ -2995,6 +2995,28 @@ fn mob_definitions() -> Vec<MobDef> {
             AnimationType::Static,
             opaque(entity_model::bake_wither_skull_model(), WITHER_TEX, 64),
         ),
+        // `LlamaSpitRenderer`.
+        single(
+            EntityKind::LlamaSpit,
+            AnimationType::Static,
+            opaque(entity_model::bake_llama_spit_model(), LLAMA_SPIT_TEX, 64),
+        ),
+        // `LeashKnotRenderer`.
+        single(
+            EntityKind::LeashKnot,
+            AnimationType::Static,
+            opaque(entity_model::bake_leash_knot_model(), LEASH_KNOT_TEX, 32),
+        ),
+        // `EvokerFangsRenderer`.
+        single(
+            EntityKind::EvokerFangs,
+            AnimationType::EvokerFangs,
+            opaque(
+                entity_model::bake_evoker_fangs_model(),
+                EVOKER_FANGS_TEX,
+                64,
+            ),
+        ),
         // `EndCrystalRenderer`.
         single(
             EntityKind::EndCrystal,

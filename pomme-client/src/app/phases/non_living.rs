@@ -12,15 +12,19 @@ use super::lightning;
 use crate::entity::components::Position;
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::entity_light;
+use crate::entity::minecart::{is_minecart, rail_points};
 use crate::entity::non_living::{
     self, NonLivingEntity, PaintingShape, is_arrow, is_hurting_projectile, is_item_frame,
+    is_wind_charge,
 };
 use crate::position::BlockPos;
 use crate::renderer::Renderer;
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
 use crate::renderer::chunk::mesher::MeshDispatcher;
 use crate::renderer::chunk::moving_blocks::MovingBlockRender;
-use crate::renderer::entity_model::wither_skull_body_transform;
+use crate::renderer::entity_model::{
+    leash_knot_body_transform, llama_spit_body_transform, wither_skull_body_transform,
+};
 use crate::renderer::pipelines::custom_geometry::{
     CustomQuad, CustomRender, CustomTexture, CustomVertex,
 };
@@ -179,6 +183,17 @@ fn push_entity(
         kind if is_arrow(kind) => out
             .entities
             .push(arrow(e, position, partial, outline, light())),
+        // `WindChargeRenderer`: no turn, just the model's own spin.
+        kind if is_wind_charge(kind) => out.entities.push(EntityRenderInfo {
+            position,
+            entity_kind: kind,
+            // `entity_matrix` turns by 180 minus this: no turn.
+            body_y_rot_deg: 180.0,
+            age_in_ticks: e.tick_count as f32 + partial,
+            outline_color: outline,
+            light: light(),
+            ..Default::default()
+        }),
         EntityKind::WitherSkull => {
             out.entities
                 .push(wither_skull(e, position, partial, outline, light()))
@@ -186,6 +201,26 @@ fn push_entity(
         EntityKind::DragonFireball => {
             out.quads
                 .push(dragon_fireball(relative, frame.orientation, light()));
+        }
+        EntityKind::LlamaSpit => {
+            out.entities
+                .push(llama_spit(e, position, partial, outline, light()))
+        }
+        EntityKind::EvokerFangs => {
+            // `EvokerFangsRenderer.submit`: nothing until the bite starts.
+            let bite_progress = e.bite_progress(partial);
+            if bite_progress != 0.0 {
+                out.entities.push(EntityRenderInfo {
+                    position,
+                    entity_kind: e.kind,
+                    // `entity_matrix` turns by 180 - this: `90 - yRot`.
+                    body_y_rot_deg: 90.0 + e.y_rot,
+                    bite_progress,
+                    outline_color: outline,
+                    light: light(),
+                    ..Default::default()
+                });
+            }
         }
         EntityKind::FireworkRocket => {
             // `FireworkRocketEntity.shouldRender`: never while boosting a flyer.
@@ -382,7 +417,10 @@ fn render_reach(kind: EntityKind, size: f64) -> f64 {
         // `LeashFenceKnotEntity.shouldRenderAtSqrDistance`.
         EntityKind::LeashKnot => 32.0,
         // `ThrowableProjectile`, `AbstractHurtingProjectile`, `EyeOfEnder`.
-        kind if non_living::thrown_item_style(kind).is_some() || is_hurting_projectile(kind) => {
+        kind if non_living::thrown_item_style(kind).is_some()
+            || is_wind_charge(kind)
+            || is_hurting_projectile(kind) =>
+        {
             size * 4.0 * 64.0
         }
         _ => size * 64.0,
@@ -479,6 +517,26 @@ fn dragon_fireball(relative: Vec3, orientation: Mat3, light: LightLevels) -> Cus
             vertex(1.0, 1.0, 1.0, 0.0),
             vertex(0.0, 1.0, 0.0, 0.0),
         ],
+    }
+}
+
+/// `LlamaSpitRenderer`: yaw - 90 about Y, then the pitch about Z, like an
+/// arrow, lifted 0.15.
+fn llama_spit(
+    e: &NonLivingEntity,
+    position: Position,
+    partial: f32,
+    outline_color: Option<u32>,
+    light: LightLevels,
+) -> EntityRenderInfo {
+    EntityRenderInfo {
+        position,
+        entity_kind: e.kind,
+        body_y_rot_deg: 270.0 - e.lerped_y_rot(partial),
+        body_transform: Some(llama_spit_body_transform(e.lerped_x_rot(partial))),
+        outline_color,
+        light,
+        ..Default::default()
     }
 }
 
