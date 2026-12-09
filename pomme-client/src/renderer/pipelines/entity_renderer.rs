@@ -2954,12 +2954,6 @@ fn mob_definitions() -> Vec<MobDef> {
             AnimationType::Static,
             opaque(entity_model::bake_cushion_model(), CUSHION_TEX, 64),
         ),
-        // `LeashKnotRenderer`.
-        single(
-            EntityKind::LeashKnot,
-            AnimationType::Static,
-            opaque(entity_model::bake_leash_knot_model(), LEASH_KNOT_TEX, 32),
-        ),
         // `ShulkerBulletRenderer`: the core, and the glow `entityTranslucent` over it.
         MobDef {
             kind: EntityKind::ShulkerBullet,
@@ -2988,6 +2982,12 @@ fn mob_definitions() -> Vec<MobDef> {
             EntityKind::LlamaSpit,
             AnimationType::Static,
             opaque(entity_model::bake_llama_spit_model(), LLAMA_SPIT_TEX, 64),
+        ),
+        // `LeashKnotRenderer`.
+        single(
+            EntityKind::LeashKnot,
+            AnimationType::Static,
+            opaque(entity_model::bake_leash_knot_model(), LEASH_KNOT_TEX, 32),
         ),
         // `EndCrystalRenderer`.
         single(

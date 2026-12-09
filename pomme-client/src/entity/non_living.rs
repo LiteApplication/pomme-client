@@ -122,13 +122,19 @@ pub fn is_non_living(kind: EntityKind) -> bool {
                 | EntityKind::EndCrystal
                 | EntityKind::Interaction
                 | EntityKind::Cushion
-                | EntityKind::LeashKnot
                 | EntityKind::ShulkerBullet
+                | EntityKind::LeashKnot
         )
         || is_minecart(kind)
         || super::display::is_display(kind)
 }
 
+/// `MinecartFurnace.tick`'s `LARGE_SMOKE` height.
+const FURNACE_SMOKE_HEIGHT: f64 = 0.8;
+/// `MinecartTNT.tick`'s `SMOKE` height.
+const TNT_SMOKE_HEIGHT: f64 = 0.5;
+/// `AbstractWindCharge.makeBoundingBox`' drop of the box below its position.
+const WIND_CHARGE_BOX_DROP: f64 = -0.15f32 as f64;
 /// `LeashFenceKnotEntity.OFFSET_Y`: how far above its block's bottom a knot
 /// sits.
 const KNOT_OFFSET_Y: f64 = 0.375;
@@ -466,6 +472,14 @@ impl NonLivingEntity {
         self.kind == EntityKind::Painting || is_item_frame(self.kind)
     }
 
+    /// `Entity.hurtClient` for a projectile's hit: true for a
+    /// `BlockAttachedEntity`, a `VehicleEntity` and a `ShulkerBullet`, so the
+    /// projectile is spent.
+    // TODO: `EndCrystal` and `Cushion` take a player's projectile too.
+    pub fn hurt_client(&self) -> bool {
+        self.is_block_anchored() || is_minecart(self.kind) || self.kind == EntityKind::ShulkerBullet
+    }
+
     pub fn is_leash_knot(&self) -> bool {
         self.kind == EntityKind::LeashKnot
     }
@@ -474,14 +488,6 @@ impl NonLivingEntity {
     /// the block the point is in.
     pub fn is_block_anchored(&self) -> bool {
         self.is_hanging() || self.is_leash_knot()
-    }
-
-    /// `Entity.hurtClient` for a projectile's hit: true for a hanging
-    /// `BlockAttachedEntity`, a `VehicleEntity` and a `ShulkerBullet`, so the
-    /// projectile is spent.
-    // TODO: `EndCrystal` and `Cushion` take a player's projectile too.
-    pub fn hurt_client(&self) -> bool {
-        self.is_block_anchored() || self.kind == EntityKind::ShulkerBullet
     }
 
     /// `AbstractArrow.setInGround`: the client's own `set`, which fires
@@ -1889,6 +1895,48 @@ fn tick_tnt(
         DVec3::new(e.position.x, e.position.y + 0.5, e.position.z),
     ));
     true
+}
+
+/// `AbstractMinecart.tick` and its subclasses' as the client runs it: the
+/// hurt countdowns, a lit furnace's `LARGE_SMOKE` and a primed TNT's `SMOKE`;
+/// the movement is the server's.
+fn tick_minecart(
+    e: &mut NonLivingEntity,
+    world: &TickWorld<'_>,
+    particles: &mut Vec<EntityParticle>,
+) {
+    e.minecart.hurt.tick();
+    if let Some(lerp) = e.minecart.lerp.as_mut() {
+        // `NewMinecartBehavior.tick`'s client branch.
+        if let Some(cart) = lerp.tick(*e.position, e.velocity, e.y_rot, e.x_rot) {
+            e.position = cart.position.into();
+            e.velocity = cart.movement;
+            e.x_rot = cart.x_rot;
+            e.y_rot = cart.y_rot;
+        }
+        e.minecart.on_rails = is_on_rails(world.chunks, world.block_state_table, *e.position);
+    } else if e.interpolation.is_none() {
+        // `OldMinecartBehavior.tick`, once no interpolation is left.
+        e.x_rot %= 360.0;
+        e.y_rot %= 360.0;
+    }
+    let at = |y: f64| DVec3::new(e.position.x, e.position.y + y, e.position.z);
+    match e.kind {
+        EntityKind::FurnaceMinecart if e.minecart.has_fuel && fastrand::i32(0..4) == 0 => {
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::LargeSmoke,
+                at(FURNACE_SMOKE_HEIGHT),
+            ));
+        }
+        EntityKind::TntMinecart if e.fuse > 0 => {
+            e.fuse -= 1;
+            particles.push(EntityParticle::at_rest(
+                ServerParticleKind::Smoke,
+                at(TNT_SMOKE_HEIGHT),
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// `LeashFenceKnotEntity.recalculateBoundingBox`'s position for a knot on
