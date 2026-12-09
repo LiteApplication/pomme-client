@@ -35,10 +35,164 @@ pub struct BlockEntityRenderInfo {
     /// `yaw`.
     pub placement: Option<(u32, glam::Mat4)>,
     pub banner: Option<BannerRender>,
+    pub pot: Option<PotRender>,
+    pub conduit: Option<ConduitRender>,
     /// A skull's `SkullBlockRenderState.animationProgress`.
     pub skull_animation: Option<f32>,
     /// The key of the owner's skin a player head draws with.
     pub head_skin: Option<String>,
+}
+
+/// A decorated pot's four sides.
+pub struct PotRender {
+    /// `DecoratedPotRenderer.getSideSprite`'s pattern `asset_id` per side, in
+    /// front, back, left, right; `None` is the blank side.
+    pub sides: [Option<String>; 4],
+}
+
+/// `ConduitRenderState`, with the camera the eye faces and the tick the wind
+/// animates by.
+pub struct ConduitRender {
+    pub is_active: bool,
+    /// `activeRotation`, in radians.
+    pub active_rotation: f32,
+    pub anim_time: f32,
+    pub tick_count: i32,
+    pub is_hunting: bool,
+    pub game_time: i64,
+    pub camera_orientation: glam::Mat3,
+}
+
+/// One draw of the conduit: a model with its texture, its block-local
+/// matrix and the wind's scroll.
+struct ConduitPart {
+    model: ConduitModel,
+    texture: ConduitTexture,
+    matrix: glam::Mat4,
+    uv_scroll: [f32; 2],
+}
+
+/// `ConduitRenderer.submit`'s draws, in order.
+fn conduit_parts(conduit: &ConduitRender) -> Vec<ConduitPart> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    use crate::physics::movement::mth_sin;
+
+    let part = |model, texture, matrix| ConduitPart {
+        model,
+        texture,
+        matrix,
+        uv_scroll: [0.0, 0.0],
+    };
+    let center = glam::Vec3::splat(0.5);
+    if !conduit.is_active {
+        let turn = glam::Mat4::from_rotation_y(conduit.active_rotation.to_radians());
+        return vec![part(
+            ConduitModel::Shell,
+            ConduitTexture::Shell,
+            glam::Mat4::from_translation(center) * turn,
+        )];
+    }
+    let mut bob = mth_sin(conduit.anim_time * 0.1) / 2.0 + 0.5;
+    bob = bob * bob + bob;
+    let float_center = glam::Vec3::new(0.5, 0.3 + bob * 0.2, 0.5);
+    let axis = glam::Vec3::new(0.5, 1.0, 0.5).normalize();
+    let (wind_texture, wind_turn) = match conduit.tick_count / 66 % 3 {
+        1 => (
+            ConduitTexture::VerticalWind,
+            glam::Mat4::from_rotation_x(FRAC_PI_2),
+        ),
+        2 => (ConduitTexture::Wind, glam::Mat4::from_rotation_z(FRAC_PI_2)),
+        _ => (ConduitTexture::Wind, glam::Mat4::IDENTITY),
+    };
+    let frames = i64::from(block_entity_model::CONDUIT_WIND_FRAMES);
+    let wind_frame = conduit.game_time / block_entity_model::CONDUIT_WIND_FRAME_TICKS % frames;
+    let wind = |matrix| ConduitPart {
+        uv_scroll: [0.0, wind_frame as f32 / frames as f32],
+        ..part(ConduitModel::Wind, wind_texture, matrix)
+    };
+    let eye_texture = if conduit.is_hunting {
+        ConduitTexture::OpenEye
+    } else {
+        ConduitTexture::ClosedEye
+    };
+    vec![
+        part(
+            ConduitModel::Cage,
+            ConduitTexture::Cage,
+            glam::Mat4::from_translation(float_center)
+                * glam::Mat4::from_axis_angle(axis, conduit.active_rotation),
+        ),
+        wind(glam::Mat4::from_translation(center) * wind_turn),
+        wind(
+            glam::Mat4::from_translation(center)
+                * glam::Mat4::from_scale(glam::Vec3::splat(0.875))
+                * glam::Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::XYZ, PI, 0.0, PI)),
+        ),
+        part(
+            ConduitModel::Eye,
+            eye_texture,
+            glam::Mat4::from_translation(float_center)
+                * glam::Mat4::from_scale(glam::Vec3::splat(0.5))
+                * glam::Mat4::from_quat(glam::Quat::from_mat3(&conduit.camera_orientation))
+                * glam::Mat4::from_rotation_z(PI)
+                * glam::Mat4::from_rotation_y(PI)
+                * glam::Mat4::from_scale(glam::Vec3::splat(4.0 / 3.0)),
+        ),
+    ]
+}
+
+/// `info`'s block corner, relative to `anchor`.
+fn block_matrix(info: &BlockEntityRenderInfo, anchor: glam::DVec3) -> glam::Mat4 {
+    glam::Mat4::from_translation(
+        (glam::DVec3::new(info.pos.x as f64, info.pos.y as f64, info.pos.z as f64) - anchor)
+            .as_vec3(),
+    )
+}
+
+/// `ConduitRenderer.submit`'s crumbling overlay: the shell, or the cage while
+/// it is active, which are the only parts it passes `breakProgress` to.
+pub fn conduit_crumbling(
+    info: &BlockEntityRenderInfo,
+    anchor: glam::DVec3,
+) -> Vec<block_overlay::OverlayVertex> {
+    let Some(conduit) = &info.conduit else {
+        return Vec::new();
+    };
+    let models = block_entity_model::bake_conduit_models();
+    let origin = block_matrix(info, anchor).transform_point3(glam::Vec3::ZERO);
+    let mut vertices = Vec::new();
+    for part in conduit_parts(conduit) {
+        if matches!(part.model, ConduitModel::Shell | ConduitModel::Cage) {
+            block_overlay::push_model_triangles(
+                &mut vertices,
+                &models[part.model as usize].vertices,
+                part.matrix,
+                origin.to_array(),
+            );
+        }
+    }
+    vertices
+}
+
+/// The textures of the conduit's entry, by `TextureSlot` index.
+#[derive(Clone, Copy)]
+enum ConduitTexture {
+    Shell,
+    Cage,
+    Wind,
+    VerticalWind,
+    ClosedEye,
+    OpenEye,
+}
+
+/// The models of the conduit's entry, by index.
+#[derive(Clone, Copy)]
+enum ConduitModel {
+    Shell,
+    Cage,
+    Wind,
+    Eye,
 }
 
 /// A banner's sway and the layers drawn over its flag.
@@ -188,6 +342,17 @@ pub const BANNER_PATTERN_BASE: &str = "minecraft:base";
 /// Where the banner pattern textures are, `Sheets.BANNER_MAPPER`'s
 /// `entity/banner` under `textures/`.
 const BANNER_PATTERN_DIR: &str = "textures/entity/banner";
+/// `Sheets.DECORATED_POT_BASE`: the neck and the top and bottom planes.
+const DECORATED_POT_TEXTURES: &[&[ResourceId]] = &[&[resource_id!(
+    "minecraft:textures/entity/decorated_pot/decorated_pot_base.png"
+)]];
+
+/// Where the decorated pot's side textures are, `Sheets.DECORATED_POT_MAPPER`'s
+/// `entity/decorated_pot` under `textures/`.
+const DECORATED_POT_DIR: &str = "textures/entity/decorated_pot";
+
+/// `Sheets.DECORATED_POT_SIDE`: a side with no pattern.
+const POT_SIDE_BLANK: &str = "minecraft:decorated_pot_side";
 /// `SkullBlockRenderer.SKIN_BY_TYPE`, in `SkullKind::ALL` order.
 // TODO: the crumbling overlay while a skull is broken.
 const SKULL_TEXTURES: &[&[ResourceId]] = &[
@@ -366,6 +531,16 @@ fn push_scrolled_part(
     bytes[80..96].copy_from_slice(bytemuck::cast_slice(&no_overlay));
     bytes[96..112].copy_from_slice(bytemuck::cast_slice(&uv_params));
     pass.set_push_constants(rhi::ShaderStages::VERTEX, 0, &bytes);
+}
+
+/// How many of `model`'s parts take the kind's own texture: a decorated pot's
+/// sides are drawn apart, each in its pattern's.
+fn base_part_count(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> usize {
+    if info.pot.is_some() {
+        block_entity_model::POT_BASE_PARTS
+    } else {
+        model.part_ranges.len()
+    }
 }
 
 /// The parts' pose: a chest's or shulker box's lid, a banner's flag, or a
@@ -586,6 +761,7 @@ fn base_kind_definitions() -> Vec<KindDef> {
                 .into(),
             tex_variants: SKULL_TEXTURES,
             tex_size: 64,
+            mip_frame_height: None,
         },
         KindDef {
             kind: BlockEntityKind::Banner,
@@ -624,6 +800,8 @@ pub struct BlockEntityPipeline {
     entries: HashMap<BlockEntityKind, KindEntry>,
     /// Banner pattern textures by `asset_id`.
     banner_patterns: HashMap<String, TextureSlot>,
+    /// The decorated pot's side textures by `asset_id`.
+    pot_sides: HashMap<String, TextureSlot>,
     /// Player heads' skins by head key, drawn in place of the default skin.
     head_skins: HashMap<String, TextureSlot>,
 }
@@ -724,6 +902,7 @@ impl BlockEntityPipeline {
             mipped_sampler,
             entries,
             banner_patterns,
+            pot_sides,
             head_skins: HashMap::new(),
         }
     }
@@ -868,16 +1047,11 @@ impl BlockEntityPipeline {
                 push_part(pass, model_mat * transforms[part], WHITE_TINT, info.light);
                 pass.draw(count, 1, start, 0);
             }
-            }
         }
     }
 
     /// `ConduitRenderer.submit`.
     fn draw_conduit(
-        &self,
-        pass: &mut rhi::backend::RenderPassEncoder,
-        frame: usize,
-        anchor: glam::DVec3,
         &self,
         pass: &mut rhi::backend::RenderPassEncoder,
         frame: usize,

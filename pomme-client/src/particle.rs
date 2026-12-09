@@ -840,6 +840,8 @@ pub enum ServerParticleKind {
     GustEmitterLarge,
     /// `ParticleTypes.GUST_EMITTER_SMALL`.
     GustEmitterSmall,
+    /// `ParticleTypes.NAUTILUS`: its speed is the offset it flies in from.
+    Nautilus,
 }
 
 impl ServerParticleKind {
@@ -872,10 +874,10 @@ impl ServerParticleKind {
             | Self::Flame
             | Self::LargeSmoke
             | Self::Bubble
-            | Self::SmallGust => false,
+            | Self::SmallGust
+            | Self::Nautilus => false,
             // `ParticleTypes.register("gust", true)`.
             Self::Gust | Self::GustEmitterLarge | Self::GustEmitterSmall => true,
-            Self::EndRod | Self::Smoke | Self::Nautilus => false,
             // `ParticleTypes.register("poof", true)`.
             Self::Poof => true,
             // `ParticleTypes.register("explosion", true)`.
@@ -937,6 +939,7 @@ impl ParticleStore {
             end_rod: END_ROD_SPRITES.map(|k| uv_map.get_region(k)),
             generic: GENERIC_SPRITES.map(|k| uv_map.get_region(k)),
             explosion: EXPLOSION_SPRITES.map(|k| uv_map.get_region(k)),
+            nautilus: uv_map.get_region(NAUTILUS_SPRITE),
             flame: uv_map.get_region(FLAME_SPRITE),
             bubble: uv_map.get_region(BUBBLE_SPRITE),
             gust: GUST_SPRITES.map(|k| uv_map.get_region(k)),
@@ -1465,10 +1468,6 @@ impl ParticleStore {
                         (p.alpha * 255.0).round() as u8,
                     ]),
                     light: p.light_lane(world, partial_tick),
-                    light: match p.kind {
-                        Kind::FlyTowards => p.emission_lane(p.light(world)),
-                        _ => p.light(world).lane(),
-                    },
                     translucent: p.kind.translucent(),
                 }
             })
