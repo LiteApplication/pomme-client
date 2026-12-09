@@ -535,6 +535,9 @@ pub enum NetworkEvent {
         dx: f64,
         dy: f64,
         dz: f64,
+        /// `VecDelta.Stepped`: each step's delta from the one before and the
+        /// ticks it takes; empty for a move in one piece.
+        steps: Vec<(DVec3, u32)>,
         on_ground: bool,
     },
     EntityMovedRotated {
@@ -542,6 +545,7 @@ pub enum NetworkEvent {
         dx: f64,
         dy: f64,
         dz: f64,
+        steps: Vec<(DVec3, u32)>,
         y_rot_deg: f32,
         x_rot_deg: f32,
         on_ground: bool,
@@ -571,6 +575,9 @@ pub enum NetworkEvent {
         /// doesn't (vanilla `setValuesFromPositionPacket` vs
         /// `handleEntityPositionSync`).
         velocity: Option<DVec3>,
+        /// A stepped `PositionPath`'s positions and the ticks to each; empty
+        /// for one position.
+        steps: Vec<(DVec3, u32)>,
         y_rot_deg: f32,
         x_rot_deg: f32,
         on_ground: bool,
