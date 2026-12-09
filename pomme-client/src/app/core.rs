@@ -25,6 +25,7 @@ use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::entity::dimensions::EntityDimensions;
+use crate::entity::minecart::is_minecart;
 use crate::entity::ravager;
 use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, NetworkEvent};
