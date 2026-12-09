@@ -21,7 +21,7 @@ use crate::renderer::Renderer;
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
 use crate::renderer::chunk::mesher::MeshDispatcher;
 use crate::renderer::chunk::moving_blocks::MovingBlockRender;
-use crate::renderer::entity_model::wither_skull_body_transform;
+use crate::renderer::entity_model::llama_spit_body_transform;
 use crate::renderer::pipelines::custom_geometry::{
     CustomQuad, CustomRender, CustomTexture, CustomVertex,
 };
@@ -178,20 +178,9 @@ fn push_entity(
         kind if is_arrow(kind) => out
             .entities
             .push(arrow(e, position, partial, outline, light())),
-        // `WindChargeRenderer`: no turn, just the model's own spin.
-        kind if is_wind_charge(kind) => out.entities.push(EntityRenderInfo {
-            position,
-            entity_kind: kind,
-            // `entity_matrix` turns by 180 minus this: no turn.
-            body_y_rot_deg: 180.0,
-            age_in_ticks: e.tick_count as f32 + partial,
-            outline_color: outline,
-            light: light(),
-            ..Default::default()
-        }),
-        EntityKind::WitherSkull => {
+        EntityKind::LlamaSpit => {
             out.entities
-                .push(wither_skull(e, position, partial, outline, light()))
+                .push(llama_spit(e, position, partial, outline, light()))
         }
         EntityKind::FireworkRocket => {
             // `FireworkRocketEntity.shouldRender`: never while boosting a flyer.
@@ -415,9 +404,9 @@ fn arrow(
     }
 }
 
-/// `WitherSkullRenderer`: the skull model, `dangerous` picking the
-/// invulnerable texture.
-fn wither_skull(
+/// `LlamaSpitRenderer`: yaw - 90 about Y, then the pitch about Z, like an
+/// arrow, lifted 0.15.
+fn llama_spit(
     e: &NonLivingEntity,
     position: Position,
     partial: f32,
@@ -427,13 +416,8 @@ fn wither_skull(
     EntityRenderInfo {
         position,
         entity_kind: e.kind,
-        // `entity_matrix` turns by 180 - this: no turn.
-        body_y_rot_deg: 180.0,
-        body_transform: Some(wither_skull_body_transform(
-            e.lerped_y_rot(partial),
-            e.lerped_x_rot(partial),
-        )),
-        variant_index: u32::from(e.dangerous),
+        body_y_rot_deg: 270.0 - e.lerped_y_rot(partial),
+        body_transform: Some(llama_spit_body_transform(e.lerped_x_rot(partial))),
         outline_color,
         light,
         ..Default::default()
