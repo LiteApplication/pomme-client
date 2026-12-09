@@ -3890,6 +3890,13 @@ impl AppCore {
                                 .add_spawner_particles(at, renderer.camera_render_position());
                         }
                     }
+                    if event_type == 1009 {
+                        crate::player::interaction::play_fire_extinguish_sound(
+                            &self.audio,
+                            pos,
+                            data,
+                        );
+                    }
                     if let Some((sound, volume)) = trial_spawner_event_sound(event_type, data) {
                         // TODO: `playLocalSound`'s distance delay, and the
                         // particles of these events.

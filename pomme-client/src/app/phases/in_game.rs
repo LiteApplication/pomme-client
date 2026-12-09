@@ -75,6 +75,7 @@ use crate::world::block::model::CardinalLightType;
 use crate::world::block_entity::{decorated_pot_patterns, decorated_pot_transformation};
 use crate::world::block_entity_anim::BlockEntityAnimStore;
 use crate::world::chunk::ChunkStore;
+use crate::world::tick_rate::TickRateManager;
 use crate::world::spawner::TrialSpawnerState;
 
 /// The F3 "Mesh gate" line: among in-frustum columns, the sections drawn and
@@ -3436,6 +3437,15 @@ fn run_ticks(
         game.block_entity_anim.tick();
         game.chunk_store.block_entities.tick_client();
         tick_spawners(game, gfx.renderer.camera_render_position());
+        crate::world::conduit::tick_conduits(
+            &mut game.chunk_store,
+            game.block_registry.block_state_table(),
+            &game.entity_store,
+            &mut game.particle_store,
+            game.sky_state.game_time as i64,
+            camera_pos,
+        );
+        tick_skulls(game);
         play_trial_spawner_ambience(&core.audio, game);
         crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);

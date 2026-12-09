@@ -2626,6 +2626,24 @@ pub(crate) fn play_block_sound(
     volume: f32,
     pitch: f32,
 ) {
+    let center = Position::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
+    play_sound(audio, event, CATEGORY_BLOCKS, center, volume, pitch);
+}
+
+/// Vanilla `LevelEventHandler` case 1503: an eye placed in an end portal frame.
+pub fn play_end_portal_frame_fill(audio: &AudioEngine, pos: BlockPos) {
+    play_block_sound(audio, "block.end_portal_frame.fill", pos, 1.0, 1.0);
+}
+
+/// A sound event played in the world; an empty event is silent.
+pub(super) fn play_sound(
+    audio: &AudioEngine,
+    event: &str,
+    category: u8,
+    position: Position,
+    volume: f32,
+    pitch: f32,
+) {
     if event.is_empty() {
         return;
     }
