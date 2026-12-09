@@ -3,6 +3,9 @@
 # night is skipped.
 
 [[step]]
+option = { render_distance = 5 }
+
+[[step]]
 wait_ms = 2000
 
 [[step]]
@@ -19,6 +22,10 @@ chat = "/give @s minecraft:iron_axe"
 
 [[step]]
 expect = { slot = 36, item = "iron_axe" }
+
+# Skipping the night needs time to advance.
+[[step]]
+chat = "/gamerule advance_time true"
 
 [[step]]
 chat = "/time set 18000"
@@ -52,6 +59,9 @@ mouse_up = "right"
 
 [[step]]
 expect = { hud = { chat_open = true, action_bar = "Sleeping through this night" } }
+
+[[step]]
+wait_ticks = 60
 
 [[step]]
 screenshot = "sleeping"

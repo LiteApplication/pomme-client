@@ -13,6 +13,7 @@
 //! runs on a server of its own that pushes that pack, a fixture served over
 //! HTTP from here or a URL as given.
 
+use std::fmt::Display;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -539,7 +540,13 @@ fn offline_uuid(name: &str) -> uuid::Uuid {
     uuid::Builder::from_md5_bytes(digest.into()).into_uuid()
 }
 
+/// Set to run the `target/debug` client as it is, e.g. one built elsewhere.
+const NOBUILD_VAR: &str = "INGAME_TEST_NOBUILD";
+
 fn build_client() -> Result<(), String> {
+    if std::env::var_os(NOBUILD_VAR).is_some() {
+        return Ok(());
+    }
     let status = Command::new(env!("CARGO"))
         .args(["build", "-p", "pomme-client", "--features", "test-harness"])
         .status()
@@ -571,6 +578,8 @@ fn run_script(
         &Path::new(SCRIPT_DIR).join(RESOURCE_PACKS),
         &game_dir.join("resourcepacks"),
     )?;
+    // Options a script saved would otherwise start the next one.
+    let _ = std::fs::remove_file(game_dir.join("options.json"));
     let log_path = out.join("client.log");
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let client =
@@ -714,6 +723,8 @@ impl Server {
         server.command("forceload add -48 -48 47 47");
         // Mobs spawning at night attack and push the test player mid-script.
         server.gamerule(["spawn_mobs", "doMobSpawning"], false);
+        // Killed mobs would leave their loot on the ground in later shots.
+        server.gamerule(["mob_drops", "doMobLoot"], false);
         server.reset_world();
         Ok(server)
     }
@@ -743,7 +754,7 @@ impl Server {
 
     /// Sets a game rule by its 26.x and older names; each version rejects
     /// the name it lacks.
-    fn gamerule(&mut self, names: [&str; 2], value: bool) {
+    fn gamerule(&mut self, names: [&str; 2], value: impl Display) {
         for name in names {
             self.command(&format!("gamerule {name} {value}"));
         }
@@ -775,10 +786,11 @@ impl Server {
         Ok(())
     }
 
-    /// Noon, clear and ticking, so a script that doesn't set the time or
+    /// Noon, clear and frozen, so a script that doesn't set the time or
     /// weather sees the same sky whether it runs first or after others.
     fn reset_world(&mut self) {
-        self.gamerule(["advance_time", "doDaylightCycle"], true);
+        self.gamerule(["advance_time", "doDaylightCycle"], false);
+        self.gamerule(["random_tick_speed", "randomTickSpeed"], 0);
         self.command("time set 6000");
         self.command("weather clear");
     }

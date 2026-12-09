@@ -23,6 +23,9 @@ just ingame-test --version 1.21.1         # against another version (repeatable)
 just ingame-test --versions all world     # every tested version, one folder
 ```
 
+`INGAME_TEST_NOBUILD=1` skips building the client and runs the `target/debug`
+one as it is, such as a binary built on another machine.
+
 `--versions all` is one version per joinable protocol, its newest patch
 (`pomme_protocol::version::tested_versions`, 26.3 down to 1.20.1). A full
 sweep takes a while: each version downloads its server jar once, and the client
@@ -125,6 +128,16 @@ still and compare alike. A script about that noise itself (animated textures,
 particles) sets `deterministic = false` above its first step, and can turn it
 on later with the step.
 
+They also start with the chat overlay undrawn (`hide_chat`; messages are still
+received, so `expect = { chat }` works), so a command's reply never needs a
+wait to fade before a shot. A script that shows chat sets `hide_chat = false`
+above its first step, or uses the `hide_chat` step. The render distance starts
+at its minimum (2 chunks) and the chunk fade-in off; a script that needs
+other values sets them with `option`.
+The world's game rules are the same in pomme's runner and in Comparator:
+mob spawning and mob drops off, time frozen at noon, clear weather and random ticks off (`random_tick_speed 0`);
+a script that needs others sets them with `/gamerule`.
+
 Each step has exactly one action:
 
 ```toml
@@ -209,6 +222,10 @@ option = { main_hand = "left" }               # sets client options, as the
                                               # in fixtures/resourcepacks to
                                               # select as the pack screen does,
                                               # "-name" to deselect)
+[[step]]
+hide_chat = true                              # the closed chat overlay undrawn
+                                              # (false draws it again)
+
 [[step]]
 deterministic = true                          # holds flicker, particles,
                                               # animated textures, clouds, view
