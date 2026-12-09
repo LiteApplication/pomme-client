@@ -2619,28 +2619,10 @@ fn emit_consume_effects(
 
 /// Plays a block sound event at the block centre in the BLOCKS category with a
 /// random variant. No-op for an empty event (a silent `SoundType` slot).
-pub(super) fn play_block_sound(
+pub(crate) fn play_block_sound(
     audio: &AudioEngine,
     event: &str,
     pos: BlockPos,
-    volume: f32,
-    pitch: f32,
-) {
-    let center = Position::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
-    play_sound(audio, event, CATEGORY_BLOCKS, center, volume, pitch);
-}
-
-/// Vanilla `LevelEventHandler` case 1503: an eye placed in an end portal frame.
-pub fn play_end_portal_frame_fill(audio: &AudioEngine, pos: BlockPos) {
-    play_block_sound(audio, "block.end_portal_frame.fill", pos, 1.0, 1.0);
-}
-
-/// A sound event played in the world; an empty event is silent.
-pub(super) fn play_sound(
-    audio: &AudioEngine,
-    event: &str,
-    category: u8,
-    position: Position,
     volume: f32,
     pitch: f32,
 ) {
