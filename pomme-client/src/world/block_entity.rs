@@ -331,7 +331,6 @@ pub fn rendered_kind(name: &str) -> Option<BlockEntityKind> {
         "end_portal" => Some(BlockEntityKind::EndPortal),
         "end_gateway" => Some(BlockEntityKind::EndGateway),
         "conduit" => Some(BlockEntityKind::Conduit),
-        "conduit" => Some(BlockEntityKind::Conduit),
         _ => None,
     }
 }
