@@ -3402,6 +3402,15 @@ fn run_ticks(
             .tick(&game.chunk_store, game.block_registry.block_state_table());
         game.block_entity_anim.tick();
         game.chunk_store.block_entities.tick_client();
+        tick_spawners(game, gfx.renderer.camera_render_position());
+        crate::world::conduit::tick_conduits(
+            &mut game.chunk_store,
+            game.block_registry.block_state_table(),
+            &game.entity_store,
+            &mut game.particle_store,
+            game.sky_state.game_time as i64,
+            camera_pos,
+        );
         tick_skulls(game);
         crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
@@ -5965,9 +5974,47 @@ pub fn update_game(
                                 banner.map(|banner| (banner.model_index(), banner.transformation()))
                             })
                             .or_else(|| {
+                                (be.kind == BlockEntityKind::DecoratedPot)
+                                    .then(|| {
+                                        decorated_pot_transformation(
+                                            props,
+                                            be.pot_wobble.and_then(|wobble| {
+                                                wobble.angle(
+                                                    game.sky_state.game_time as i64,
+                                                    partial_tick,
+                                                )
+                                            }),
+                                        )
+                                    })
+                                    .flatten()
+                                    .map(|transformation| (0, transformation))
+                            })
+                            .or_else(|| {
                                 skull.map(|skull| (skull.kind.index(), skull.transformation()))
                             }),
                         banner: banner.map(|banner| banner_render(banner, be, *pos)),
+                        pot: (be.kind == BlockEntityKind::DecoratedPot).then(|| {
+                            let [back, left, right, front] =
+                                decorated_pot_patterns(&be.nbt, &game.registries);
+                            PotRender {
+                                sides: [front, back, left, right],
+                            }
+                        }),
+                        conduit: be.conduit.as_ref().map(|conduit| {
+                            crate::renderer::ConduitRender {
+                                is_active: conduit.is_active,
+                                active_rotation: conduit.active_rotation(if conduit.is_active {
+                                    partial_tick
+                                } else {
+                                    0.0
+                                }),
+                                anim_time: conduit.tick_count as f32 + partial_tick,
+                                tick_count: conduit.tick_count,
+                                is_hunting: conduit.is_hunting,
+                                game_time: game.sky_state.game_time as i64,
+                                camera_orientation: gfx.renderer.camera_orientation(),
+                            }
+                        }),
                         skull_animation: skull
                             .and(be.skull)
                             .map(|animation| animation.value(partial_tick)),
