@@ -1142,27 +1142,17 @@ impl InteractionState {
                 return UseResult::Success { swing: false };
             }
         }
-        // Vanilla `performUseItemOn`: an item on cooldown passes before
-        // `useOn`.
-        if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
-            return UseResult::Pass;
+        // Vanilla `EnderEyeItem.useOn`: `SUCCESS` on the client for a frame
+        // without an eye, which ends the click before the other hand is tried.
+        if held.is_some_and(|stack| stack.kind == ItemKind::EnderEye) {
+            let target = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
+            let data = block_registry.block_state_data(target);
+            if data.id() == "end_portal_frame" && data.properties().get("eye") == Some("false") {
+                return UseResult::Success { swing: true };
+            }
         }
-        // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
-        // bone meal, paintings, ...) pass here and fall through to `useItem`.
-        if let Some(stack) = held
-            && let Some(result) = self.item_use_on(
-                world,
-                audio,
-                hit,
-                stack,
-                id,
-                blocking_intent,
-                player_pos,
-                dirty_chunks,
-            )
-        {
-            return result;
-        }
+        // TODO: other `Item.useOn` successes (hoes, flint and steel, bone
+        // meal, ...) pass here and fall through to `useItem`.
         if place_block.is_none() {
             return UseResult::Pass;
         }
@@ -3581,6 +3571,24 @@ mod tests {
         };
         assert!(matches!(*packet, GamePacket::UseItemOn { .. }));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_ender_eye_on_an_empty_frame_ends_the_click() {
+        let frame = |eye| [("eye", eye), ("facing", "north")];
+        let eye = Some(ItemKind::EnderEye);
+        assert_eq!(
+            use_on("end_portal_frame", &frame("false"), eye).0,
+            UseResult::Success { swing: true }
+        );
+        assert_eq!(
+            use_on("end_portal_frame", &frame("true"), eye).0,
+            UseResult::Pass
+        );
+        assert_eq!(
+            use_on("end_portal_frame", &frame("false"), Some(ItemKind::Stick)).0,
+            UseResult::Pass
+        );
     }
 
     #[test]
