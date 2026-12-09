@@ -199,7 +199,7 @@ fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
         },
         63 => NetworkEvent::SnifferDigging { id },
         64 => NetworkEvent::ArmadilloPeek { id },
-        61 | 62 | 66 | ravager::EVENT_STUNNED => NetworkEvent::MobEvent { id, event },
+        61 | 62 | 66 | 70 | ravager::EVENT_STUNNED => NetworkEvent::MobEvent { id, event },
         ravager::EVENT_ROAR => NetworkEvent::RavagerRoar { id },
         _ => return None,
     })
