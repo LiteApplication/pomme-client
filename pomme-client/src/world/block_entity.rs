@@ -13,9 +13,9 @@ use crate::net::item_codec::SessionNames;
 use crate::net::registry_holder::RegistryHolder;
 use crate::physics::movement::mth_sin;
 use crate::position::{BlockPos, ChunkPos};
-use crate::world::block::{BlockStateData, PropMap};
-use crate::world::spawner::Spawner;
-use crate::world::conduit::ConduitState;
+use crate::renderer::block_entity_model::SkullKind;
+use crate::ui::common::HeadProfile;
+use crate::world::block::BlockStateData;
 
 #[derive(Clone)]
 pub struct StoredBlockEntity {
@@ -27,10 +27,10 @@ pub struct StoredBlockEntity {
     pub sign: Option<Box<SignTexts>>,
     /// An end gateway's beam timers.
     pub gateway: Option<GatewayBeam>,
-    /// A mob spawner's spin and delay.
-    pub spawner: Option<Spawner>,
-    /// A decorated pot's last wobble.
-    pub pot_wobble: Option<PotWobble>,
+    /// A skull's mouth and ear animation.
+    pub skull: Option<SkullAnimation>,
+    /// A skull's owner, whose skin a player head draws.
+    pub owner: Option<HeadProfile>,
     /// A vault's display item and its spin.
     pub vault: Option<VaultDisplay>,
     /// A conduit's animation state.
@@ -50,7 +50,8 @@ impl StoredBlockEntity {
         let sign = matches!(kind, BlockEntityKind::Sign | BlockEntityKind::HangingSign)
             .then(|| Box::new(SignTexts::from_nbt(&nbt)));
         let gateway = (kind == BlockEntityKind::EndGateway).then(|| GatewayBeam::from_nbt(&nbt));
-        let spawner = (kind == BlockEntityKind::MobSpawner).then(|| Spawner::from_nbt(&nbt));
+        let skull = (kind == BlockEntityKind::Skull).then(SkullAnimation::default);
+        let owner = skull.and_then(|_| HeadProfile::of_skull_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
         let conduit = (kind == BlockEntityKind::Conduit).then(|| ConduitState::from_nbt(&nbt));
@@ -59,26 +60,23 @@ impl StoredBlockEntity {
             nbt,
             sign,
             gateway,
-            spawner,
-            pot_wobble: None,
+            skull,
+            owner,
             vault,
             conduit,
         }
     }
 
     /// `BlockEntity.loadWithComponents` on the entity already at its
-    /// position: a gateway keeps its cooldown, a spawner and a vault their
-    /// spin and a pot its wobble, which their data doesn't carry.
+    /// position: a gateway keeps its cooldown, a skull its animation and a
+    /// vault its spin, which their data doesn't carry.
     pub fn load_over(mut self, old: Option<&Self>) -> Self {
         if let (Some(gateway), Some(old)) = (&mut self.gateway, old.and_then(|old| old.gateway)) {
             gateway.teleport_cooldown = old.teleport_cooldown;
         }
-        if let (Some(spawner), Some(old)) =
-            (&mut self.spawner, old.and_then(|old| old.spawner.as_ref()))
-        {
-            spawner.keep_spin(old);
+        if let (Some(skull), Some(old)) = (&mut self.skull, old.and_then(|old| old.skull)) {
+            *skull = old;
         }
-        self.pot_wobble = old.and_then(|old| old.pot_wobble);
         if let (Some(vault), Some(old)) = (&mut self.vault, old.and_then(|old| old.vault.as_ref()))
         {
             vault.spin = old.spin;
@@ -93,38 +91,29 @@ impl StoredBlockEntity {
     }
 }
 
-/// `DecoratedPotBlockEntity.wobbleStartedAtTick` and `lastWobbleStyle`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PotWobble {
-    started_at: i64,
-    duration: u8,
+/// Vanilla `SkullBlockEntity`'s `animationTickCount` and `isAnimating`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkullAnimation {
+    ticks: i32,
+    animating: bool,
 }
 
-impl PotWobble {
-    /// `DecoratedPotBlockEntity.triggerEvent`: block event 1, its data a
-    /// `WobbleStyle` ordinal (`POSITIVE` lasts 7 ticks, `NEGATIVE` 10).
-    pub fn from_event(action_id: u8, data: u8, game_time: i64) -> Option<Self> {
-        let duration = match data {
-            0 => 7,
-            1 => 10,
-            _ => return None,
-        };
-        (action_id == 1).then_some(Self {
-            started_at: game_time,
-            duration,
-        })
+impl SkullAnimation {
+    /// `SkullBlockEntity.animation`.
+    pub fn tick(&mut self, powered: bool) {
+        self.animating = powered;
+        if powered {
+            self.ticks += 1;
+        }
     }
 
-    /// `DecoratedPotRenderer.extractRenderState`'s `wobbleProgress`, then
-    /// `submit`'s turn about the block's vertical axis. The render state
-    /// never gets the wobble style, so both styles turn this way.
-    pub fn angle(self, game_time: i64, partial_tick: f32) -> Option<f32> {
-        let progress =
-            ((game_time - self.started_at) as f32 + partial_tick) / f32::from(self.duration);
-        (0.0..=1.0).contains(&progress).then(|| {
-            let turn = mth_sin(-progress * 3.0 * std::f32::consts::PI) * 0.125;
-            turn * (1.0 - progress)
-        })
+    /// `SkullBlockEntity.getAnimation`.
+    pub fn value(self, partial_tick: f32) -> f32 {
+        if self.animating {
+            self.ticks as f32 + partial_tick
+        } else {
+            self.ticks as f32
+        }
     }
 }
 
@@ -232,7 +221,7 @@ pub fn rendered_kind(name: &str) -> Option<BlockEntityKind> {
         s if s.ends_with("copper_chest") => Some(BlockEntityKind::Chest),
         s if s == "shulker_box" || s.ends_with("_shulker_box") => Some(BlockEntityKind::ShulkerBox),
         s if s.ends_with("_banner") => Some(BlockEntityKind::Banner),
-        "decorated_pot" => Some(BlockEntityKind::DecoratedPot),
+        s if SkullKind::from_block(s).is_some() => Some(BlockEntityKind::Skull),
         "end_portal" => Some(BlockEntityKind::EndPortal),
         "end_gateway" => Some(BlockEntityKind::EndGateway),
         "conduit" => Some(BlockEntityKind::Conduit),
@@ -275,8 +264,7 @@ fn is_synthesized(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::EnderChest
             | BlockEntityKind::ShulkerBox
             | BlockEntityKind::Banner
-            | BlockEntityKind::DecoratedPot
-            | BlockEntityKind::Conduit
+            | BlockEntityKind::Skull
             | BlockEntityKind::Sign
             | BlockEntityKind::HangingSign
     )
@@ -355,28 +343,22 @@ impl BlockEntities {
         }
     }
 
-    /// `Level.tickBlockEntities` for the mob spawners: each one's
-    /// `clientTick`, with the positions of those throwing smoke and flame.
-    pub fn tick_spawners(&mut self, players: &[glam::DVec3]) -> Vec<BlockPos> {
-        let mut smoking = Vec::new();
-        for (pos, entity) in self.columns.values_mut().flat_map(HashMap::iter_mut) {
-            if let Some(spawner) = &mut entity.spawner {
-                let near = spawner.is_near_player(pos.corner(), players.iter().copied());
-                if spawner.tick(near) {
-                    smoking.push(*pos);
-                }
+    /// `SkullBlock.getTicker`'s `SkullBlockEntity.animation` on each skull
+    /// `powered` lists, as `(position, whether its block is powered)`.
+    pub fn tick_skulls(&mut self, powered: impl IntoIterator<Item = (BlockPos, bool)>) {
+        for (pos, powered) in powered {
+            if let Some(skull) = self.get_mut(&pos).and_then(|entity| entity.skull.as_mut()) {
+                skull.tick(powered);
             }
         }
-        smoking
     }
 
-    pub fn conduit_positions(&self) -> Vec<BlockPos> {
+    pub fn skull_positions(&self) -> impl Iterator<Item = &BlockPos> {
         self.columns
             .values()
             .flatten()
-            .filter(|(_, entity)| entity.conduit.is_some())
-            .map(|(pos, _)| *pos)
-            .collect()
+            .filter(|(_, entity)| entity.skull.is_some())
+            .map(|(pos, _)| pos)
     }
 
     /// The block entities of every column within `blocks` of `center` on X
@@ -592,6 +574,49 @@ fn attachment_angle(wall: bool, props: &crate::world::block::PropMap) -> Option<
         })
     } else {
         Some(props.get("rotation")?.parse::<f32>().ok()? * 22.5)
+    }
+}
+
+/// A skull or head block: `SkullBlock` or `WallSkullBlock`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkullBlock {
+    pub kind: SkullKind,
+    pub powered: bool,
+    transformation: Mat4,
+}
+
+impl SkullBlock {
+    pub fn of(name: &str, props: &crate::world::block::PropMap) -> Option<Self> {
+        let (kind, wall) = SkullKind::from_block(name)?;
+        let placement = if wall {
+            let (step_x, step_z, opposite_yaw) = match props.get("facing")? {
+                "north" => (0.0, -1.0, 0.0),
+                "south" => (0.0, 1.0, 180.0),
+                "west" => (-1.0, 0.0, 270.0),
+                _ => (1.0, 0.0, 90.0),
+            };
+            Mat4::from_translation(Vec3::new(0.5 - step_x * 0.25, 0.25, 0.5 - step_z * 0.25))
+                * Mat4::from_rotation_y(-f32::to_radians(opposite_yaw))
+        } else {
+            let degrees = props.get("rotation")?.parse::<f32>().ok()? * 22.5;
+            Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5))
+                * Mat4::from_rotation_y(-degrees.to_radians())
+        };
+        Some(Self {
+            kind,
+            powered: props.get("powered") == Some("true"),
+            transformation: placement * Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0)),
+        })
+    }
+
+    /// Whether `SkullBlock.getTicker` animates it.
+    pub fn is_animated(self) -> bool {
+        matches!(self.kind, SkullKind::Dragon | SkullKind::Piglin)
+    }
+
+    /// `SkullBlockRenderer.TRANSFORMATIONS`, block-local.
+    pub fn transformation(self) -> Mat4 {
+        self.transformation
     }
 }
 
@@ -872,6 +897,7 @@ mod tests {
 
     use super::*;
     use crate::chat_component::ComponentText;
+    use crate::renderer::block_entity_model::{bake_skull_model, skull_pose};
 
     /// A gateway's data sets its age; new data keeps the cooldown its block
     /// event started, which ticks down as the age ticks up.
@@ -1224,6 +1250,102 @@ mod tests {
             vec![("rotation", "0"), ("attached", "false")],
         );
         assert_eq!(at(hanging, 0.0), Vec3::new(0.5, 0.625, 0.5));
+    }
+
+    #[test]
+    fn skull_blocks_by_name() {
+        let props = |pairs| crate::world::block::PropMap::from_pairs(pairs);
+        let ground = props(vec![("rotation", "0"), ("powered", "true")]);
+        let wall = props(vec![("facing", "north")]);
+        let skull = SkullBlock::of("piglin_head", &ground).unwrap();
+        assert_eq!((skull.kind, skull.powered), (SkullKind::Piglin, true));
+        assert!(skull.is_animated());
+        let skull = SkullBlock::of("wither_skeleton_wall_skull", &wall).unwrap();
+        assert_eq!(
+            (skull.kind, skull.powered),
+            (SkullKind::WitherSkeleton, false)
+        );
+        assert!(!skull.is_animated());
+        assert!(SkullBlock::of("dragon_wall_head", &wall).is_some_and(SkullBlock::is_animated));
+        assert!(SkullBlock::of("piston_head", &ground).is_none());
+        assert!(SkullBlock::of("wither_skeleton_wall_skull", &ground).is_none());
+        assert_eq!(
+            rendered_kind("zombie_wall_head"),
+            Some(BlockEntityKind::Skull)
+        );
+        assert_eq!(rendered_kind("piston_head"), None);
+    }
+
+    #[test]
+    fn a_skull_stands_on_the_floor_or_hangs_off_a_wall() {
+        let props = |pairs| crate::world::block::PropMap::from_pairs(pairs);
+        let at = |name, pairs, point| {
+            SkullBlock::of(name, &props(pairs))
+                .unwrap()
+                .transformation()
+                .transform_point3(point)
+        };
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let front = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(
+            at("creeper_head", vec![("rotation", "0")], Vec3::ZERO),
+            Vec3::new(0.5, 0.0, 0.5)
+        );
+        assert_eq!(
+            at("creeper_head", vec![("rotation", "0")], up),
+            Vec3::new(0.5, -1.0, 0.5)
+        );
+        // Rotation 4 is a quarter turn, which carries the model's front from +Z to -X.
+        let turned = at("creeper_head", vec![("rotation", "4")], front);
+        assert!(
+            (turned - Vec3::new(-0.5, 0.0, 0.5)).length() < 1.0e-6,
+            "{turned}"
+        );
+        // A wall head sits a quarter block off the wall it hangs on, its face out.
+        assert_eq!(
+            at("creeper_wall_head", vec![("facing", "south")], Vec3::ZERO),
+            Vec3::new(0.5, 0.25, 0.25)
+        );
+        assert_eq!(
+            at("creeper_wall_head", vec![("facing", "east")], Vec3::ZERO),
+            Vec3::new(0.25, 0.25, 0.5)
+        );
+    }
+
+    #[test]
+    fn a_skull_animates_only_while_powered() {
+        let mut skull = SkullAnimation::default();
+        skull.tick(true);
+        skull.tick(true);
+        assert_eq!(skull.value(0.5), 2.5);
+        skull.tick(false);
+        assert_eq!(skull.value(0.5), 2.0);
+    }
+
+    #[test]
+    fn a_dragon_head_opens_its_jaw_and_a_piglin_head_flaps_its_ears() {
+        let pose = |kind, name, animation| {
+            let model = bake_skull_model(kind);
+            let part = model
+                .parts
+                .iter()
+                .position(|part| part.name == name)
+                .unwrap();
+            skull_pose(&model, animation)
+                .rotation
+                .into_iter()
+                .find_map(|(i, rotation)| (i == part).then_some(rotation))
+        };
+        assert_eq!(
+            pose(SkullKind::Dragon, "jaw", 0.0),
+            Some(Vec3::new(0.2, 0.0, 0.0))
+        );
+        let open = pose(SkullKind::Dragon, "jaw", 2.5).unwrap();
+        assert!((open.x - 0.4).abs() < 1.0e-6);
+        let ears = |animation| pose(SkullKind::Piglin, "left_ear", animation).unwrap().z;
+        assert!((ears(0.0) + 0.7).abs() < 1.0e-6);
+        assert_ne!(ears(0.0), ears(3.0));
+        assert_eq!(pose(SkullKind::Creeper, "head", 3.0), None);
     }
 
     #[test]
