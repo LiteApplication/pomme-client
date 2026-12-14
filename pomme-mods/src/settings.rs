@@ -21,11 +21,15 @@ pub enum SettingKind {
         default: i64,
         min: i64,
         max: i64,
+        #[serde(default = "default_int_step")]
+        step: i64,
     },
     Float {
         default: f64,
         min: f64,
         max: f64,
+        #[serde(default)]
+        step: Option<f64>,
     },
     Enum {
         default: String,
@@ -42,6 +46,10 @@ const fn default_text_length() -> usize {
     DEFAULT_TEXT_LENGTH
 }
 
+const fn default_int_step() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SettingDecl {
     pub id: String,
@@ -49,6 +57,8 @@ pub struct SettingDecl {
     pub label: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(flatten)]
     pub kind: SettingKind,
 }
@@ -161,6 +171,14 @@ impl SettingDecl {
         match &self.kind {
             SettingKind::Int { min, max, .. } if min > max => {
                 return Err(format!("has min {min} above max {max}"));
+            }
+            SettingKind::Int { step, .. } if *step < 1 => {
+                return Err(format!("has step {step}, which is below 1"));
+            }
+            SettingKind::Float {
+                step: Some(step), ..
+            } if !step.is_finite() || *step <= 0.0 => {
+                return Err(format!("has step {step}, which is not above 0"));
             }
             SettingKind::Float { min, max, .. }
                 if !min.is_finite() || !max.is_finite() || min > max =>
@@ -283,10 +301,18 @@ impl ModSettings {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, serde_json::to_string_pretty(&object)?)?;
-        fs::rename(&temporary, &self.path)
+        write_atomic(&self.path, &serde_json::to_string_pretty(&object)?)
     }
+}
+
+/// Writes `text` to `path` through a temporary file, creating the folder.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, text)?;
+    fs::rename(&temporary, path)
 }
 
 fn read_object(path: &Path) -> Result<Map<String, Value>, String> {
@@ -332,6 +358,29 @@ mod tests {
 
     fn settings(dir: &TempDir) -> ModSettings {
         ModSettings::load(&decls(), dir.path().join("config/mod.json"))
+    }
+
+    #[test]
+    fn steps_and_descriptions_are_read_and_a_bad_step_is_refused() {
+        let parse = |json: &str| serde_json::from_str::<SettingDecl>(json).unwrap();
+        let int = parse(
+            r#"{"id":"a","type":"int","default":0,"min":0,"max":10,"step":5,"description":"Tip"}"#,
+        );
+        assert_eq!(int.description.as_deref(), Some("Tip"));
+        assert!(matches!(int.kind, SettingKind::Int { step: 5, .. }));
+        assert!(matches!(decls()[1].kind, SettingKind::Int { step: 1, .. }));
+        assert!(matches!(
+            decls()[2].kind,
+            SettingKind::Float { step: None, .. }
+        ));
+        let float = parse(r#"{"id":"a","type":"float","default":0,"min":0,"max":1,"step":0.25}"#);
+        assert!(float.validate().is_ok());
+        for bad in [
+            r#"{"id":"a","type":"int","default":0,"min":0,"max":1,"step":0}"#,
+            r#"{"id":"a","type":"float","default":0,"min":0,"max":1,"step":-1}"#,
+        ] {
+            assert!(parse(bad).validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -321,6 +321,14 @@ pub fn verify(source: &ModSource, trusted: &TrustedKeys) -> Verification {
     }
 }
 
+/// The key a package's signature names, when the signature itself checks out.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn signer(source: &ModSource) -> Option<PublicKey> {
+    let bytes = read_signature(source).ok()??;
+    check(source, &bytes).ok()
+}
+
 /// Writes the files of `dir` as a zip, in path order.
 pub fn write_zip(dir: &Path, out: &Path) -> Result<(), PackageError> {
     let mut zip = ZipWriter::new(File::create(out)?);
