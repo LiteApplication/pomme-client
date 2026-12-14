@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::{fs, io};
 
+use semver::Version;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -16,6 +17,11 @@ use crate::signature::Verification;
 
 /// The dependency name for the host's own API; it is not a mod.
 pub const HOST_API_ID: &str = "pomme-api";
+/// The mod API this Pomme provides, which is also the version of the
+/// `pomme:mods` WIT package. A change that only adds to the API raises the
+/// minor number; a change that breaks a mod built against the old one raises
+/// the major number. A mod's `pomme-api` range must contain it.
+pub const API_VERSION: Version = Version::new(1, 0, 0);
 pub const ORDER_FILE: &str = "mod-order.json";
 
 /// A mod that was found but could not be loaded.
@@ -65,8 +71,9 @@ pub struct Resolution {
 /// Drops duplicate ids, mods with a missing or out-of-range required
 /// dependency and mods in a required-dependency cycle, then orders the rest so
 /// that a mod comes after every mod it requires or suggests. Mods that do not
-/// constrain each other come by id. `pomme-api` is not checked: the host has
-/// no API version scheme yet.
+/// constrain each other come by id. A mod with a wasm entry must target an API
+/// range that contains `API_VERSION`. A suggested mod that is absent or outside
+/// its range is ignored.
 #[must_use]
 pub fn resolve(packages: Vec<ModPackage>) -> Resolution {
     let mut failures = Vec::new();
@@ -113,10 +120,40 @@ fn required(package: &ModPackage) -> impl Iterator<Item = &String> {
         .filter(|dependency| *dependency != HOST_API_ID)
 }
 
+fn unsupported_api(package: &ModPackage) -> Option<String> {
+    package.manifest.wasm.as_ref()?;
+    match package.manifest.depends.get(HOST_API_ID) {
+        None => Some(format!(
+            "does not declare a {HOST_API_ID:?} version in \"depends\""
+        )),
+        Some(range) if !range.matches(&API_VERSION) => Some(format!(
+            "targets {HOST_API_ID} {range}, this Pomme provides {HOST_API_ID} {API_VERSION}"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Whether `package` suggests `id` and the mod is present inside the range.
+fn suggested_and_present(
+    package: &ModPackage,
+    id: &str,
+    present: &BTreeMap<String, ModPackage>,
+) -> bool {
+    package
+        .manifest
+        .suggests
+        .get(id)
+        .zip(present.get(id))
+        .is_some_and(|(range, found)| range.matches(&found.manifest.version))
+}
+
 fn unmet_requirement(
     package: &ModPackage,
     present: &BTreeMap<String, ModPackage>,
 ) -> Option<String> {
+    if let Some(error) = unsupported_api(package) {
+        return Some(error);
+    }
     package.manifest.depends.iter().find_map(|(id, range)| {
         if id == HOST_API_ID {
             return None;
@@ -126,7 +163,7 @@ fn unmet_requirement(
                 "requires {id:?}, which is not installed or did not load"
             )),
             Some(found) if !range.matches(&found.manifest.version) => Some(format!(
-                "requires {id:?} in range {range:?}, found {}",
+                "requires {id:?} in range {range}, found {}",
                 found.manifest.version
             )),
             Some(_) => None,
@@ -187,7 +224,8 @@ fn load_order(mut by_id: BTreeMap<String, ModPackage>) -> Vec<ModPackage> {
     for package in by_id.values() {
         for suggested in package.manifest.suggests.keys() {
             let id = &package.manifest.id;
-            if by_id.contains_key(suggested) && !reaches(&before, id, suggested) {
+            if suggested_and_present(package, suggested, &by_id) && !reaches(&before, id, suggested)
+            {
                 before
                     .entry(suggested.clone())
                     .or_default()
@@ -499,7 +537,63 @@ mod tests {
             pkg("app", "1.0.0", r#","suggests":{"lib":">=2 <3"}"#),
             pkg("lib", "1.5.0", ""),
         ]);
-        assert_eq!(ids(&suggested.packages), ["lib", "app"]);
+        assert_eq!(ids(&suggested.packages), ["app", "lib"]);
+        assert!(suggested.failures.is_empty());
+    }
+
+    fn wasm_mod(id: &str, api: &str) -> ModPackage {
+        pkg(
+            id,
+            "1.0.0",
+            &format!(r#","wasm":"mod.wasm","depends":{{"pomme-api":"{api}"}}"#),
+        )
+    }
+
+    #[test]
+    fn a_mod_must_target_an_api_range_that_holds_the_hosts() {
+        let resolution = resolve(vec![
+            wasm_mod("ok", "1.*"),
+            wasm_mod("exact", "=1.0.0"),
+            wasm_mod("older_minor", ">=1.0 <2"),
+            wasm_mod("future_minor", ">=1.1"),
+            wasm_mod("next_major", "2.*"),
+            wasm_mod("prerelease", "0.2.*"),
+            pkg("silent", "1.0.0", r#","wasm":"mod.wasm""#),
+            pkg("data_only", "1.0.0", ""),
+        ]);
+        assert_eq!(
+            ids(&resolution.packages),
+            ["data_only", "exact", "ok", "older_minor"]
+        );
+        assert!(failure(&resolution, "next_major").contains("pomme-api 1.0.0"));
+        assert!(failure(&resolution, "next_major").contains("2.*"));
+        assert!(failure(&resolution, "future_minor").contains("provides pomme-api 1.0.0"));
+        assert!(failure(&resolution, "prerelease").contains("0.2"));
+        assert!(failure(&resolution, "silent").contains("does not declare"));
+    }
+
+    #[test]
+    fn a_dependent_of_a_mod_with_the_wrong_api_fails_too() {
+        let resolution = resolve(vec![
+            wasm_mod("lib", "2.*"),
+            pkg("app", "1.0.0", &requires(&["lib"])),
+        ]);
+        assert!(resolution.packages.is_empty());
+        assert!(failure(&resolution, "app").contains("\"lib\""));
+    }
+
+    #[test]
+    fn a_suggested_mod_outside_its_range_does_not_order_its_suggester() {
+        let resolution = resolve(vec![
+            pkg("aa", "1.0.0", r#","suggests":{"zz":">=2"}"#),
+            pkg("zz", "1.5.0", ""),
+        ]);
+        assert_eq!(ids(&resolution.packages), ["aa", "zz"]);
+        let in_range = resolve(vec![
+            pkg("aa", "1.0.0", r#","suggests":{"zz":">=1"}"#),
+            pkg("zz", "1.5.0", ""),
+        ]);
+        assert_eq!(ids(&in_range.packages), ["zz", "aa"]);
     }
 
     #[test]

@@ -295,11 +295,21 @@ on every machine. The player can pin an order or change a priority in
 { "order": ["freecam", "zoom"], "priority": { "zoom": { "default": 5, "build_view": -1 } } }
 ```
 
-A file that does not parse is ignored with a warning. A required dependency (`depends`,
-except `pomme-api`) that is missing, out of range or in a cycle stops the mod from
-loading. A mod that traps leaves every chain and the others keep their order. Events are
+A file that does not parse is ignored with a warning. A required dependency (`depends`)
+that is missing, out of range or in a cycle stops the mod from loading. A `suggests` entry
+that is absent or out of range is ignored: it neither orders the mods nor gives access to
+the other mod's state. A mod that traps leaves every chain and the others keep their order. Events are
 observed only, so no mod can cancel one yet. Mods unload in the reverse of the order they
 registered in, and unloading a mod also unloads the mods that require it.
+
+## API version
+
+`pomme-api` in `depends` is the mod API the mod targets, a semver range over the version
+of the `pomme:mods` WIT package (`pomme_mods::API_VERSION`, 1.0.0 today). An addition to the
+API raises the minor number and a change that breaks mods raises the major number, so
+`"1.*"` runs on every 1.x Pomme that has what the mod uses. A mod with a wasm entry that
+omits `pomme-api`, or whose range excludes the running version, does not load and the Mods
+screen shows why.
 
 ## Types
 

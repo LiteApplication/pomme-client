@@ -25,7 +25,7 @@ use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
-    HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
+    API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
@@ -39,7 +39,6 @@ mod grants;
 pub use grants::{Access, CapabilityStatus, GrantError};
 
 const PACKAGE: &str = "pomme:mods";
-const API_VERSION: &str = "0.2.0";
 const FUEL_PER_CALL: u64 = 5_000_000;
 const MEMORY_LIMIT_BYTES: usize = 64 << 20;
 const MAX_FOV_DEGREES: f32 = 180.0;
@@ -1505,7 +1504,7 @@ mod tests {
                     (func $bv (param "view" $rv) (result $rv)
                         (canon lift (core func $i "build-view") (memory (core memory $i "memory"))))
                     (instance $view (export "render-view" (type $rv)) (export "build-view" (func $bv)))
-                    (export "pomme:mods/view@0.2.0" (instance $view))"#;
+                    (export "pomme:mods/view@1.0.0" (instance $view))"#;
             }
             if let Some(body) = self.input {
                 module += &format!(
@@ -1520,7 +1519,7 @@ mod tests {
                     (func $fi (param "frame" $in) (result $in)
                         (canon lift (core func $i "filter-input") (memory (core memory $i "memory"))))
                     (instance $input (export "input-frame" (type $in)) (export "filter-input" (func $fi)))
-                    (export "pomme:mods/input@0.2.0" (instance $input))"#;
+                    (export "pomme:mods/input@1.0.0" (instance $input))"#;
             }
             if self.trap_in_lifecycle.is_some() || self.register_error.is_some() {
                 let trap = self.trap_in_lifecycle.unwrap_or_default();
@@ -1557,7 +1556,7 @@ mod tests {
                 }
                 module += &funcs;
                 exports += &format!(
-                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@0.2.0" (instance $life))"#
+                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@1.0.0" (instance $life))"#
                 );
             }
             format!(
@@ -1581,9 +1580,22 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":[{hooks}]{extra}}}"#
         );
         ModPackage {
-            manifest: Manifest::parse(&json).unwrap(),
+            manifest: manifest_targeting_the_api(&json),
             source: ModSource::Folder(root),
         }
+    }
+
+    fn manifest_targeting_the_api(json: &str) -> Manifest {
+        let mut manifest: serde_json::Value = serde_json::from_str(json).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .entry("depends")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .unwrap()
+            .insert(HOST_API_ID.to_owned(), "1.*".into());
+        Manifest::parse(&manifest.to_string()).unwrap()
     }
 
     fn new_host(dir: &Path, packages: Vec<ModPackage>) -> ModHost {
@@ -2182,7 +2194,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@1.0.0" (instance $life)))"#
         )
     }
 
@@ -2422,15 +2434,15 @@ mod tests {
     }
 
     const IMPORT_TYPES: &str = r#"
-        (import "pomme:mods/log@0.2.0" (instance $log
+        (import "pomme:mods/log@1.0.0" (instance $log
             (type $level0 (enum "trace" "debug" "info" "warn" "error"))
             (export "level" (type $level (eq $level0)))
             (export "log" (func (param "level" $level) (param "message" string)))))
-        (import "pomme:mods/keybinds@0.2.0" (instance $keys
+        (import "pomme:mods/keybinds@1.0.0" (instance $keys
             (export "held" (func (param "id" string) (result bool)))
             (export "just-pressed" (func (param "id" string) (result bool)))
             (export "take-clicks" (func (param "id" string) (result u32)))))
-        (import "pomme:mods/settings@0.2.0" (instance $settings
+        (import "pomme:mods/settings@1.0.0" (instance $settings
             (type $value0 (variant (case "boolean" bool) (case "integer" s64)
                 (case "decimal" f64) (case "choice" string) (case "text" string)))
             (export "setting-value" (type $value (eq $value0)))
@@ -2497,7 +2509,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@1.0.0" (instance $life)))"#
         );
         let root = dir.join(id);
         std::fs::create_dir_all(&root).unwrap();
@@ -2506,7 +2518,7 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm"{manifest_extra}}}"#
         );
         ModPackage {
-            manifest: Manifest::parse(&json).unwrap(),
+            manifest: manifest_targeting_the_api(&json),
             source: ModSource::Folder(root),
         }
     }

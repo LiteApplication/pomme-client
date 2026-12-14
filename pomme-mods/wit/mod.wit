@@ -1,4 +1,4 @@
-package pomme:mods@0.2.0;
+package pomme:mods@1.0.0;
 
 interface lifecycle {
     register: func() -> result<_, string>;
