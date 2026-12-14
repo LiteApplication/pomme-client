@@ -3620,6 +3620,7 @@ pub fn update_game(
     let disconnect_reason =
         core.drain_network_events(connection, None, &mut gfx.renderer, &gfx.window, game);
     crate::ui::menu::sync_resource_packs(core);
+    mod_host::sync_mod_list(core);
     if let Some(reason) = disconnect_reason {
         return GameUpdateResult::Disconnected { reason };
     }
@@ -6472,6 +6473,7 @@ pub fn update_game(
     }
     if game.options_from_game {
         crate::ui::menu::apply_resource_pack_options(core, &mut gfx.renderer, Some(game));
+        mod_host::apply_mod_requests(core);
         core.apply_font_options(&mut gfx.renderer);
         if !core.menu.is_options_screen() {
             game.options_from_game = false;

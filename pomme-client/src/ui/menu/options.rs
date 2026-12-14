@@ -11,6 +11,7 @@ use crate::ui::text::TextSpan;
 
 /// `KeyBindsList.KeyEntry`'s collision stripe.
 const COLLISION_STRIPE: [f32; 4] = common::rgb(0xffff00);
+use super::mods::SHARED_KEY_STRIPE;
 
 /// A row in a vanilla-style options list: 25px pitch, a 310px `Big` widget, or
 /// two 150px widgets per `Pair` (`PairLeft` for an odd trailing widget).
@@ -609,12 +610,15 @@ impl MainMenu {
     ) -> MainMenuResult {
         let mut rows = vec![OptRow::Pair("Performance...", "Shaders...")];
         // Phones and tablets don't update themselves (`update::enabled`).
-        if cfg!(not(mobile)) {
-            rows.push(OptRow::PairLeft("Updates..."));
-        }
+        rows.push(if cfg!(not(mobile)) {
+            OptRow::Pair("Mods...", "Updates...")
+        } else {
+            OptRow::PairLeft("Mods...")
+        });
         let nav: &[(&str, Screen)] = &[
             ("Performance...", Screen::OptionsPommePerformance),
             ("Shaders...", Screen::OptionsPommeShaders),
+            ("Mods...", Screen::OptionsMods),
             ("Updates...", Screen::OptionsPommeUpdates),
         ];
         self.build_options_grid(
@@ -1004,6 +1008,29 @@ impl MainMenu {
                         text_width_fn,
                     );
                 }
+                let shared = match &row.target {
+                    KeybindTarget::Dynamic(id) if row.is_default => {
+                        self.shared_key_note(id).map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                if let Some(others) = &shared
+                    && common::hit_test(row_cursor, [change_x, y, change_w, btn_h])
+                {
+                    common::push_wrapped_tooltip(
+                        &mut elements,
+                        input.cursor,
+                        sw,
+                        sh,
+                        gs,
+                        format!(
+                            "Default key shared with {others}. Both react until one is rebound."
+                        ),
+                        WHITE,
+                        common::TOOLTIP_WRAP,
+                        text_width_fn,
+                    );
+                }
                 if push_button_label_f(
                     &mut elements,
                     ctx,
@@ -1041,14 +1068,18 @@ impl MainMenu {
                     self.save_settings(key_bindings);
                     any_clicked = true;
                 }
-                if !collisions.is_empty() {
+                if !collisions.is_empty() || shared.is_some() {
                     elements.push(MenuElement::Rect {
                         x: change_x - 6.0 * gs,
                         y: y + gs,
                         w: 3.0 * gs,
                         h: 17.0 * gs,
                         corner_radius: 0.0,
-                        color: COLLISION_STRIPE,
+                        color: if collisions.is_empty() {
+                            SHARED_KEY_STRIPE
+                        } else {
+                            COLLISION_STRIPE
+                        },
                     });
                 }
                 y += btn_h;

@@ -263,8 +263,9 @@ The player rebinds them there. Read one with `keys::held`, `keys::just_pressed` 
 frame, and `take_clicks` returns each press once.
 
 Manifest `settings` have a `type` (`bool`, `int` and `float` with optional `min`
-and `max`, `enum` with `values`, `string` with `max_length`), a `default`, and an
-optional `label` and `category`. Pomme reads them without running the mod and keeps the
+and `max`, plus an optional `step` that the Mods screen's slider moves by; `enum` with
+`values`, `string` with `max_length`), a `default`, and an optional `label`,
+`category` and `description` (shown as the tooltip in the Mods screen). Pomme reads them without running the mod and keeps the
 player's values in `<profile>/config/<id>.json`. `ids::SETTING_*.get()` returns the
 current value. When one changes, `config_changed` runs.
 
