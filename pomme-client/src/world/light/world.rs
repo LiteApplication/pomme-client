@@ -55,6 +55,11 @@ impl LightWorld {
         self.min_y
     }
 
+    pub fn set_block_state_table(&mut self, block_state_table: BlockStateTable) {
+        self.block_state_table = block_state_table;
+        self.clear_cache();
+    }
+
     pub fn insert(&mut self, pos: (i32, i32), chunk: Arc<RwLock<Chunk>>) {
         self.chunks.insert(pos, chunk);
         self.clear_cache();

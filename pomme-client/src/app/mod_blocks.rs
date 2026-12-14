@@ -5,12 +5,17 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use pomme_mods::{BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction};
+use pomme_mods::{
+    BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction,
+    StateShape as ModStateShape,
+};
 
 use crate::app::core::AppCore;
 use crate::physics::block_shape::LocalBox;
 use crate::resources::packs::{ModAssets, ModRepositorySource};
-use crate::world::block::dynamic_blocks::{BlockDefinition, BlockReload, DynamicBlockData};
+use crate::world::block::dynamic_blocks::{
+    BlockDefinition, BlockReload, DynamicBlockData, StateShape,
+};
 use crate::world::block::{BlockData, BlockDefinitions, PushReaction};
 
 const BLOCKSTATES_DIR: &str = "blockstates";
@@ -23,6 +28,8 @@ pub struct ModBlocks {
     assets: Option<u64>,
     shapes: HashMap<String, &'static [LocalBox]>,
     sounds: HashMap<String, &'static str>,
+    state_shapes: HashMap<String, &'static [StateShape]>,
+    caches: HashMap<String, &'static BlockCache>,
 }
 
 /// What a sync changed.
@@ -130,6 +137,44 @@ impl ModBlocks {
         leaked
     }
 
+    fn state_shapes(&mut self, shapes: &[ModStateShape]) -> &'static [StateShape] {
+        let key = format!("{shapes:?}");
+        if let Some(known) = self.state_shapes.get(&key) {
+            return known;
+        }
+        let built: Vec<StateShape> = shapes
+            .iter()
+            .map(|shape| StateShape {
+                when: Box::leak(
+                    shape
+                        .when
+                        .iter()
+                        .map(|(property, value)| {
+                            let leak = |text: &str| -> &'static str {
+                                Box::leak(text.to_owned().into_boxed_str())
+                            };
+                            (leak(property), leak(value))
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ),
+                collision: shape.collision.as_deref().map(|boxes| self.shape(boxes)),
+                outline: shape.outline.as_deref().map(|boxes| self.shape(boxes)),
+            })
+            .collect();
+        let leaked: &'static [StateShape] = Box::leak(built.into_boxed_slice());
+        self.state_shapes.insert(key, leaked);
+        leaked
+    }
+
+    fn cache(&mut self, cache: &BlockCache) -> &'static BlockCache {
+        let key = format!("{cache:?}");
+        *self
+            .caches
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(cache.clone())))
+    }
+
     fn data(&mut self, block: &BlockDef) -> DynamicBlockData {
         DynamicBlockData {
             block: BlockData {
@@ -143,6 +188,8 @@ impl ModBlocks {
             outline: block.outline.as_deref().map(|boxes| self.shape(boxes)),
             push_reaction: push_reaction(block.push_reaction),
             sounds: block.sounds.as_deref().map(|name| self.sound_source(name)),
+            state_shapes: self.state_shapes(&block.shapes),
+            cache: block.cache.as_ref().map(|cache| self.cache(cache)),
         }
     }
 

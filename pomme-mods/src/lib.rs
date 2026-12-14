@@ -2,6 +2,8 @@
 //! `pomme.mod.json`. The `host` feature adds the wasm runtime; without it the
 //! crate only parses and discovers packages.
 
+#[cfg(feature = "host")]
+mod block_cache;
 mod blocks;
 #[cfg(feature = "host")]
 mod capabilities;
@@ -43,8 +45,12 @@ mod watch;
 #[cfg(feature = "host")]
 mod workers;
 
+#[cfg(feature = "host")]
+pub use block_cache::{CacheQuery, Neighbour};
 pub use blocks::{
-    BLOCKS_DIR, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, PushReaction, ShapeBox,
+    BLOCKS_DIR, BlockCache, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, BlockTint,
+    CacheError, CacheField, CacheType, CacheValue, Invalidation, MAX_CACHE_COMBINATIONS,
+    MAX_CACHE_FIELDS, PushReaction, ShapeBox, StateShape,
 };
 pub use consent::{ConsentPrompt, ConsentRequest, Severity, prompt as consent_prompt};
 #[cfg(feature = "host")]
