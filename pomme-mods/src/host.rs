@@ -11,7 +11,7 @@ use crate::manifest::Hook;
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::wasi::{self, ModWasi};
 
-const PACKAGE: &str = "pomme:mod";
+const PACKAGE: &str = "pomme:mods";
 const API_VERSION: &str = "0.1.0";
 const FUEL_PER_CALL: u64 = 5_000_000;
 const MEMORY_LIMIT_BYTES: usize = 64 << 20;
@@ -545,7 +545,7 @@ mod tests {
                     (func $bv (param "view" $rv) (result $rv)
                         (canon lift (core func $i "build-view") (memory (core memory $i "memory"))))
                     (instance $view (export "render-view" (type $rv)) (export "build-view" (func $bv)))
-                    (export "pomme:mod/view@0.1.0" (instance $view))"#;
+                    (export "pomme:mods/view@0.1.0" (instance $view))"#;
             }
             if let Some(body) = self.input {
                 module += &format!(
@@ -560,7 +560,7 @@ mod tests {
                     (func $fi (param "frame" $in) (result $in)
                         (canon lift (core func $i "filter-input") (memory (core memory $i "memory"))))
                     (instance $input (export "input-frame" (type $in)) (export "filter-input" (func $fi)))
-                    (export "pomme:mod/input@0.1.0" (instance $input))"#;
+                    (export "pomme:mods/input@0.1.0" (instance $input))"#;
             }
             if let Some(trap) = self.trap_in_lifecycle {
                 let mut funcs = String::new();
@@ -575,7 +575,7 @@ mod tests {
                 }
                 module += &funcs;
                 exports += &format!(
-                    r#"{lifted} (instance $life {instance}) (export "pomme:mod/lifecycle@0.1.0" (instance $life))"#
+                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@0.1.0" (instance $life))"#
                 );
             }
             format!(
@@ -1100,7 +1100,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mod/lifecycle@0.1.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@0.1.0" (instance $life)))"#
         )
     }
 

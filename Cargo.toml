@@ -14,6 +14,8 @@ members = [
     "pomme-item",
     "pomme-dirs",
     "pomme-mods",
+    "pomme-sdk",
+    "pomme-sdk-macros",
     "pomme-protocol",
     "pomme-singleplayer",
     "tools/blockgen",
@@ -22,7 +24,7 @@ members = [
     "tools/typegen"
 ]
 # Steel is its own workspace; pomme-singleplayer reaches into it by path.
-exclude = ["third_party/SteelMC"]
+exclude = ["third_party/SteelMC", "pomme-sdk/examples/freecam"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

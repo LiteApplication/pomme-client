@@ -22,6 +22,47 @@ pub enum Hook {
     BlockCache,
 }
 
+impl Hook {
+    pub const ALL: [Self; 9] = [
+        Self::FramesIn,
+        Self::Events,
+        Self::BuildView,
+        Self::Hud,
+        Self::RawInput,
+        Self::FilterInput,
+        Self::LocalPlayer,
+        Self::FramesOut,
+        Self::BlockCache,
+    ];
+
+    /// The name the manifest's `hooks` list uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FramesIn => "frames_in",
+            Self::Events => "events",
+            Self::BuildView => "build_view",
+            Self::Hud => "draw_hud",
+            Self::RawInput => "raw_input",
+            Self::FilterInput => "filter_input",
+            Self::LocalPlayer => "local_player",
+            Self::FramesOut => "frames_out",
+            Self::BlockCache => "block_cache",
+        }
+    }
+}
+
+impl FromStr for Hook {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|hook| hook.name() == name)
+            .ok_or_else(|| format!("unknown hook {name:?}"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum Capability {
     #[serde(rename = "audio.capture")]
@@ -221,6 +262,16 @@ fn is_relative_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_names_match_the_manifest_spelling() {
+        for hook in Hook::ALL {
+            let parsed: Hook = serde_json::from_str(&format!("\"{}\"", hook.name())).unwrap();
+            assert_eq!(parsed, hook);
+            assert_eq!(hook.name().parse(), Ok(hook));
+        }
+        assert!("build_viw".parse::<Hook>().is_err());
+    }
 
     const FREECAM: &str = r#"{
         "schemaVersion": 1,

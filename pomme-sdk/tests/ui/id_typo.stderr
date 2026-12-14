@@ -1,0 +1,17 @@
+error[E0425]: cannot find value `KEY_TOGGEL` in module `ids`
+ --> tests/ui/id_typo.rs:6:18
+  |
+6 |     let _ = ids::KEY_TOGGEL;
+  |                  ^^^^^^^^^^ not found in `ids`
+  |
+note: similarly named constant `KEY_TOGGLE` defined here
+ --> tests/ui/id_typo.rs:3:1
+  |
+3 | mod_main!("id_typo.json");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: this error originates in the macro `mod_main` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: a constant with a similar name exists
+  |
+6 -     let _ = ids::KEY_TOGGEL;
+6 +     let _ = ids::KEY_TOGGLE;
+  |
