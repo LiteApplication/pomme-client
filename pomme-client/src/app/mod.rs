@@ -824,7 +824,7 @@ impl ApplicationHandler for App {
                     &window,
                     self.core.resources(),
                     self.core.font_sources(),
-                    self.core.use_vanilla_block_cache(),
+                    self.core.block_cache_mode(),
                     &self.core.data_dirs.cache_dir,
                     self.core.menu.vsync,
                 ) {

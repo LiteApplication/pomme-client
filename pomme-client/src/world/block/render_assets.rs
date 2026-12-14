@@ -220,22 +220,46 @@ pub fn item_definition(stack: &ItemStackData) -> Option<String> {
         .map(|model| model.id.to_short_string())
 }
 
+/// What the shared block caches may hold for a load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockCacheMode {
+    /// A custom resource pack is on: nothing is read from or written to the
+    /// caches.
+    Off,
+    /// Only the stock assets are on.
+    Vanilla,
+    /// Only the mods' packs are on: the stock assets come from the caches and
+    /// what the mods' namespaces add is read next to them.
+    VanillaWithMods,
+}
+
+const STOCK_NAMESPACE: &str = "minecraft";
+
 impl BlockRenderAssets {
     pub fn load(
         inputs: &model::ModelInputs,
         cache_dir: Option<&Path>,
-        use_vanilla_cache: bool,
+        mode: BlockCacheMode,
         progress: Option<&LoadProgress>,
     ) -> Self {
+        let cache_dir = cache_dir.filter(|_| mode != BlockCacheMode::Off);
+        let layered = mode == BlockCacheMode::VanillaWithMods;
+        let stock =
+            layered.then(|| inputs.only_namespaces(|namespace| namespace == STOCK_NAMESPACE));
+        let from_mods =
+            layered.then(|| inputs.only_namespaces(|namespace| namespace != STOCK_NAMESPACE));
+        let cached_inputs = stock.as_ref().unwrap_or(inputs);
+
         // Only vanilla textures are cached, so a cache shared between
         // profiles never carries one profile's resource packs into another.
-        let cache_path = cache_dir
-            .filter(|_| use_vanilla_cache)
-            .map(|dir| dir.join(BLOCK_CACHE_FILE));
+        let cache_path = cache_dir.map(|dir| dir.join(BLOCK_CACHE_FILE));
 
         // Parallel reads use selected contents even for custom packs. Never
         // read or write their data through the shared vanilla bundle cache.
-        let bundle = JsonBundle::load(inputs, cache_dir.filter(|_| use_vanilla_cache), progress);
+        let mut bundle = JsonBundle::load(cached_inputs, cache_dir, progress);
+        if let Some(from_mods) = &from_mods {
+            bundle.absorb(JsonBundle::read_uncached(from_mods, progress));
+        }
 
         let textures: Option<HashMap<String, FaceTextures>> =
             cache_path.as_deref().and_then(load_cache);
@@ -246,8 +270,9 @@ impl BlockRenderAssets {
             );
         }
 
-        let textures = textures.unwrap_or_else(|| {
-            let mut textures = model::load_all_block_textures(inputs, &bundle);
+        let own_blocks = |name: &str| !layered || !name.contains(':');
+        let mut textures = textures.unwrap_or_else(|| {
+            let mut textures = model::load_all_block_textures(cached_inputs, &bundle, own_blocks);
 
             textures
                 .entry("water".into())
@@ -262,6 +287,11 @@ impl BlockRenderAssets {
             tracing::info!("Block render assets: {} blocks (built)", textures.len());
             textures
         });
+        if let Some(from_mods) = &from_mods {
+            textures.extend(model::load_all_block_textures(from_mods, &bundle, |name| {
+                name.contains(':')
+            }));
+        }
 
         LoadProgress::begin_stage(progress, LoadStage::Blockstates, bundle.blockstates().len());
         let baked = model::bake_all_models(inputs, &bundle, progress);
