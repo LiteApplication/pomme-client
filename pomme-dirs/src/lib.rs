@@ -19,9 +19,11 @@ use std::{fs, io};
 pub const MODS_DIR: &str = "mods";
 /// The folder in a profile where each mod keeps the files it writes.
 pub const MOD_DATA_DIR: &str = "mod-data";
+/// The folder in a profile where each mod's settings are saved, as `<id>.json`.
+pub const CONFIG_DIR: &str = "config";
 /// Made with every profile, so mods and packs have a home before anything
 /// reads them.
-const PROFILE_DIRS: [&str; 4] = [MODS_DIR, "resourcepacks", "shaderpacks", "config"];
+const PROFILE_DIRS: [&str; 4] = [MODS_DIR, "resourcepacks", "shaderpacks", CONFIG_DIR];
 const MAX_COPY_DEPTH: u32 = 16;
 /// Left in a profile moved by copying when deleting the original failed: the
 /// copy is complete, so the next run can switch to it and drop the leftover.

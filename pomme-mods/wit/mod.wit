@@ -1,7 +1,7 @@
-package pomme:mods@0.1.0;
+package pomme:mods@0.2.0;
 
 interface lifecycle {
-    register: func();
+    register: func() -> result<_, string>;
     unload: func();
     tick-start: func();
     tick-end: func();
@@ -9,6 +9,36 @@ interface lifecycle {
     disconnect: func();
     resources-reloaded: func();
     config-changed: func();
+}
+
+interface log {
+    enum level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    log: func(level: level, message: string);
+}
+
+interface keybinds {
+    held: func(id: string) -> bool;
+    just-pressed: func(id: string) -> bool;
+    take-clicks: func(id: string) -> u32;
+}
+
+interface settings {
+    variant setting-value {
+        boolean(bool),
+        integer(s64),
+        decimal(f64),
+        choice(string),
+        text(string),
+    }
+
+    get: func(id: string) -> option<setting-value>;
 }
 
 interface view {
@@ -41,6 +71,9 @@ interface input {
 }
 
 world mod-world {
+    import log;
+    import keybinds;
+    import settings;
     export lifecycle;
     export view;
     export input;

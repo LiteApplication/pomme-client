@@ -35,14 +35,19 @@ pomme-sdk = { path = "../pomme-client/pomme-sdk" }
   "version": "1.0.0",
   "wasm": "mod.wasm",
   "hooks": ["build_view", "filter_input"],
-  "keybinds": [{ "id": "toggle", "default": "F6", "category": "freecam" }]
+  "keybinds": [
+    { "id": "toggle", "name": "Toggle freecam", "default": "F6", "category": "Freecam" }
+  ],
+  "settings": [
+    { "id": "speed", "type": "float", "label": "Speed", "default": 0.5, "min": 0.05, "max": 10 }
+  ]
 }
 ```
 
 `src/lib.rs`:
 
 ```rust,ignore
-use pomme_sdk::{InputFrame, RenderView, hook, lifecycle, mod_main};
+use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
@@ -53,12 +58,15 @@ fn freecam(view: &mut RenderView) {
 
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
-    frame.clear_movement();
+    if keys::take_clicks(ids::KEY_TOGGLE) > 0 {
+        frame.clear_movement();
+    }
 }
 
-#[lifecycle(join)]
-fn on_join() {
-    println!("joined, toggle key is {}", ids::KEY_TOGGLE);
+#[lifecycle(register)]
+fn register() -> Result<(), String> {
+    info(&format!("speed is {}", ids::SETTING_SPEED.get()));
+    Ok(())
 }
 ```
 
@@ -79,8 +87,9 @@ build never compiles it.
 `Cargo.toml`. It reads and validates the manifest while compiling and generates:
 
 - `PommeMod`, the type the exports are attached to;
-- `ids::MOD_ID` and one `ids::KEY_<ID>` constant per manifest keybind, each an
-  `Identifier` such as `freecam:toggle`. A misspelled id is a build error.
+- `ids::MOD_ID`, one `ids::KEY_<ID>` constant per manifest keybind, each an
+  `Identifier` such as `freecam:toggle`, and one `ids::SETTING_<ID>` constant per
+  manifest setting, each a `Setting<T>`. A misspelled id is a build error.
 
 `#[hook(build_view)]` and `#[hook(filter_input)]` mark the handler of a hook. The
 manifest's `hooks` list and the handlers must match in both directions: a declared
@@ -96,7 +105,26 @@ hooks that the manifest declares.
 `#[lifecycle(event)]` marks the handler of a lifecycle event: `register`, `unload`,
 `tick_start`, `tick_end`, `join`, `disconnect`, `resources_reloaded` or
 `config_changed`. Each takes no arguments, and an event without a handler does nothing.
-Lifecycle events are not listed in the manifest.
+Lifecycle events are not listed in the manifest. `register` may return
+`Result<(), E: ToString>`: an `Err` fails the load, and the host disables the mod and
+keeps the message.
+
+## Keybinds, settings and logging
+
+Manifest `keybinds` are registered in Pomme's controls at load, under the manifest's
+`category`, with `name` (or the id) as the label and `default` as the default key.
+The player rebinds them there. Read one with `keys::held`, `keys::just_pressed` or
+`keys::take_clicks` and an `ids::KEY_*` constant. The state is that of the start of the
+frame, and `take_clicks` returns each press once.
+
+Manifest `settings` have a `type` (`bool`, `int` and `float` with optional `min`
+and `max`, `enum` with `values`, `string` with `max_length`), a `default`, and an
+optional `label` and `category`. Pomme reads them without running the mod and keeps the
+player's values in `<profile>/config/<id>.json`. `ids::SETTING_*.get()` returns the
+current value. When one changes, `config_changed` runs.
+
+`pomme_sdk::{trace, debug, info, warn, error}` write to Pomme's log, tagged with the mod
+id. A call over its line or size budget is cut.
 
 Only these two hooks exist in the SDK for now. A manifest that lists another hook fails
 to build.
@@ -136,4 +164,4 @@ example for `wasm32-wasip2` and loads it into the real mod host.
 ## Not yet
 
 An event layer in the style of Fabric API, `cargo pomme new/run/pack`, signed packages,
-`#[state]` segments, `#[block]`, and host imports for keybinds, logging and blocks.
+`#[state]` segments, `#[block]`, and a host import for blocks.

@@ -5,6 +5,8 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
+use crate::settings::{MAX_SETTINGS, SettingDecl};
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -116,6 +118,8 @@ impl<'de> Deserialize<'de> for VersionRange {
 pub struct KeybindDecl {
     pub id: String,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub default: Option<String>,
     pub category: String,
 }
@@ -126,7 +130,7 @@ pub struct ServerRequirement {
     pub namespace: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub schema_version: u32,
@@ -148,6 +152,8 @@ pub struct Manifest {
     pub server: Option<ServerRequirement>,
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    #[serde(default)]
+    pub settings: Vec<SettingDecl>,
 }
 
 #[derive(Debug, Error)]
@@ -170,6 +176,12 @@ pub enum ManifestError {
     DuplicateCapability(Capability),
     #[error("duplicate keybind {0:?}")]
     DuplicateKeybind(String),
+    #[error("duplicate setting {0:?}")]
+    DuplicateSetting(String),
+    #[error("more than {MAX_SETTINGS} settings")]
+    TooManySettings,
+    #[error("setting {id:?} {reason}")]
+    InvalidSetting { id: String, reason: String },
 }
 
 #[derive(Deserialize)]
@@ -228,6 +240,22 @@ impl Manifest {
             if !keybinds.insert(keybind.id.as_str()) {
                 return Err(ManifestError::DuplicateKeybind(keybind.id.clone()));
             }
+        }
+        if self.settings.len() > MAX_SETTINGS {
+            return Err(ManifestError::TooManySettings);
+        }
+        let mut settings = HashSet::new();
+        for setting in &self.settings {
+            check_id(&setting.id, false)?;
+            if !settings.insert(setting.id.as_str()) {
+                return Err(ManifestError::DuplicateSetting(setting.id.clone()));
+            }
+            setting
+                .validate()
+                .map_err(|reason| ManifestError::InvalidSetting {
+                    id: setting.id.clone(),
+                    reason,
+                })?;
         }
         if let Some(server) = &self.server {
             check_id(&server.namespace, false)?;
@@ -411,6 +439,43 @@ mod tests {
             err.unwrap_err(),
             ManifestError::DependencyConflict(_)
         ));
+    }
+
+    const WITH_SETTINGS: &str = r#"{
+        "schemaVersion": 1,
+        "id": "tuner",
+        "version": "1.0.0",
+        "settings": [
+            {"id": "speed", "type": "float", "default": 0.5, "min": 0.1, "max": 4, "label": "Speed", "category": "Camera"},
+            {"id": "mode", "type": "enum", "default": "a", "values": ["a", "b"]}
+        ],
+        "keybinds": [{ "id": "toggle", "name": "Toggle tuner", "default": "F6", "category": "tuner" }]
+    }"#;
+
+    #[test]
+    fn settings_and_keybind_names_are_read_without_wasm() {
+        let manifest = Manifest::parse(WITH_SETTINGS).unwrap();
+        assert_eq!(manifest.settings.len(), 2);
+        assert_eq!(manifest.settings[0].label(), "Speed");
+        assert_eq!(manifest.keybinds[0].name.as_deref(), Some("Toggle tuner"));
+    }
+
+    #[test]
+    fn rejects_bad_settings() {
+        let err = with(WITH_SETTINGS, r#""id": "mode""#, r#""id": "speed""#);
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::DuplicateSetting(_)
+        ));
+        let err = with(WITH_SETTINGS, r#""id": "mode""#, r#""id": "Mode""#);
+        assert!(matches!(err.unwrap_err(), ManifestError::InvalidId(_)));
+        let err = with(WITH_SETTINGS, r#""default": 0.5"#, r#""default": 9"#);
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::InvalidSetting { .. }
+        ));
+        let err = with(WITH_SETTINGS, r#""type": "enum""#, r#""type": "color""#);
+        assert!(matches!(err.unwrap_err(), ManifestError::Json(_)));
     }
 
     #[test]

@@ -1,24 +1,10 @@
 use std::cell::RefCell;
-use std::fs;
-use std::path::PathBuf;
 
-use pomme_sdk::{InputFrame, RenderView, hook, lifecycle, mod_main, paths};
-use serde::{Deserialize, Serialize};
+use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
 const MAX_PITCH: f32 = 90.0;
-
-#[derive(Serialize, Deserialize)]
-struct Config {
-    speed: f64,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self { speed: 0.5 }
-    }
-}
 
 struct Camera {
     x: f64,
@@ -30,36 +16,29 @@ struct Camera {
 
 #[derive(Default)]
 struct State {
-    config: Config,
+    speed: f64,
     last_view: Option<RenderView>,
     camera: Option<Camera>,
-    chord_held: bool,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-fn config_path() -> PathBuf {
-    PathBuf::from(paths::DATA).join("config.json")
+fn load_speed() {
+    let speed = ids::SETTING_SPEED.get();
+    info(&format!("freecam speed {speed}"));
+    STATE.with_borrow_mut(|state| state.speed = speed);
 }
 
 #[lifecycle(register)]
-fn load_config() {
-    let config = fs::read_to_string(config_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    let config = config.unwrap_or_else(|| {
-        let config = Config::default();
-        if let Ok(text) = serde_json::to_string_pretty(&config)
-            && let Err(error) = fs::write(config_path(), text)
-        {
-            eprintln!("freecam: cannot save the config: {error}");
-        }
-        config
-    });
-    println!("freecam ready, speed {}", config.speed);
-    STATE.with_borrow_mut(|state| state.config = config);
+fn register() {
+    load_speed();
+}
+
+#[lifecycle(config_changed)]
+fn config_changed() {
+    load_speed();
 }
 
 #[hook(build_view)]
@@ -76,13 +55,11 @@ fn freecam(view: &mut RenderView) {
     });
 }
 
-// TODO: toggle through the `ids::KEY_TOGGLE` keybind once the host has a
-// keybind import.
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
+    let toggled = keys::take_clicks(ids::KEY_TOGGLE) % 2 == 1;
     STATE.with_borrow_mut(|state| {
-        let chord = frame.jump && frame.sneak;
-        if chord && !state.chord_held {
+        if toggled {
             state.camera = match (&state.camera, &state.last_view) {
                 (None, Some(view)) => Some(Camera {
                     x: view.x,
@@ -94,8 +71,7 @@ fn hold_player(frame: &mut InputFrame) {
                 _ => None,
             };
         }
-        state.chord_held = chord;
-        let speed = state.config.speed;
+        let speed = state.speed;
         let Some(camera) = &mut state.camera else {
             return;
         };

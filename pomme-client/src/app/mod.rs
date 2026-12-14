@@ -6,6 +6,7 @@ mod illusioner;
 pub mod input;
 mod install;
 pub mod level_load;
+pub mod mod_host;
 pub(crate) mod phantom;
 pub mod phases;
 mod sniffer;

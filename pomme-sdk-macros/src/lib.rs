@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use pomme_mods::{Hook, Manifest};
+use pomme_mods::{Hook, Manifest, SettingValue};
 use proc_macro::{Span, TokenStream};
-use proc_macro2::{Ident, TokenStream as TokenStream2};
+use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{ItemFn, LitStr, parse_macro_input};
 
@@ -20,6 +20,26 @@ const LIFECYCLE: [&str; 8] = [
     "resources_reloaded",
     "config_changed",
 ];
+
+const REGISTER: &str = "register";
+
+fn setting_type(default: &SettingValue) -> (TokenStream2, TokenStream2) {
+    match default {
+        SettingValue::Bool(value) => (quote!(bool), quote!(#value)),
+        SettingValue::Int(value) => {
+            let literal = Literal::i64_suffixed(*value);
+            (quote!(i64), quote!(#literal))
+        }
+        SettingValue::Float(value) => {
+            let literal = Literal::f64_suffixed(*value);
+            (quote!(f64), quote!(#literal))
+        }
+        SettingValue::Choice(value) | SettingValue::Text(value) => (
+            quote!(::std::string::String),
+            quote!(::std::string::String::from(#value)),
+        ),
+    }
+}
 
 fn pascal_case(snake: &str) -> String {
     snake
@@ -113,6 +133,12 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         let id = &key.id;
         quote! { pub const #name: ::pomme_sdk::Identifier = ::pomme_sdk::Identifier::new(#mod_id, #id); }
     });
+    let settings = manifest.settings.iter().map(|setting| {
+        let name = const_name("SETTING_", &setting.id);
+        let id = &setting.id;
+        let (ty, default) = setting_type(&setting.default_value());
+        quote! { pub const #name: ::pomme_sdk::Setting<#ty> = ::pomme_sdk::Setting::new(#id, || #default); }
+    });
     let declarations = manifest.hooks.iter().map(|hook| {
         let declares = declares_trait(*hook);
         quote! { impl ::pomme_sdk::hooks::#declares for PommeMod {} }
@@ -130,7 +156,11 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     let lifecycle = LIFECYCLE.iter().map(|event| {
         let method = format_ident!("{event}");
         let hidden = lifecycle_hidden(event);
-        quote! { fn #method() { PommeMod::#hidden() } }
+        if *event == REGISTER {
+            quote! { fn #method() -> ::std::result::Result<(), ::std::string::String> { PommeMod::#hidden() } }
+        } else {
+            quote! { fn #method() { PommeMod::#hidden() } }
+        }
     });
     Ok(quote! {
         const _: &str = include_str!(#path);
@@ -140,6 +170,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         pub mod ids {
             pub const MOD_ID: &str = #mod_id;
             #(#keys)*
+            #(#settings)*
         }
 
         #(#declarations)*
@@ -147,7 +178,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{input, lifecycle, view};
-            use ::pomme_sdk::lifecycle::Defaults as _;
+            use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
 
             impl lifecycle::Guest for PommeMod {
                 #(#lifecycle)*
@@ -244,6 +275,18 @@ fn expand_lifecycle(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2
     }
     let handler = &function.sig.ident;
     let hidden = lifecycle_hidden(&event);
+    if event == REGISTER {
+        return Ok(quote! {
+            #function
+
+            impl crate::PommeMod {
+                #[doc(hidden)]
+                pub fn #hidden() -> ::std::result::Result<(), ::std::string::String> {
+                    ::pomme_sdk::lifecycle::RegisterResult::into_register(#handler())
+                }
+            }
+        });
+    }
     Ok(quote! {
         #function
 

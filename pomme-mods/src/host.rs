@@ -6,13 +6,15 @@ use wasmtime::component::{
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::discovery::ModPackage;
-use crate::manifest::Hook;
+use crate::discovery::{ModPackage, ModSource};
+use crate::imports::{self, KeyState, ModKeys};
+use crate::manifest::{Hook, KeybindDecl, Manifest};
+use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::wasi::{self, ModWasi};
 
 const PACKAGE: &str = "pomme:mods";
-const API_VERSION: &str = "0.1.0";
+const API_VERSION: &str = "0.2.0";
 const FUEL_PER_CALL: u64 = 5_000_000;
 const MEMORY_LIMIT_BYTES: usize = 64 << 20;
 const MAX_FOV_DEGREES: f32 = 180.0;
@@ -182,7 +184,7 @@ impl Lifecycle {
     }
 }
 
-fn interface(name: &str) -> String {
+pub(crate) fn interface(name: &str) -> String {
     format!("{PACKAGE}/{name}@{API_VERSION}")
 }
 
@@ -224,6 +226,17 @@ fn interface_export(
 pub(crate) struct ModState {
     limits: StoreLimits,
     pub(crate) wasi: ModWasi,
+    pub(crate) id: String,
+    pub(crate) keys: ModKeys,
+    pub(crate) settings: ModSettings,
+    pub(crate) log_lines_left: u32,
+}
+
+type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
+
+struct LifecycleFuncs {
+    register: RegisterFunc,
+    others: Vec<TypedFunc<(), ()>>,
 }
 
 struct LoadedMod {
@@ -231,10 +244,19 @@ struct LoadedMod {
     storage: ModStorage,
     package_dir: PathBuf,
     store: Store<ModState>,
-    lifecycle: Option<Vec<TypedFunc<(), ()>>>,
+    lifecycle: Option<LifecycleFuncs>,
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
-    disabled: bool,
+    disabled: Option<String>,
+}
+
+/// One loaded mod as the future mod list shows it.
+pub struct ModEntry<'a> {
+    pub manifest: &'a Manifest,
+    pub source: &'a ModSource,
+    /// Why the mod stopped running this session; `None` while it runs.
+    pub disabled: Option<&'a str>,
+    pub settings: &'a ModSettings,
 }
 
 impl LoadedMod {
@@ -254,10 +276,22 @@ impl LoadedMod {
             wasi::build_ctx(id, &data, &package_dir, None)?,
             Quota::new(data, storage.quota_bytes),
         );
+        let settings = ModSettings::load(&package.manifest.settings, storage.config_file(id));
+        for problem in settings.problems() {
+            tracing::warn!("Mod {id}: {problem}");
+        }
+        let mut keys = ModKeys::default();
+        for keybind in &package.manifest.keybinds {
+            keys.declare(&keybind.id);
+        }
         let mut store = Store::new(
             engine,
             ModState {
                 wasi,
+                id: id.to_owned(),
+                keys,
+                settings,
+                log_lines_left: 0,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -268,12 +302,19 @@ impl LoadedMod {
         store.set_fuel(FUEL_PER_CALL)?;
         let instance = pre.instantiate(&mut store)?;
         let lifecycle = match interface_export(&instance, &mut store, "lifecycle") {
-            Some(iface) => Some(
-                Lifecycle::ALL
+            Some(iface) => Some(LifecycleFuncs {
+                register: typed_export(
+                    &instance,
+                    &mut store,
+                    &iface,
+                    Lifecycle::Register.export(),
+                )?,
+                others: Lifecycle::ALL
                     .iter()
+                    .filter(|event| **event != Lifecycle::Register)
                     .map(|event| typed_export(&instance, &mut store, &iface, event.export()))
                     .collect::<wasmtime::Result<Vec<_>>>()?,
-            ),
+            }),
             None => None,
         };
         let declared = |hook| package.manifest.declares(hook);
@@ -291,7 +332,7 @@ impl LoadedMod {
             lifecycle,
             view,
             input,
-            disabled: false,
+            disabled: None,
         })
     }
 
@@ -300,7 +341,11 @@ impl LoadedMod {
     }
 
     fn wants(&self, hook: Hook) -> bool {
-        !self.disabled && self.package.manifest.declares(hook)
+        !self.is_disabled() && self.package.manifest.declares(hook)
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.is_some()
     }
 
     /// Mounts `/world` at the folder for `world`, or unmounts it.
@@ -330,6 +375,7 @@ impl LoadedMod {
         &mut self,
         call: impl FnOnce(&mut Store<ModState>) -> wasmtime::Result<R>,
     ) -> Option<R> {
+        self.store.data_mut().reset_log_budget();
         let result = self
             .store
             .set_fuel(FUEL_PER_CALL)
@@ -345,7 +391,7 @@ impl LoadedMod {
 
     fn disable(&mut self, reason: &dyn std::fmt::Display) {
         tracing::warn!("Disabling mod {}: {reason}", self.id());
-        self.disabled = true;
+        self.disabled = Some(reason.to_string());
     }
 
     fn build_view(&mut self, current: &mut ModView) {
@@ -379,16 +425,32 @@ impl LoadedMod {
     }
 
     fn notify(&mut self, event: Lifecycle) {
-        let Some(func) = self.lifecycle.as_ref().map(|funcs| funcs[event as usize]) else {
+        let Some(funcs) = &self.lifecycle else {
             return;
         };
-        self.call(|store| func.call(store, ()));
+        if event == Lifecycle::Register {
+            let register = funcs.register;
+            if let Some((Err(message),)) = self.call(|store| register.call(store, ())) {
+                self.disable(&format!("failed to register: {message}"));
+            }
+        } else {
+            let func = funcs.others[event as usize - 1];
+            self.call(|store| func.call(store, ()));
+        }
     }
+}
+
+/// A mod that was found but could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    pub id: String,
+    pub error: String,
 }
 
 #[derive(Default)]
 pub struct ModHost {
     mods: Vec<LoadedMod>,
+    failures: Vec<LoadFailure>,
     joined: bool,
 }
 
@@ -413,20 +475,30 @@ impl ModHost {
             }
         };
         let mut linker = Linker::<ModState>::new(&engine);
-        if let Err(error) = wasi::add_to_linker(&mut linker) {
-            tracing::warn!("Mods are disabled, WASI failed to link: {error}");
+        if let Err(error) =
+            wasi::add_to_linker(&mut linker).and(imports::add_to_linker(&mut linker))
+        {
+            tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
             return Self::default();
         }
         let mut mods = Vec::new();
+        let mut failures = Vec::new();
         for package in packages {
             let id = package.manifest.id.clone();
             match LoadedMod::load(&engine, &linker, package, storage) {
                 Ok(loaded) => mods.push(loaded),
-                Err(error) => tracing::warn!("Mod {id} failed to load: {error}"),
+                Err(error) => {
+                    tracing::warn!("Mod {id} failed to load: {error}");
+                    failures.push(LoadFailure {
+                        id,
+                        error: error.to_string(),
+                    });
+                }
             }
         }
         let mut host = Self {
             mods,
+            failures,
             joined: false,
         };
         host.notify(Lifecycle::Register);
@@ -462,14 +534,98 @@ impl ModHost {
     }
 
     pub fn notify(&mut self, event: Lifecycle) {
-        for loaded in self.mods.iter_mut().filter(|m| !m.disabled) {
+        for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.notify(event);
         }
     }
 
+    /// Every mod that loaded, for the mod list.
+    pub fn entries(&self) -> impl Iterator<Item = ModEntry<'_>> {
+        self.mods.iter().map(|loaded| ModEntry {
+            manifest: &loaded.package.manifest,
+            source: &loaded.package.source,
+            disabled: loaded.disabled.as_deref(),
+            settings: &loaded.store.data().settings,
+        })
+    }
+
+    /// The mods that were found but did not load.
+    #[must_use]
+    pub fn load_failures(&self) -> &[LoadFailure] {
+        &self.failures
+    }
+
+    /// Every keybind the loaded mods declare, with the id of the mod that owns
+    /// it.
+    pub fn keybinds(&self) -> impl Iterator<Item = (&str, &KeybindDecl)> {
+        self.mods.iter().flat_map(|loaded| {
+            loaded
+                .package
+                .manifest
+                .keybinds
+                .iter()
+                .map(|keybind| (loaded.id(), keybind))
+        })
+    }
+
+    /// Hands the mods the state of their keybinds, as `read` reports it for
+    /// a mod id and keybind id. Call once per frame; a mod reads it through
+    /// its `keybinds` import.
+    pub fn sync_keys(&mut self, mut read: impl FnMut(&str, &str) -> KeyState) {
+        for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
+            let id = loaded.package.manifest.id.as_str();
+            for keybind in &loaded.package.manifest.keybinds {
+                loaded
+                    .store
+                    .data_mut()
+                    .keys
+                    .update(&keybind.id, read(id, &keybind.id));
+            }
+        }
+    }
+
+    /// Checks, saves and applies a setting of the mod `mod_id`, then tells the
+    /// mod with `config-changed`.
+    pub fn set_setting(
+        &mut self,
+        mod_id: &str,
+        setting: &str,
+        value: SettingValue,
+    ) -> Result<(), SettingError> {
+        let loaded = self
+            .mods
+            .iter_mut()
+            .find(|loaded| loaded.id() == mod_id)
+            .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?;
+        if loaded.store.data_mut().settings.set(setting, value)? {
+            loaded.notify(Lifecycle::ConfigChanged);
+        }
+        Ok(())
+    }
+
+    /// The bytes a mod has saved under its data folder.
+    #[must_use]
+    pub fn data_size(&self, mod_id: &str) -> Option<u64> {
+        let loaded = self.mods.iter().find(|loaded| loaded.id() == mod_id)?;
+        Some(loaded.storage.data_size(mod_id))
+    }
+
+    /// Tells a mod to unload, then drops it with everything it held. The
+    /// caller unregisters its keybinds. `false` when no such mod is loaded.
+    pub fn unload(&mut self, mod_id: &str) -> bool {
+        let Some(index) = self.mods.iter().position(|loaded| loaded.id() == mod_id) else {
+            return false;
+        };
+        let mut loaded = self.mods.remove(index);
+        if !loaded.is_disabled() {
+            loaded.notify(Lifecycle::Unload);
+        }
+        true
+    }
+
     /// Mounts every mod's `/world` at `world`, then tells the mods.
     pub fn join(&mut self, world: &WorldKey) {
-        for loaded in self.mods.iter_mut().filter(|m| !m.disabled) {
+        for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.mount_world(Some(world));
         }
         self.joined = true;
@@ -482,7 +638,7 @@ impl ModHost {
             return;
         }
         self.notify(Lifecycle::Disconnect);
-        for loaded in self.mods.iter_mut().filter(|m| !m.disabled) {
+        for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.mount_world(None);
         }
     }
@@ -518,11 +674,19 @@ mod tests {
     const TRAP: &str = "unreachable";
     const SPIN: &str = "(loop $spin (br $spin)) (i32.const 0)";
 
+    const REGISTER_RESULT: u32 = 4000;
+    const REGISTER_TYPE: &str = "(result (result (error string)))";
+
+    fn register_func(body: &str, result_at: u32) -> String {
+        format!(r#"(func (export "register") (result i32) {body} (i32.const {result_at}))"#)
+    }
+
     #[derive(Default)]
     struct Wasm<'a> {
         view: Option<&'a str>,
         input: Option<&'a str>,
         trap_in_lifecycle: Option<&'a str>,
+        register_error: Option<&'a str>,
         memory_pages: u32,
         component: Option<String>,
     }
@@ -545,7 +709,7 @@ mod tests {
                     (func $bv (param "view" $rv) (result $rv)
                         (canon lift (core func $i "build-view") (memory (core memory $i "memory"))))
                     (instance $view (export "render-view" (type $rv)) (export "build-view" (func $bv)))
-                    (export "pomme:mods/view@0.1.0" (instance $view))"#;
+                    (export "pomme:mods/view@0.2.0" (instance $view))"#;
             }
             if let Some(body) = self.input {
                 module += &format!(
@@ -560,22 +724,44 @@ mod tests {
                     (func $fi (param "frame" $in) (result $in)
                         (canon lift (core func $i "filter-input") (memory (core memory $i "memory"))))
                     (instance $input (export "input-frame" (type $in)) (export "filter-input" (func $fi)))
-                    (export "pomme:mods/input@0.1.0" (instance $input))"#;
+                    (export "pomme:mods/input@0.2.0" (instance $input))"#;
             }
-            if let Some(trap) = self.trap_in_lifecycle {
+            if self.trap_in_lifecycle.is_some() || self.register_error.is_some() {
+                let trap = self.trap_in_lifecycle.unwrap_or_default();
                 let mut funcs = String::new();
                 let mut lifted = String::new();
                 let mut instance = String::new();
                 for event in Lifecycle::ALL {
                     let name = event.export();
                     let body = if name == trap { TRAP } else { "" };
-                    funcs += &format!(r#"(func (export "{name}") {body})"#);
-                    lifted += &format!(r#"(func ${name} (canon lift (core func $i "{name}")))"#);
+                    if event == Lifecycle::Register {
+                        funcs += &register_func(body, REGISTER_RESULT);
+                        lifted += &format!(
+                            r#"(func $register {REGISTER_TYPE}
+                                (canon lift (core func $i "register") (memory (core memory $i "memory"))))"#
+                        );
+                    } else {
+                        funcs += &format!(r#"(func (export "{name}") {body})"#);
+                        lifted +=
+                            &format!(r#"(func ${name} (canon lift (core func $i "{name}")))"#);
+                    }
                     instance += &format!(r#"(export "{name}" (func ${name}))"#);
+                }
+                if let Some(message) = self.register_error {
+                    funcs += &format!(
+                        r#"(data (i32.const {REGISTER_RESULT}) "\01")
+                           (data (i32.const {len_at}) "\{ptr:02x}\{ptr_hi:02x}\00\00\{len:02x}\00\00\00")
+                           (data (i32.const {message_at}) "{message}")"#,
+                        len_at = REGISTER_RESULT + 4,
+                        ptr = (REGISTER_RESULT + 100) & 0xff,
+                        ptr_hi = (REGISTER_RESULT + 100) >> 8,
+                        len = message.len(),
+                        message_at = REGISTER_RESULT + 100,
+                    );
                 }
                 module += &funcs;
                 exports += &format!(
-                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@0.1.0" (instance $life))"#
+                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@0.2.0" (instance $life))"#
                 );
             }
             format!(
@@ -607,7 +793,7 @@ mod tests {
     fn host_with_quota(dir: &Path, packages: Vec<ModPackage>, quota_bytes: u64) -> ModHost {
         let storage = ModStorage {
             quota_bytes,
-            ..ModStorage::new(dir.join("mod-data"))
+            ..ModStorage::new(dir.join("mod-data"), dir.join("config"))
         };
         ModHost::new(packages, &storage)
     }
@@ -709,8 +895,8 @@ mod tests {
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, overridden_view());
-        assert!(host.mods[0].disabled);
-        assert!(!host.mods[1].disabled);
+        assert!(host.mods[0].is_disabled());
+        assert!(!host.mods[1].is_disabled());
         assert!(host.wants(Hook::BuildView));
     }
 
@@ -764,7 +950,7 @@ mod tests {
         let mut input = held_input();
         host.filter_input(&mut input);
         assert_eq!(input, held_input());
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
     }
 
     #[test]
@@ -813,7 +999,7 @@ mod tests {
                 &wasm("register"),
             )],
         );
-        assert!(host.mods[0].disabled);
+        assert!(host.mods[0].is_disabled());
 
         let mut host = new_host(
             dir.path(),
@@ -831,6 +1017,24 @@ mod tests {
         assert!(!host.wants(Hook::BuildView));
     }
 
+    #[test]
+    fn a_register_error_disables_the_mod_with_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm {
+            view: Some(SET_VIEW),
+            register_error: Some("boom"),
+            ..Wasm::default()
+        };
+        let host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "bad", r#""build_view""#, &wasm)],
+        );
+        let entry = host.entries().next().unwrap();
+        assert_eq!(entry.disabled, Some("failed to register: boom"));
+        assert!(!host.wants(Hook::BuildView));
+    }
+
+    const FS_REGISTER_RESULT: u32 = 65000;
     const ENUM_CASES: &str = r#""access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device""#;
     const FS_GUEST_FUNCS: &str = r#"
         (global $d (mut i32) (i32.const 0))
@@ -973,39 +1177,51 @@ mod tests {
         )
     }
 
-    fn fs_component(lifecycle: &[(&str, String)]) -> String {
-        let strings: String = STRINGS
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!(r#"(data (i32.const {}) "{s}")"#, 1024 + 64 * i))
-            .collect();
+    fn lifecycle_parts(lifecycle: &[(&str, String)]) -> (String, String, String) {
         let body = |name: &str| {
             lifecycle
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map_or("", |(_, body)| body.as_str())
         };
-        let exports: String = Lifecycle::ALL
+        let exports = Lifecycle::ALL
             .iter()
-            .map(|event| {
-                format!(
+            .map(|event| match event {
+                Lifecycle::Register => register_func(body("register"), FS_REGISTER_RESULT),
+                _ => format!(
                     r#"(func (export "{0}") {1})"#,
                     event.export(),
                     body(event.export())
-                )
+                ),
             })
             .collect();
-        let lifted: String = Lifecycle::ALL
+        let lifted = Lifecycle::ALL
             .iter()
             .map(|event| {
                 let name = event.export();
-                format!(r#"(func $l_{name} (canon lift (core func $g "{name}")))"#)
+                match event {
+                    Lifecycle::Register => format!(
+                        r#"(func $l_register {REGISTER_TYPE}
+                            (canon lift (core func $g "register") (memory $mem)))"#
+                    ),
+                    _ => format!(r#"(func $l_{name} (canon lift (core func $g "{name}")))"#),
+                }
             })
             .collect();
-        let instance: String = Lifecycle::ALL
+        let instance = Lifecycle::ALL
             .iter()
             .map(|event| format!(r#"(export "{0}" (func $l_{0}))"#, event.export()))
             .collect();
+        (exports, lifted, instance)
+    }
+
+    fn fs_component(lifecycle: &[(&str, String)]) -> String {
+        let strings: String = STRINGS
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!(r#"(data (i32.const {}) "{s}")"#, 1024 + 64 * i))
+            .collect();
+        let (exports, lifted, instance) = lifecycle_parts(lifecycle);
         format!(
             r#"(component $c
                 (import "wasi:io/error@0.2.12" (instance $ioerr
@@ -1100,7 +1316,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mods/lifecycle@0.1.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
         )
     }
 
@@ -1138,7 +1354,7 @@ mod tests {
             &[("register", expect_contents("/data", "note.txt", "hello"))],
         );
         assert_eq!(reloaded.mods.len(), 1);
-        assert!(!reloaded.mods[0].disabled);
+        assert!(!reloaded.mods[0].is_disabled());
     }
 
     #[test]
@@ -1162,7 +1378,7 @@ mod tests {
             vec![fs_package(dir.path(), "quota", &[("register", program)])],
             SMALL_QUOTA,
         );
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
         assert!(!data_file(dir.path(), "quota", "a").exists());
         assert_eq!(
             std::fs::metadata(data_file(dir.path(), "quota", "b"))
@@ -1185,7 +1401,7 @@ mod tests {
             vec![fs_package(dir.path(), "stream", &[("register", program)])],
             SMALL_QUOTA,
         );
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
         assert_eq!(
             std::fs::metadata(data_file(dir.path(), "stream", "s"))
                 .unwrap()
@@ -1205,7 +1421,7 @@ mod tests {
         .map(|call| expect_opens(&call, false))
         .concat();
         let host = fs_host(dir.path(), "escape", &[("register", program)]);
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
         assert!(!dir.path().join("mod-data/escape.txt").exists());
         assert!(!data_file(dir.path(), "escape", "sub").exists());
     }
@@ -1228,7 +1444,7 @@ mod tests {
         ]
         .concat();
         let host = fs_host(dir.path(), "readonly", &[("register", program)]);
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
         assert!(dir.path().join("readonly/mod.wasm").exists());
         assert!(!dir.path().join("readonly/new.txt").exists());
     }
@@ -1267,14 +1483,15 @@ mod tests {
         host.join(&world);
         host.notify(Lifecycle::TickStart);
         assert_eq!(marker(), "1");
-        let world_dir = ModStorage::new(dir.path().join("mod-data")).world_dir("worlds", &world);
+        let world_dir = ModStorage::new(dir.path().join("mod-data"), dir.path().join("config"))
+            .world_dir("worlds", &world);
         assert!(world_dir.join("w.txt").exists());
 
         host.disconnect();
         assert!(world_dir.join("bye.txt").exists());
         host.notify(Lifecycle::TickStart);
         assert_eq!(marker(), "0");
-        assert!(!host.mods[0].disabled);
+        assert!(!host.mods[0].is_disabled());
     }
 
     #[test]
@@ -1289,14 +1506,14 @@ mod tests {
             ],
         );
         host.notify(Lifecycle::TickStart);
-        assert!(host.mods[0].disabled);
+        assert!(host.mods[0].is_disabled());
         drop(host);
         let reloaded = fs_host(
             dir.path(),
             "trapper",
             &[("register", expect_contents("/data", "kept.txt", "hello"))],
         );
-        assert!(!reloaded.mods[0].disabled);
+        assert!(!reloaded.mods[0].is_disabled());
     }
 
     #[test]
@@ -1308,7 +1525,7 @@ mod tests {
             lit("a")
         );
         let host = fs_host(dir.path(), "spinner", &[("register", spin)]);
-        assert!(host.mods[0].disabled);
+        assert!(host.mods[0].is_disabled());
     }
 
     #[test]
@@ -1324,6 +1541,316 @@ mod tests {
         let component = Component::new(&engine, wasm).unwrap();
         let error = linker.instantiate_pre(&component).err().unwrap();
         assert!(format!("{error:?}").contains("wasi:sockets"));
+    }
+
+    const IMPORT_TYPES: &str = r#"
+        (import "pomme:mods/log@0.2.0" (instance $log
+            (type $level0 (enum "trace" "debug" "info" "warn" "error"))
+            (export "level" (type $level (eq $level0)))
+            (export "log" (func (param "level" $level) (param "message" string)))))
+        (import "pomme:mods/keybinds@0.2.0" (instance $keys
+            (export "held" (func (param "id" string) (result bool)))
+            (export "just-pressed" (func (param "id" string) (result bool)))
+            (export "take-clicks" (func (param "id" string) (result u32)))))
+        (import "pomme:mods/settings@0.2.0" (instance $settings
+            (type $value0 (variant (case "boolean" bool) (case "integer" s64)
+                (case "decimal" f64) (case "choice" string) (case "text" string)))
+            (export "setting-value" (type $value (eq $value0)))
+            (export "get" (func (param "id" string) (result (option $value))))))
+        (core module $envm
+            (memory (export "mem") 2)
+            (global $heap (mut i32) (i32.const 16384))
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $heap))
+                (global.set $heap (i32.add (local.get $p)
+                    (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+                (local.get $p)))
+        (core instance $env (instantiate $envm))
+        (alias core export $env "mem" (core memory $mem))
+        (alias core export $env "realloc" (core func $realloc))
+        (core func $log (canon lower (func $log "log") (memory $mem)))
+        (core func $held (canon lower (func $keys "held") (memory $mem)))
+        (core func $just_pressed (canon lower (func $keys "just-pressed") (memory $mem)))
+        (core func $take_clicks (canon lower (func $keys "take-clicks") (memory $mem)))
+        (core func $get (canon lower (func $settings "get") (memory $mem) (realloc $realloc)))
+        (core instance $w
+            (export "log" (func $log))
+            (export "held" (func $held))
+            (export "just-pressed" (func $just_pressed))
+            (export "take-clicks" (func $take_clicks))
+            (export "get" (func $get)))"#;
+
+    const IMPORT_GUEST: &str = r#"
+        (import "w" "log" (func $log (param i32 i32 i32)))
+        (import "w" "held" (func $held (param i32 i32) (result i32)))
+        (import "w" "just-pressed" (func $just_pressed (param i32 i32) (result i32)))
+        (import "w" "take-clicks" (func $take_clicks (param i32 i32) (result i32)))
+        (import "w" "get" (func $get (param i32 i32 i32)))
+        (data (i32.const 1024) "toggle")
+        (data (i32.const 1040) "speed")
+        (data (i32.const 1056) "mode")
+        (data (i32.const 1072) "nothing")
+        (data (i32.const 1088) "hello from the mod")
+        (global $n (mut i32) (i32.const 0))
+        (func $expect (param i32 i32)
+            (if (i32.ne (local.get 0) (local.get 1)) (then unreachable)))"#;
+
+    const TOGGLE: &str = "(i32.const 1024) (i32.const 6)";
+    const SPEED: &str = "(i32.const 1040) (i32.const 5)";
+    const MODE: &str = "(i32.const 1056) (i32.const 4)";
+    const NOTHING: &str = "(i32.const 1072) (i32.const 7)";
+    const SETTING_AT: u32 = 2048;
+
+    fn imports_package(
+        dir: &Path,
+        id: &str,
+        manifest_extra: &str,
+        lifecycle: &[(&str, String)],
+    ) -> ModPackage {
+        let (exports, lifted, instance) = lifecycle_parts(lifecycle);
+        let component = format!(
+            r#"(component $c
+                {IMPORT_TYPES}
+                (core module $main
+                    (import "env" "mem" (memory 2))
+                    {IMPORT_GUEST}
+                    {exports})
+                (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
+                {lifted}
+                (instance $life {instance})
+                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
+        );
+        let root = dir.join(id);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("mod.wasm"), wat::parse_str(component).unwrap()).unwrap();
+        let json = format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm"{manifest_extra}}}"#
+        );
+        ModPackage {
+            manifest: Manifest::parse(&json).unwrap(),
+            source: ModSource::Folder(root),
+        }
+    }
+
+    const MANIFEST_WITH_KEYS_AND_SETTINGS: &str = r#",
+        "keybinds": [{"id": "toggle", "category": "imports"}],
+        "settings": [
+            {"id": "speed", "type": "float", "default": 0.5, "min": 0, "max": 4},
+            {"id": "mode", "type": "enum", "default": "a", "values": ["a", "b"]}
+        ]"#;
+
+    fn storage_in(dir: &Path) -> ModStorage {
+        ModStorage::new(dir.join("mod-data"), dir.join("config"))
+    }
+
+    fn pressed(held: bool, just_pressed: bool, clicks: u32) -> KeyState {
+        KeyState {
+            held,
+            just_pressed,
+            clicks,
+        }
+    }
+
+    #[test]
+    fn keybind_imports_read_what_the_client_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = imports_package(
+            dir.path(),
+            "keys",
+            MANIFEST_WITH_KEYS_AND_SETTINGS,
+            &[
+                (
+                    "register",
+                    format!("(call $expect (call $held {TOGGLE}) (i32.const 0))"),
+                ),
+                (
+                    "tick-start",
+                    format!(
+                        "(call $expect (call $held {TOGGLE}) (i32.const 1))
+                         (call $expect (call $just_pressed {TOGGLE}) (i32.const 1))
+                         (call $expect (call $take_clicks {TOGGLE}) (i32.const 3))
+                         (call $expect (call $take_clicks {TOGGLE}) (i32.const 0))
+                         (call $expect (call $held {NOTHING}) (i32.const 0))
+                         (call $expect (call $take_clicks {NOTHING}) (i32.const 0))"
+                    ),
+                ),
+                (
+                    "tick-end",
+                    format!("(call $expect (call $held {TOGGLE}) (i32.const 0))"),
+                ),
+            ],
+        );
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        assert_eq!(
+            host.keybinds()
+                .map(|(id, key)| (id, key.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("keys", "toggle")]
+        );
+        host.sync_keys(|id, key| {
+            assert_eq!((id, key), ("keys", "toggle"));
+            pressed(true, true, 1)
+        });
+        host.sync_keys(|_, _| pressed(true, true, 2));
+        host.notify(Lifecycle::TickStart);
+        host.sync_keys(|_, _| pressed(false, false, 0));
+        host.notify(Lifecycle::TickEnd);
+        assert!(!host.mods[0].is_disabled());
+    }
+
+    #[test]
+    fn settings_import_reads_the_values_and_set_setting_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed = format!(
+            "(call $get {SPEED} (i32.const {SETTING_AT}))
+             (call $expect (f64.eq (f64.load (i32.const {payload})) (f64.const 2.5)) (i32.const 1))",
+            payload = SETTING_AT + 16,
+        );
+        let package = imports_package(
+            dir.path(),
+            "tuned",
+            MANIFEST_WITH_KEYS_AND_SETTINGS,
+            &[
+                (
+                    "register",
+                    format!(
+                        "(call $get {SPEED} (i32.const {SETTING_AT}))
+                         (call $expect (i32.load8_u (i32.const {SETTING_AT})) (i32.const 1))
+                         (call $expect (i32.load8_u (i32.const {value})) (i32.const 2))
+                         (call $expect (f64.eq (f64.load (i32.const {payload})) (f64.const 0.5)) (i32.const 1))
+                         (call $get {MODE} (i32.const {SETTING_AT}))
+                         (call $expect (i32.load8_u (i32.add (i32.const {SETTING_AT}) (i32.const 8))) (i32.const 3))
+                         (call $get {NOTHING} (i32.const {SETTING_AT}))
+                         (call $expect (i32.load8_u (i32.const {SETTING_AT})) (i32.const 0))",
+                        value = SETTING_AT + 8,
+                        payload = SETTING_AT + 16,
+                    ),
+                ),
+                ("config-changed", changed),
+            ],
+        );
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        assert!(!host.mods[0].is_disabled());
+        host.set_setting("tuned", "speed", SettingValue::Float(2.5))
+            .unwrap();
+        assert!(!host.mods[0].is_disabled());
+        let saved = std::fs::read_to_string(dir.path().join("config/tuned.json")).unwrap();
+        assert!(saved.contains("2.5"), "{saved}");
+        let entry = host.entries().next().unwrap();
+        assert_eq!(entry.settings.get("speed"), Some(&SettingValue::Float(2.5)));
+        assert_eq!(entry.settings.decls().len(), 2);
+    }
+
+    #[test]
+    fn set_setting_refuses_unknown_mods_and_bad_values_without_notifying() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = imports_package(
+            dir.path(),
+            "strict",
+            MANIFEST_WITH_KEYS_AND_SETTINGS,
+            &[("config-changed", "unreachable".to_owned())],
+        );
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        assert_eq!(
+            host.set_setting("other", "speed", SettingValue::Float(1.0)),
+            Err(SettingError::UnknownMod("other".into()))
+        );
+        assert!(matches!(
+            host.set_setting("strict", "speed", SettingValue::Float(9.0)),
+            Err(SettingError::Invalid { .. })
+        ));
+        host.set_setting("strict", "speed", SettingValue::Float(0.5))
+            .unwrap();
+        assert!(!host.mods[0].is_disabled());
+        host.set_setting("strict", "speed", SettingValue::Float(1.0))
+            .unwrap();
+        assert!(host.mods[0].is_disabled());
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn log_import_tags_the_mod_and_cuts_a_flood() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = "(i32.const 1088) (i32.const 18)";
+        let package = imports_package(
+            dir.path(),
+            "logger",
+            "",
+            &[
+                (
+                    "register",
+                    format!("(call $log (i32.const 3) {hello}) (call $log (i32.const 4) {hello})"),
+                ),
+                (
+                    "tick-start",
+                    format!(
+                        "(global.set $n (i32.const 200))
+                         (loop $again
+                            (call $log (i32.const 2) {hello})
+                            (global.set $n (i32.sub (global.get $n) (i32.const 1)))
+                            (br_if $again (global.get $n)))"
+                    ),
+                ),
+            ],
+        );
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+            host.notify(Lifecycle::TickStart);
+            assert!(!host.mods[0].is_disabled());
+        });
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("WARN pomme_mods::imports: [mod logger] hello from the mod"),
+            "{output}"
+        );
+        assert!(
+            output.contains("ERROR pomme_mods::imports: [mod logger] hello from the mod"),
+            "{output}"
+        );
+        let info = output
+            .matches("INFO pomme_mods::imports: [mod logger] hello")
+            .count();
+        assert_eq!(info, 63, "{output}");
+        assert!(output.contains("[mod logger] log output cut for this call"));
+    }
+
+    #[test]
+    fn unload_drops_the_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = imports_package(dir.path(), "gone", "", &[]);
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        assert_eq!(host.entries().count(), 1);
+        assert!(host.unload("gone"));
+        assert!(!host.unload("gone"));
+        assert_eq!(host.entries().count(), 0);
     }
 
     #[test]
@@ -1345,5 +1872,11 @@ mod tests {
         assert_eq!(functions("lifecycle"), lifecycle);
         assert_eq!(functions("view"), ["build-view"]);
         assert_eq!(functions("input"), ["filter-input"]);
+        assert_eq!(functions("log"), ["log"]);
+        assert_eq!(
+            functions("keybinds"),
+            ["held", "just-pressed", "take-clicks"]
+        );
+        assert_eq!(functions("settings"), ["get"]);
     }
 }
