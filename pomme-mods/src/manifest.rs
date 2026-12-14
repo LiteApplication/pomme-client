@@ -1,0 +1,374 @@
+use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
+
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Deserializer};
+use thiserror::Error;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hook {
+    FramesIn,
+    Events,
+    BuildView,
+    #[serde(rename = "draw_hud")]
+    Hud,
+    RawInput,
+    FilterInput,
+    LocalPlayer,
+    FramesOut,
+    BlockCache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+pub enum Capability {
+    #[serde(rename = "audio.capture")]
+    AudioCapture,
+    #[serde(rename = "video.capture")]
+    VideoCapture,
+    #[serde(rename = "audio.playback")]
+    AudioPlayback,
+    #[serde(rename = "network.server")]
+    NetworkServer,
+    #[serde(rename = "network.host")]
+    NetworkHost,
+    #[serde(rename = "files.pick")]
+    FilesPick,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionRange(VersionReq);
+
+impl VersionRange {
+    #[must_use]
+    pub fn matches(&self, version: &Version) -> bool {
+        self.0.matches(version)
+    }
+}
+
+impl FromStr for VersionRange {
+    type Err = semver::Error;
+
+    /// Comparators may be separated by spaces (`>=1.0 <2`) as well as commas.
+    fn from_str(range: &str) -> Result<Self, Self::Err> {
+        if range.contains(',') {
+            VersionReq::parse(range)
+        } else {
+            VersionReq::parse(&range.split_whitespace().collect::<Vec<_>>().join(", "))
+        }
+        .map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for VersionRange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let range = String::deserialize(deserializer)?;
+        range
+            .parse()
+            .map_err(|e| serde::de::Error::custom(format!("invalid version range {range:?}: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KeybindDecl {
+    pub id: String,
+    #[serde(default)]
+    pub default: Option<String>,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerRequirement {
+    pub requires: bool,
+    pub namespace: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub version: Version,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub depends: BTreeMap<String, VersionRange>,
+    #[serde(default)]
+    pub suggests: BTreeMap<String, VersionRange>,
+    #[serde(default)]
+    pub wasm: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<Hook>,
+    #[serde(default)]
+    pub keybinds: Vec<KeybindDecl>,
+    #[serde(default)]
+    pub server: Option<ServerRequirement>,
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
+}
+
+#[derive(Debug, Error)]
+pub enum ManifestError {
+    #[error("invalid manifest: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported schemaVersion {0}")]
+    UnsupportedSchema(u32),
+    #[error("invalid id {0:?}")]
+    InvalidId(String),
+    #[error("{0:?} is both required and suggested")]
+    DependencyConflict(String),
+    #[error("invalid wasm path {0:?}")]
+    InvalidWasmPath(String),
+    #[error("hooks are declared without a wasm entry")]
+    HooksWithoutWasm,
+    #[error("duplicate hook {0:?}")]
+    DuplicateHook(Hook),
+    #[error("duplicate capability {0:?}")]
+    DuplicateCapability(Capability),
+    #[error("duplicate keybind {0:?}")]
+    DuplicateKeybind(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaProbe {
+    schema_version: u32,
+}
+
+impl Manifest {
+    pub fn parse(json: &str) -> Result<Self, ManifestError> {
+        let probe: SchemaProbe = serde_json::from_str(json)?;
+        if probe.schema_version != SCHEMA_VERSION {
+            return Err(ManifestError::UnsupportedSchema(probe.schema_version));
+        }
+        let manifest: Self = serde_json::from_str(json)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    #[must_use]
+    pub fn declares(&self, hook: Hook) -> bool {
+        self.hooks.contains(&hook)
+    }
+
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    fn validate(&self) -> Result<(), ManifestError> {
+        check_id(&self.id, false)?;
+        for dependency in self.depends.keys().chain(self.suggests.keys()) {
+            check_id(dependency, true)?;
+        }
+        if let Some(both) = self.depends.keys().find(|d| self.suggests.contains_key(*d)) {
+            return Err(ManifestError::DependencyConflict(both.clone()));
+        }
+        match &self.wasm {
+            Some(path) if !is_relative_path(path) => {
+                return Err(ManifestError::InvalidWasmPath(path.clone()));
+            }
+            None if !self.hooks.is_empty() => return Err(ManifestError::HooksWithoutWasm),
+            _ => {}
+        }
+        let mut hooks = HashSet::new();
+        if let Some(hook) = self.hooks.iter().find(|h| !hooks.insert(**h)) {
+            return Err(ManifestError::DuplicateHook(*hook));
+        }
+        let mut capabilities = HashSet::new();
+        if let Some(capability) = self.capabilities.iter().find(|c| !capabilities.insert(**c)) {
+            return Err(ManifestError::DuplicateCapability(*capability));
+        }
+        let mut keybinds = HashSet::new();
+        for keybind in &self.keybinds {
+            check_id(&keybind.id, false)?;
+            if !keybinds.insert(keybind.id.as_str()) {
+                return Err(ManifestError::DuplicateKeybind(keybind.id.clone()));
+            }
+        }
+        if let Some(server) = &self.server {
+            check_id(&server.namespace, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_id(id: &str, allow_hyphen: bool) -> Result<(), ManifestError> {
+    let mut chars = id.chars();
+    let valid = (2..=64).contains(&id.len())
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || (allow_hyphen && c == '-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ManifestError::InvalidId(id.to_owned()))
+    }
+}
+
+fn is_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with(['/', '\\'])
+        && !path.contains(':')
+        && path
+            .split(['/', '\\'])
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREECAM: &str = r#"{
+        "schemaVersion": 1,
+        "id": "freecam",
+        "version": "1.0.0",
+        "name": "Freecam",
+        "depends": { "pomme-api": "1.*" },
+        "wasm": "mod.wasm",
+        "hooks": ["build_view", "filter_input"],
+        "keybinds": [{ "id": "toggle", "default": "F6", "category": "freecam" }]
+    }"#;
+
+    const COPPERWORKS: &str = r#"{
+        "schemaVersion": 1,
+        "id": "copperworks",
+        "version": "0.3.0",
+        "depends": { "pomme-api": "1.*", "fabric-bridge": ">=1.0" },
+        "suggests": { "other_mod": ">=0.3 <1" },
+        "wasm": "mod.wasm",
+        "hooks": ["draw_hud", "block_cache"],
+        "server": { "requires": true, "namespace": "copperworks" },
+        "capabilities": ["audio.capture", "network.server"]
+    }"#;
+
+    fn with(json: &str, from: &str, to: &str) -> Result<Manifest, ManifestError> {
+        Manifest::parse(&json.replace(from, to))
+    }
+
+    #[test]
+    fn parses_a_qol_manifest() {
+        let manifest = Manifest::parse(FREECAM).unwrap();
+        assert_eq!(manifest.id, "freecam");
+        assert_eq!(manifest.display_name(), "Freecam");
+        assert_eq!(manifest.hooks, [Hook::BuildView, Hook::FilterInput]);
+        assert!(manifest.declares(Hook::BuildView));
+        assert!(!manifest.declares(Hook::Events));
+        assert_eq!(manifest.keybinds[0].default.as_deref(), Some("F6"));
+        assert!(manifest.depends["pomme-api"].matches(&Version::new(1, 4, 0)));
+        assert!(!manifest.depends["pomme-api"].matches(&Version::new(2, 0, 0)));
+    }
+
+    #[test]
+    fn parses_a_content_manifest() {
+        let manifest = Manifest::parse(COPPERWORKS).unwrap();
+        assert_eq!(manifest.display_name(), "copperworks");
+        assert_eq!(manifest.hooks, [Hook::Hud, Hook::BlockCache]);
+        assert_eq!(
+            manifest.capabilities,
+            [Capability::AudioCapture, Capability::NetworkServer]
+        );
+        let server = manifest.server.as_ref().unwrap();
+        assert!(server.requires);
+        assert_eq!(server.namespace, "copperworks");
+    }
+
+    #[test]
+    fn space_separated_ranges_are_conjunctions() {
+        let suggested = &Manifest::parse(COPPERWORKS).unwrap().suggests["other_mod"];
+        assert!(suggested.matches(&Version::new(0, 5, 0)));
+        assert!(!suggested.matches(&Version::new(0, 2, 0)));
+        assert!(!suggested.matches(&Version::new(1, 0, 0)));
+        assert!("".parse::<VersionRange>().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_schema_before_other_fields() {
+        let err = Manifest::parse(r#"{"schemaVersion": 2, "unknown": 1}"#).unwrap_err();
+        assert!(matches!(err, ManifestError::UnsupportedSchema(2)));
+    }
+
+    #[test]
+    fn rejects_unknown_hook_and_capability() {
+        assert!(matches!(
+            with(FREECAM, "filter_input", "teleport").unwrap_err(),
+            ManifestError::Json(_)
+        ));
+        assert!(matches!(
+            with(COPPERWORKS, "audio.capture", "root").unwrap_err(),
+            ManifestError::Json(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_ids_versions_and_ranges() {
+        for id in ["Freecam", "f", "free cam", "1cam", "free-cam"] {
+            let err = with(FREECAM, r#""id": "freecam""#, &format!(r#""id": "{id}""#));
+            assert!(
+                matches!(err.unwrap_err(), ManifestError::InvalidId(_)),
+                "{id}"
+            );
+        }
+        assert!(with(FREECAM, "1.0.0", "one").is_err());
+        assert!(with(FREECAM, "1.*", "nonsense").is_err());
+        let bad_dependency = with(FREECAM, "pomme-api", "Pomme Api");
+        assert!(matches!(
+            bad_dependency.unwrap_err(),
+            ManifestError::InvalidId(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_wasm_paths_and_hooks_without_wasm() {
+        for path in ["/mod.wasm", "../mod.wasm", "a//b.wasm", "C:\\mod.wasm", ""] {
+            let err = with(FREECAM, r#""mod.wasm""#, &format!("{path:?}"));
+            assert!(
+                matches!(err.unwrap_err(), ManifestError::InvalidWasmPath(_)),
+                "{path}"
+            );
+        }
+        let err = with(FREECAM, r#""wasm": "mod.wasm","#, "");
+        assert!(matches!(err.unwrap_err(), ManifestError::HooksWithoutWasm));
+    }
+
+    #[test]
+    fn rejects_duplicates_and_conflicts() {
+        let err = with(FREECAM, r#""filter_input""#, r#""build_view""#);
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::DuplicateHook(Hook::BuildView)
+        ));
+        let err = with(COPPERWORKS, r#""network.server""#, r#""audio.capture""#);
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::DuplicateCapability(Capability::AudioCapture)
+        ));
+        let err = with(
+            FREECAM,
+            r#"[{ "id": "toggle""#,
+            r#"[{ "id": "toggle", "category": "x" }, { "id": "toggle""#,
+        );
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::DuplicateKeybind(_)
+        ));
+        let err = with(COPPERWORKS, "other_mod", "fabric-bridge");
+        assert!(matches!(
+            err.unwrap_err(),
+            ManifestError::DependencyConflict(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_server_namespace() {
+        let err = with(
+            COPPERWORKS,
+            r#""namespace": "copperworks""#,
+            r#""namespace": "Bad""#,
+        );
+        assert!(matches!(err.unwrap_err(), ManifestError::InvalidId(_)));
+    }
+}

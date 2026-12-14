@@ -1,0 +1,259 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+use zip::ZipArchive;
+use zip::result::ZipError;
+
+use crate::manifest::{Manifest, ManifestError};
+
+pub const MANIFEST_FILE: &str = "pomme.mod.json";
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModSource {
+    Folder(PathBuf),
+    Zip(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModPackage {
+    pub manifest: Manifest,
+    pub source: ModSource,
+}
+
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Zip(#[from] ZipError),
+    #[error("no {MANIFEST_FILE}")]
+    MissingManifest,
+    #[error("{MANIFEST_FILE} is larger than {MAX_MANIFEST_BYTES} bytes")]
+    ManifestTooLarge,
+    #[error("{MANIFEST_FILE} is not valid UTF-8")]
+    ManifestEncoding,
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("missing wasm entry {0:?}")]
+    MissingWasm(String),
+    #[error("mod id {0:?} is already provided by another mod")]
+    DuplicateId(String),
+}
+
+#[derive(Debug)]
+pub struct DiscoveryFailure {
+    pub path: PathBuf,
+    pub error: LoadError,
+}
+
+#[derive(Debug, Default)]
+pub struct Discovery {
+    pub mods: Vec<ModPackage>,
+    pub failures: Vec<DiscoveryFailure>,
+}
+
+/// Reads every folder and `.zip` in `dir`, in name order. A missing `dir` has
+/// no mods; anything else that is not a mod is skipped.
+pub fn discover(dir: &Path) -> Discovery {
+    let mut discovery = Discovery::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return discovery;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    let mut ids = HashSet::new();
+    for path in paths {
+        let Some(source) = classify(&path) else {
+            continue;
+        };
+        match load(source).and_then(|package| claim_id(&mut ids, package)) {
+            Ok(package) => discovery.mods.push(package),
+            Err(error) => discovery.failures.push(DiscoveryFailure { path, error }),
+        }
+    }
+    discovery
+}
+
+fn classify(path: &Path) -> Option<ModSource> {
+    if path.is_dir() {
+        return path
+            .join(MANIFEST_FILE)
+            .is_file()
+            .then(|| ModSource::Folder(path.to_owned()));
+    }
+    let is_zip = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    (is_zip && path.is_file()).then(|| ModSource::Zip(path.to_owned()))
+}
+
+fn claim_id(ids: &mut HashSet<String>, package: ModPackage) -> Result<ModPackage, LoadError> {
+    if ids.insert(package.manifest.id.clone()) {
+        Ok(package)
+    } else {
+        Err(LoadError::DuplicateId(package.manifest.id))
+    }
+}
+
+fn load(source: ModSource) -> Result<ModPackage, LoadError> {
+    let manifest = match &source {
+        ModSource::Folder(dir) => load_folder(dir)?,
+        ModSource::Zip(path) => load_zip(path)?,
+    };
+    Ok(ModPackage { manifest, source })
+}
+
+fn load_folder(dir: &Path) -> Result<Manifest, LoadError> {
+    let manifest = parse_manifest(File::open(dir.join(MANIFEST_FILE))?)?;
+    match &manifest.wasm {
+        Some(wasm) if !dir.join(wasm).is_file() => Err(LoadError::MissingWasm(wasm.clone())),
+        _ => Ok(manifest),
+    }
+}
+
+fn load_zip(path: &Path) -> Result<Manifest, LoadError> {
+    let mut archive = ZipArchive::new(File::open(path)?)?;
+    let entry = match archive.by_name(MANIFEST_FILE) {
+        Ok(entry) => entry,
+        Err(ZipError::FileNotFound) => return Err(LoadError::MissingManifest),
+        Err(e) => return Err(e.into()),
+    };
+    let manifest = parse_manifest(entry)?;
+    match &manifest.wasm {
+        Some(wasm) if archive.by_name(wasm).is_err() => Err(LoadError::MissingWasm(wasm.clone())),
+        _ => Ok(manifest),
+    }
+}
+
+fn parse_manifest(reader: impl Read) -> Result<Manifest, LoadError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(LoadError::ManifestTooLarge);
+    }
+    let json = String::from_utf8(bytes).map_err(|_| LoadError::ManifestEncoding)?;
+    Ok(Manifest::parse(&json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::TempDir;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    fn manifest(id: &str) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":["events"]}}"#
+        )
+    }
+
+    fn folder_mod(root: &Path, dir: &str, id: &str, wasm: bool) {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MANIFEST_FILE), manifest(id)).unwrap();
+        if wasm {
+            fs::write(dir.join("mod.wasm"), b"\0asm").unwrap();
+        }
+    }
+
+    fn zip_mod(root: &Path, file: &str, entries: &[(&str, String)]) {
+        let mut zip = ZipWriter::new(File::create(root.join(file)).unwrap());
+        for (name, body) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn missing_dir_has_no_mods() {
+        let root = TempDir::new().unwrap();
+        let discovery = discover(&root.path().join("mods"));
+        assert!(discovery.mods.is_empty() && discovery.failures.is_empty());
+    }
+
+    #[test]
+    fn finds_folder_and_zip_mods_in_name_order() {
+        let root = TempDir::new().unwrap();
+        folder_mod(root.path(), "b_folder", "bravo", true);
+        zip_mod(
+            root.path(),
+            "a_zip.ZIP",
+            &[
+                (MANIFEST_FILE, manifest("alpha")),
+                ("mod.wasm", String::new()),
+            ],
+        );
+        fs::write(root.path().join("notes.txt"), "x").unwrap();
+        fs::create_dir(root.path().join("not_a_mod")).unwrap();
+
+        let discovery = discover(root.path());
+        assert!(discovery.failures.is_empty());
+        let ids: Vec<_> = discovery
+            .mods
+            .iter()
+            .map(|m| m.manifest.id.as_str())
+            .collect();
+        assert_eq!(ids, ["alpha", "bravo"]);
+        assert!(matches!(discovery.mods[0].source, ModSource::Zip(_)));
+        assert!(matches!(discovery.mods[1].source, ModSource::Folder(_)));
+    }
+
+    #[test]
+    fn reports_bad_mods_without_hiding_good_ones() {
+        let root = TempDir::new().unwrap();
+        folder_mod(root.path(), "a_good", "good", true);
+        folder_mod(root.path(), "b_nowasm", "nowasm", false);
+        folder_mod(root.path(), "c_dup", "good", true);
+        let broken = root.path().join("d_broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join(MANIFEST_FILE), "{").unwrap();
+        zip_mod(root.path(), "e_empty.zip", &[("other.txt", String::new())]);
+        zip_mod(
+            root.path(),
+            "f_nowasm.zip",
+            &[(MANIFEST_FILE, manifest("zipped"))],
+        );
+        fs::write(root.path().join("g_corrupt.zip"), "not a zip").unwrap();
+
+        let discovery = discover(root.path());
+        assert_eq!(discovery.mods.len(), 1);
+        let errors: Vec<_> = discovery.failures.iter().map(|f| &f.error).collect();
+        assert!(matches!(errors[0], LoadError::MissingWasm(_)));
+        assert!(matches!(errors[1], LoadError::DuplicateId(_)));
+        assert!(matches!(
+            errors[2],
+            LoadError::Manifest(ManifestError::Json(_))
+        ));
+        assert!(matches!(errors[3], LoadError::MissingManifest));
+        assert!(matches!(errors[4], LoadError::MissingWasm(_)));
+        assert!(matches!(errors[5], LoadError::Zip(_)));
+    }
+
+    #[test]
+    fn rejects_an_oversized_manifest() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("big");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join(MANIFEST_FILE),
+            " ".repeat(MAX_MANIFEST_BYTES as usize + 1),
+        )
+        .unwrap();
+        let discovery = discover(root.path());
+        assert!(matches!(
+            discovery.failures[0].error,
+            LoadError::ManifestTooLarge
+        ));
+    }
+}

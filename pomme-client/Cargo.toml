@@ -60,6 +60,7 @@ mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 pomme-gpu-allocator = { path = "../pomme-gpu-allocator" }
 pomme-dirs = { path = "../pomme-dirs" }
+pomme-mods = { path = "../pomme-mods" }
 pomme-protocol = { path = "../pomme-protocol" }
 pomme-install = { path = "../pomme-install" }
 pomme-singleplayer = { path = "../pomme-singleplayer", optional = true }
