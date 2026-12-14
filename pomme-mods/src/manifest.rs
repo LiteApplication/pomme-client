@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::str::FromStr;
 
 use semver::{Version, VersionReq};
@@ -166,6 +167,12 @@ impl VersionRange {
     #[must_use]
     pub fn matches(&self, version: &Version) -> bool {
         self.0.matches(version)
+    }
+}
+
+impl fmt::Display for VersionRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 

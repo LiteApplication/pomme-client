@@ -64,7 +64,9 @@ pub use manifest::{
     Capability, Hook, KeybindDecl, Manifest, ManifestError, Priority, ServerRequirement,
     VersionRange,
 };
-pub use order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve};
+pub use order::{
+    API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
+};
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
 pub use signature::{
     FileHashes, InvalidSignature, PackageError, SIGNATURE_FILE, Verification, folder_files,
