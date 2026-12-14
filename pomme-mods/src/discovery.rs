@@ -162,6 +162,11 @@ fn claim_id(ids: &mut HashSet<String>, package: ModPackage) -> Result<ModPackage
     }
 }
 
+/// Reads the package at `source` again, as `discover` read it.
+pub fn read_package(source: ModSource) -> Result<ModPackage, LoadError> {
+    load(source)
+}
+
 fn load(source: ModSource) -> Result<ModPackage, LoadError> {
     let manifest = match &source {
         ModSource::Folder(dir) => load_folder(dir)?,

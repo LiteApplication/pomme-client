@@ -99,7 +99,7 @@ fn a_new_mod_packs_signs_and_loads() {
 
 #[cfg(unix)]
 #[test]
-fn run_installs_the_mod_and_restarts_the_client_on_save() {
+fn run_installs_the_mod_and_leaves_the_client_running_on_save() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().expect("temp dir");
@@ -144,12 +144,14 @@ fn run_installs_the_mod_and_restarts_the_client_on_save() {
     let first = fs::read_to_string(&log).expect("log");
     assert_eq!(
         first.trim(),
-        format!("--game-dir {} --no-update", profile.display())
+        format!("--game-dir {} --watch-mods --no-update", profile.display())
     );
 
     fs::write(&asset, "two").expect("save");
-    wait_for("the restart", || launches() == 2);
-    assert_eq!(fs::read_to_string(&installed).expect("installed"), "two");
+    wait_for("the new package", || {
+        fs::read_to_string(&installed).is_ok_and(|text| text == "two")
+    });
+    assert_eq!(launches(), 1);
 
     fs::write(&stop, "").expect("stop");
     wait_for("the run to end", || run.try_wait().expect("wait").is_some());

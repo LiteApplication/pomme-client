@@ -63,7 +63,7 @@ pub use crate::logging::install_panic_hook;
 use crate::user::UserData;
 pub use crate::world::block::BlockDefinitions;
 pub use crate::world::block::dynamic_blocks::{
-    BlockRegistrationError, DynamicBlockData, DynamicBlockId,
+    BlockDefinition, BlockRegistrationError, BlockReload, DynamicBlockData, DynamicBlockId,
 };
 
 /// macOS has no system Vulkan: releases ship MoltenVK beside the binary,
@@ -242,6 +242,9 @@ pub fn run(args: LaunchArgs, platform: Platform) {
         winit::dpi::LogicalSize::new(args.width, args.height),
     )
     .with_chunk_bench(args.chunk_bench);
+    if args.watch_mods {
+        app.watch_mods();
+    }
     if check_for_update {
         app.check_for_update();
     }

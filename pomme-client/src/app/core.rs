@@ -7,7 +7,10 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
-use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey, discover};
+use pomme_mods::{
+    Hook, Lifecycle, ModHost, ModStorage, PackageWatcher, QUIET_PERIOD, ServerEndpoint, WorldKey,
+    discover,
+};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -21,6 +24,7 @@ use crate::app::input::{
     Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
 };
 use crate::app::level_load::ReadyInputs;
+use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
@@ -1150,6 +1154,8 @@ pub struct AppCore {
     pub(crate) mods: ModHost,
     pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
+    pub(crate) mod_watch: Option<PackageWatcher>,
+    pub(crate) mod_reloads: ModReloads,
     /// Ticks until a server with no configuration phase has had time to
     /// announce its channels.
     companion_check: Option<u32>,
@@ -1345,6 +1351,8 @@ impl AppCore {
             mods,
             mod_sprites: ModSprites::default(),
             mod_world: None,
+            mod_watch: None,
+            mod_reloads: ModReloads::default(),
             companion_check: None,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
@@ -1429,6 +1437,20 @@ impl AppCore {
                     .join("resource_pack"),
             }),
         });
+    }
+
+    /// Starts reloading the mods whose package changes in the mods folder.
+    pub(crate) fn watch_mods(&mut self) {
+        let dir = self.data_dirs.game_dir.join(MODS_DIR);
+        let watcher = std::fs::create_dir_all(&dir)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                PackageWatcher::new(&dir, QUIET_PERIOD).map_err(|error| error.to_string())
+            });
+        match watcher {
+            Ok(watcher) => self.mod_watch = Some(watcher),
+            Err(error) => tracing::warn!("Mods are not watched for changes: {error}"),
+        }
     }
 
     pub(crate) fn resources(&self) -> &dyn crate::resources::ResourceManager {
