@@ -1,24 +1,29 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+use std::{fs, io};
 
+use thiserror::Error;
 use wasmtime::component::{
     Component, ComponentExportIndex, ComponentType, Instance, Lift, Linker, Lower, TypedFunc,
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::discovery::{ModPackage, ModSource};
+use crate::disabled::{DISABLED_FILE, DisabledMods};
+use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
     HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Hook, KeybindDecl, Manifest};
-use crate::order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, Resolution, resolve};
+use crate::order::{
+    HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
+};
 use crate::settings::{ModSettings, SettingError, SettingValue};
-use crate::signature::{Verification, verify};
+use crate::signature::{Verification, signer, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
@@ -565,106 +570,243 @@ fn each_in_chain(
     }
 }
 
+struct Runtime {
+    engine: Engine,
+    linker: Linker<ModState>,
+}
+
+/// A mod that is installed but not running: turned off by the player,
+/// unloaded, or waiting for a mod it requires.
+struct InactiveMod {
+    package: ModPackage,
+    verification: Verification,
+}
+
+/// One installed mod that is not running, as the mod list shows it.
+pub struct InactiveEntry<'a> {
+    pub manifest: &'a Manifest,
+    pub source: &'a ModSource,
+    pub verification: &'a Verification,
+    /// Whether the player turned the mod off.
+    pub turned_off: bool,
+    /// A required mod that is not running, when that keeps this one off.
+    pub blocked_by: Option<&'a str>,
+}
+
+#[derive(Debug, Error)]
+pub enum TrustError {
+    #[error("no mod is signed by key {0:?}")]
+    Unknown(String),
+    #[error("the trusted keys could not be saved: {0}")]
+    Save(#[from] io::Error),
+}
+
+fn read_config<T: Default, E: Display>(
+    storage: &ModStorage,
+    file: &str,
+    read: impl FnOnce(&Path) -> Result<T, E>,
+) -> T {
+    read(&storage.config_dir).unwrap_or_else(|error| {
+        tracing::warn!(
+            "Ignoring {}: {error}",
+            storage.config_dir.join(file).display()
+        );
+        T::default()
+    })
+}
+
 /// The loaded mods, kept in load order (dependencies first) with, per hook,
 /// the order its subscribers run in: priority from high to low, then the
 /// player's pins, then load order. A mod's priority beats dependency order.
 #[derive(Default)]
 pub struct ModHost {
     mods: Vec<LoadedMod>,
+    inactive: Vec<InactiveMod>,
     failures: Vec<LoadFailure>,
+    start_order: Vec<String>,
     order: ModOrder,
+    trusted: TrustedKeys,
+    disabled: DisabledMods,
+    storage: Option<ModStorage>,
+    runtime: Option<Runtime>,
     chains: HashMap<Hook, Vec<usize>>,
     lifecycle_chain: Vec<usize>,
-    joined: bool,
+    world: Option<WorldKey>,
 }
 
 impl ModHost {
     /// Resolves the packages' dependencies, then compiles and instantiates
     /// every one that has a wasm entry, each with its folders under `storage`.
     /// A mod that fails to resolve or to load is skipped and reported by
-    /// `load_failures`; the rest still run. The player's `mod-order.json` in
-    /// the config folder is read here.
+    /// `load_failures`; the rest still run. The player's `mod-order.json`,
+    /// `trusted-keys.json` and `disabled-mods.json` in the config folder are
+    /// read here; a mod listed in the last is kept off.
     #[must_use]
     pub fn new(packages: Vec<ModPackage>, storage: &ModStorage) -> Self {
-        let Resolution {
-            packages,
-            mut failures,
-        } = resolve(packages);
+        let Resolution { packages, failures } = resolve(packages);
         for failure in &failures {
             tracing::warn!("Mod {} not loaded: {}", failure.id, failure.error);
         }
-        let mut packages = packages
+        let packages: Vec<ModPackage> = packages
             .into_iter()
             .filter(|package| package.manifest.wasm.is_some())
-            .peekable();
-        if packages.peek().is_none() {
-            return Self::from_parts(Vec::new(), failures, ModOrder::default());
-        }
-        let engine = match Self::engine() {
-            Ok(engine) => engine,
-            Err(error) => {
-                tracing::warn!("Mods are disabled, the wasm runtime failed to start: {error}");
-                return Self::default();
-            }
+            .collect();
+        let mut host = Self {
+            mods: Vec::new(),
+            inactive: Vec::new(),
+            failures,
+            start_order: packages
+                .iter()
+                .map(|package| package.manifest.id.clone())
+                .collect(),
+            order: read_config(storage, ORDER_FILE, ModOrder::load),
+            trusted: read_config(storage, TRUSTED_KEYS_FILE, TrustedKeys::load),
+            disabled: read_config(storage, DISABLED_FILE, DisabledMods::load),
+            storage: Some(storage.clone()),
+            runtime: None,
+            chains: HashMap::new(),
+            lifecycle_chain: Vec::new(),
+            world: None,
         };
-        let mut linker = Linker::<ModState>::new(&engine);
-        if let Err(error) =
-            wasi::add_to_linker(&mut linker).and(imports::add_to_linker(&mut linker))
-        {
-            tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
-            return Self::default();
+        for failure in &mut host.failures {
+            Self::verify_failure(&host.trusted, failure);
         }
-        let trusted = TrustedKeys::load(&storage.config_dir).unwrap_or_else(|error| {
-            tracing::warn!(
-                "Ignoring {}: {error}",
-                storage.config_dir.join(TRUSTED_KEYS_FILE).display()
-            );
-            TrustedKeys::default()
-        });
-        let mut mods: Vec<LoadedMod> = Vec::new();
-        let mut unavailable = HashSet::new();
-        for package in packages {
-            let id = package.manifest.id.clone();
-            let loaded = match package
-                .manifest
-                .depends
-                .keys()
-                .find(|dependency| unavailable.contains(*dependency))
-            {
-                Some(dependency) => Err(format!("requires {dependency:?}, which failed to load")),
-                None => LoadedMod::load(&engine, &linker, package, storage, &trusted)
-                    .map_err(|error| error.to_string()),
-            };
-            match loaded {
-                Ok(loaded) => mods.push(loaded),
-                Err(error) => {
-                    tracing::warn!("Mod {id} failed to load: {error}");
-                    unavailable.insert(id.clone());
-                    failures.push(LoadFailure { id, error });
-                }
-            }
+        if packages.is_empty() {
+            return host;
         }
-        let order = ModOrder::load(&storage.config_dir).unwrap_or_else(|error| {
-            tracing::warn!(
-                "Ignoring {}: {error}",
-                storage.config_dir.join(ORDER_FILE).display()
-            );
-            ModOrder::default()
-        });
-        let mut host = Self::from_parts(mods, failures, order);
-        host.rebuild_chains();
-        host.notify(Lifecycle::Register);
+        host.runtime = Self::runtime();
+        let started = host.load_packages(packages);
+        host.start(&started);
         host
     }
 
-    fn from_parts(mods: Vec<LoadedMod>, failures: Vec<LoadFailure>, order: ModOrder) -> Self {
-        Self {
-            mods,
-            failures,
-            order,
-            chains: HashMap::new(),
-            lifecycle_chain: Vec::new(),
-            joined: false,
+    /// Adds mods that discovery found but could not read, so the mod list
+    /// shows them; each is named by its file or folder.
+    pub fn add_discovery_failures(&mut self, failures: impl IntoIterator<Item = DiscoveryFailure>) {
+        self.failures.extend(failures.into_iter().map(|failure| {
+            LoadFailure {
+                source: Some(failure.source),
+                ..LoadFailure::new(
+                    failure
+                        .path
+                        .file_name()
+                        .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+                    failure.error.to_string(),
+                )
+            }
+        }));
+    }
+
+    fn runtime() -> Option<Runtime> {
+        let engine = Self::engine()
+            .inspect_err(|error| {
+                tracing::warn!("Mods are disabled, the wasm runtime failed to start: {error}");
+            })
+            .ok()?;
+        let mut linker = Linker::<ModState>::new(&engine);
+        wasi::add_to_linker(&mut linker)
+            .and(imports::add_to_linker(&mut linker))
+            .inspect_err(|error| {
+                tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
+            })
+            .ok()?;
+        Some(Runtime { engine, linker })
+    }
+
+    fn verify_failure(trusted: &TrustedKeys, failure: &mut LoadFailure) {
+        failure.verification = failure
+            .source
+            .as_ref()
+            .map(|source| verify(source, trusted));
+    }
+
+    /// The first required mod that has a wasm entry and is not loaded.
+    fn blocking_dependency(&self, package: &ModPackage) -> Option<String> {
+        package
+            .manifest
+            .depends
+            .keys()
+            .find(|dependency| {
+                self.start_order.contains(dependency)
+                    && !self
+                        .mods
+                        .iter()
+                        .any(|loaded| loaded.id() == dependency.as_str())
+            })
+            .cloned()
+    }
+
+    /// Loads each package in turn, so that a mod comes after the mods it
+    /// requires. One the player turned off, or whose requirement is off, stays
+    /// inactive; one that fails is reported. Returns the ids that loaded.
+    fn load_packages(&mut self, packages: Vec<ModPackage>) -> HashSet<String> {
+        let mut started = HashSet::new();
+        for package in packages {
+            let id = package.manifest.id.clone();
+            let blocking = self.blocking_dependency(&package);
+            if let Some(dependency) = blocking
+                .as_ref()
+                .filter(|dependency| self.failures.iter().any(|f| &f.id == *dependency))
+            {
+                let error = format!("requires {dependency:?}, which failed to load");
+                self.fail(&package, error);
+                continue;
+            }
+            let runtime = match &self.runtime {
+                Some(runtime) if !self.disabled.contains(&id) && blocking.is_none() => runtime,
+                Some(_) => {
+                    let verification = verify(&package.source, &self.trusted);
+                    self.inactive.push(InactiveMod {
+                        package,
+                        verification,
+                    });
+                    continue;
+                }
+                None => {
+                    self.fail(&package, "the wasm runtime is not available".to_owned());
+                    continue;
+                }
+            };
+            let Some(storage) = &self.storage else {
+                continue;
+            };
+            let spare = package.clone();
+            match LoadedMod::load(
+                &runtime.engine,
+                &runtime.linker,
+                package,
+                storage,
+                &self.trusted,
+            ) {
+                Ok(loaded) => {
+                    self.mods.push(loaded);
+                    started.insert(id);
+                }
+                Err(error) => {
+                    tracing::warn!("Mod {id} failed to load: {error}");
+                    self.fail(&spare, error.to_string());
+                }
+            }
+        }
+        started
+    }
+
+    fn fail(&mut self, package: &ModPackage, error: String) {
+        let mut failure = LoadFailure::of(package, error);
+        Self::verify_failure(&self.trusted, &mut failure);
+        self.failures.push(failure);
+    }
+
+    /// Rebuilds the chains for the mods in `started`, tells them `register`
+    /// and, while a world is joined, mounts it for them and tells them `join`.
+    fn start(&mut self, started: &HashSet<String>) {
+        self.rebuild_chains();
+        self.notify_where(Lifecycle::Register, |id| started.contains(id));
+        if let Some(world) = self.world.clone() {
+            for loaded in self.mods.iter_mut().filter(|m| started.contains(m.id())) {
+                loaded.mount_world(Some(&world));
+            }
+            self.notify_where(Lifecycle::Join, |id| started.contains(id));
         }
     }
 
@@ -828,12 +970,16 @@ impl ModHost {
     /// Tells every enabled mod, in lifecycle order; teardown events
     /// (`Unload`, `Disconnect`) go in the reverse order.
     pub fn notify(&mut self, event: Lifecycle) {
+        self.notify_where(event, |_| true);
+    }
+
+    fn notify_where(&mut self, event: Lifecycle, mut include: impl FnMut(&str) -> bool) {
         each_in_chain(
             &mut self.mods,
             &self.lifecycle_chain,
             event.is_teardown(),
             |loaded| {
-                if !loaded.is_disabled() {
+                if !loaded.is_disabled() && include(loaded.id()) {
                     loaded.notify(event);
                 }
             },
@@ -905,18 +1051,41 @@ impl ModHost {
         Ok(())
     }
 
-    /// The bytes a mod has saved under its data folder.
+    fn knows(&self, mod_id: &str) -> bool {
+        self.mods.iter().any(|loaded| loaded.id() == mod_id)
+            || self
+                .inactive
+                .iter()
+                .any(|inactive| inactive.package.manifest.id == mod_id)
+    }
+
+    fn storage(&self) -> io::Result<&ModStorage> {
+        self.storage
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no profile folder"))
+    }
+
+    /// The bytes a mod, running or not, has saved under its data folder.
     #[must_use]
     pub fn data_size(&self, mod_id: &str) -> Option<u64> {
-        let loaded = self.mods.iter().find(|loaded| loaded.id() == mod_id)?;
-        Some(loaded.storage.data_size(mod_id))
+        let storage = self.storage.as_ref().filter(|_| self.knows(mod_id))?;
+        Some(storage.data_size(mod_id))
+    }
+
+    /// Deletes everything a mod, running or not, saved under its data folder.
+    pub fn clear_data(&self, mod_id: &str) -> io::Result<()> {
+        if !self.knows(mod_id) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such mod"));
+        }
+        self.storage()?.clear_data(mod_id)
     }
 
     /// Tells a mod and every loaded mod that requires it (directly or not) to
     /// unload, in the reverse of lifecycle order, then drops them with
-    /// everything they held. Returns their ids in unload order, empty when no
-    /// such mod is loaded; the caller unregisters each one's keybinds and other
-    /// namespaced registrations.
+    /// everything they held; their packages stay in `inactive`, so
+    /// `load_enabled` can start them again. Returns their ids in unload order,
+    /// empty when no such mod is loaded; the caller unregisters each one's
+    /// keybinds and other namespaced registrations.
     pub fn unload(&mut self, mod_id: &str) -> Vec<String> {
         if !self.mods.iter().any(|loaded| loaded.id() == mod_id) {
             return Vec::new();
@@ -942,9 +1111,208 @@ impl ModHost {
                 unloaded.push(loaded.id().to_owned());
             }
         });
-        self.mods.retain(|loaded| !gone.contains(loaded.id()));
+        let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.mods)
+            .into_iter()
+            .partition(|loaded| gone.contains(loaded.id()));
+        self.mods = kept;
+        self.inactive
+            .extend(stopped.into_iter().map(|loaded| InactiveMod {
+                verification: loaded.verification,
+                package: loaded.package,
+            }));
         self.rebuild_chains();
         unloaded
+    }
+
+    /// Whether the player turned the mod off, so it stays off at the next
+    /// start.
+    #[must_use]
+    pub fn is_turned_off(&self, mod_id: &str) -> bool {
+        self.disabled.contains(mod_id)
+    }
+
+    /// Saves whether the mod stays off. This only records the choice: `unload`
+    /// stops a running mod and `load_enabled` starts one that is no longer off.
+    pub fn set_turned_off(&mut self, mod_id: &str, off: bool) -> io::Result<()> {
+        let changed = self.disabled.set(mod_id, off);
+        let saved = self
+            .storage()
+            .and_then(|storage| self.disabled.save(&storage.config_dir));
+        if saved.is_err() && changed {
+            self.disabled.set(mod_id, !off);
+        }
+        saved
+    }
+
+    /// Loads every inactive mod that the player has not turned off and whose
+    /// requirements are running, and tells them `register`. Returns their ids
+    /// in load order; the caller registers their keybinds.
+    pub fn load_enabled(&mut self) -> Vec<String> {
+        let mut waiting = std::mem::take(&mut self.inactive);
+        waiting.sort_by_key(|inactive| {
+            self.start_order
+                .iter()
+                .position(|id| *id == inactive.package.manifest.id)
+        });
+        self.failures
+            .retain(|failure| waiting.iter().all(|w| w.package.manifest.id != failure.id));
+        let mut loaded = Vec::new();
+        loop {
+            let packages = waiting.drain(..).map(|inactive| inactive.package).collect();
+            let started = self.load_packages(packages);
+            let progressed = !started.is_empty();
+            self.start(&started);
+            loaded.extend(
+                self.start_order
+                    .iter()
+                    .filter(|id| started.contains(*id))
+                    .cloned(),
+            );
+            waiting = std::mem::take(&mut self.inactive);
+            if !progressed || waiting.is_empty() {
+                break;
+            }
+        }
+        self.inactive = waiting;
+        loaded
+    }
+
+    /// The installed mods that are not running.
+    pub fn inactive(&self) -> impl Iterator<Item = InactiveEntry<'_>> {
+        self.inactive.iter().map(|inactive| InactiveEntry {
+            manifest: &inactive.package.manifest,
+            source: &inactive.package.source,
+            verification: &inactive.verification,
+            turned_off: self.disabled.contains(&inactive.package.manifest.id),
+            blocked_by: self
+                .blocking_dependency(&inactive.package)
+                .and_then(|id| self.start_order.iter().find(|known| **known == id))
+                .map(String::as_str),
+        })
+    }
+
+    /// The keys the player trusts.
+    #[must_use]
+    pub fn trusted_keys(&self) -> &TrustedKeys {
+        &self.trusted
+    }
+
+    /// Trusts the key that signed the mods with key id `key_id`, saves
+    /// `trusted-keys.json` and checks every mod signed by it again.
+    pub fn trust_key(&mut self, key_id: &str, label: Option<String>) -> Result<(), TrustError> {
+        let public = self
+            .mods
+            .iter()
+            .map(|loaded| (&loaded.verification, &loaded.package.source))
+            .chain(
+                self.inactive
+                    .iter()
+                    .map(|inactive| (&inactive.verification, &inactive.package.source)),
+            )
+            .find(|(verification, _)| verification.key_id() == Some(key_id))
+            .and_then(|(_, source)| signer(source))
+            .ok_or_else(|| TrustError::Unknown(key_id.to_owned()))?;
+        let previous = self.trusted.clone();
+        self.trusted.trust(public, label);
+        self.save_trusted(previous, key_id)
+    }
+
+    /// Stops trusting a key, saves `trusted-keys.json` and checks every mod
+    /// signed by it again; `Ok(false)` when it was not trusted.
+    pub fn untrust_key(&mut self, key_id: &str) -> Result<bool, TrustError> {
+        let previous = self.trusted.clone();
+        if !self.trusted.revoke(key_id) {
+            return Ok(false);
+        }
+        self.save_trusted(previous, key_id).map(|()| true)
+    }
+
+    fn save_trusted(&mut self, previous: TrustedKeys, key_id: &str) -> Result<(), TrustError> {
+        let saved = self
+            .storage()
+            .and_then(|storage| self.trusted.save(&storage.config_dir));
+        if let Err(error) = saved {
+            self.trusted = previous;
+            return Err(error.into());
+        }
+        let trusted = &self.trusted;
+        let again = |verification: &mut Verification, source: &ModSource| {
+            if verification.key_id() == Some(key_id) {
+                *verification = verify(source, trusted);
+            }
+        };
+        for loaded in &mut self.mods {
+            again(&mut loaded.verification, &loaded.package.source);
+        }
+        for inactive in &mut self.inactive {
+            again(&mut inactive.verification, &inactive.package.source);
+        }
+        for failure in &mut self.failures {
+            if let (Some(verification), Some(source)) = (&mut failure.verification, &failure.source)
+            {
+                again(verification, source);
+            }
+        }
+        Ok(())
+    }
+
+    /// The player's priorities and pins from `mod-order.json`.
+    #[must_use]
+    pub fn order(&self) -> &ModOrder {
+        &self.order
+    }
+
+    /// The mods that run on `hook`, or in lifecycle order for `None`, first
+    /// to run first, as ids.
+    fn order_ids(&self, hook: Option<Hook>) -> Vec<String> {
+        match hook {
+            Some(hook) => self.chain(hook).map(str::to_owned).collect(),
+            None => self.lifecycle_order().map(str::to_owned).collect(),
+        }
+    }
+
+    fn replace_order(&mut self, order: ModOrder) -> Result<(), OrderError> {
+        order.save(&self.storage()?.config_dir)?;
+        self.order = order;
+        self.rebuild_chains();
+        Ok(())
+    }
+
+    /// Moves a mod one place earlier or later in the order it runs on `hook`
+    /// (`None`: lifecycle calls and hooks without a priority of their own).
+    /// The new order of that chain is saved to `mod-order.json` as the
+    /// player's priorities. `Ok(false)` when the mod is not in the chain or is
+    /// already at that end.
+    pub fn move_in_order(
+        &mut self,
+        hook: Option<Hook>,
+        mod_id: &str,
+        earlier: bool,
+    ) -> Result<bool, OrderError> {
+        let mut ids = self.order_ids(hook);
+        let Some(at) = ids.iter().position(|id| id == mod_id) else {
+            return Ok(false);
+        };
+        let Some(to) = (if earlier {
+            at.checked_sub(1)
+        } else {
+            Some(at + 1).filter(|to| *to < ids.len())
+        }) else {
+            return Ok(false);
+        };
+        ids.swap(at, to);
+        let mut order = self.order.clone();
+        order.set_hook_order(hook, &ids);
+        self.replace_order(order)?;
+        Ok(true)
+    }
+
+    /// Drops the player's priorities for `hook` (`None`: the defaults) from
+    /// `mod-order.json`, so the manifests decide again.
+    pub fn reset_order(&mut self, hook: Option<Hook>) -> Result<(), OrderError> {
+        let mut order = self.order.clone();
+        order.clear_hook_order(hook);
+        self.replace_order(order)
     }
 
     /// Mounts every mod's `/world` at `world`, then tells the mods.
@@ -952,13 +1320,13 @@ impl ModHost {
         for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.mount_world(Some(world));
         }
-        self.joined = true;
+        self.world = Some(world.clone());
         self.notify(Lifecycle::Join);
     }
 
     /// Tells the mods, so they can save, then unmounts every `/world`.
     pub fn disconnect(&mut self) {
-        if !std::mem::take(&mut self.joined) {
+        if self.world.take().is_none() {
             return;
         }
         self.notify(Lifecycle::Disconnect);
@@ -2689,5 +3057,194 @@ mod tests {
         assert_eq!(functions("player"), ["get"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
+    }
+
+    fn app_and_lib(dir: &Path) -> Vec<ModPackage> {
+        vec![
+            view_mod(dir, "lib", "", &add_x(1.0)),
+            view_mod(dir, "app", r#","depends":{"lib":"*"}"#, &add_x(10.0)),
+        ]
+    }
+
+    fn inactive_ids(host: &ModHost) -> Vec<&str> {
+        host.inactive()
+            .map(|entry| entry.manifest.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn turning_a_mod_off_unloads_its_dependents_and_turning_it_on_brings_them_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), app_and_lib(dir.path()));
+        assert_eq!(view_x(&mut host), 12.0);
+        host.set_turned_off("lib", true).unwrap();
+        assert_eq!(host.unload("lib"), ["app", "lib"]);
+        assert_eq!(view_x(&mut host), 1.0);
+        assert_eq!(inactive_ids(&host), ["lib", "app"]);
+        let state: Vec<_> = host
+            .inactive()
+            .map(|entry| (entry.turned_off, entry.blocked_by))
+            .collect();
+        assert_eq!(state, [(true, None), (false, Some("lib"))]);
+        assert!(host.load_enabled().is_empty());
+        assert_eq!(host.entries().count(), 0);
+
+        let restarted = new_host(dir.path(), app_and_lib(dir.path()));
+        assert_eq!(inactive_ids(&restarted), ["lib", "app"]);
+        assert!(restarted.load_failures().is_empty());
+        drop(restarted);
+
+        host.set_turned_off("lib", false).unwrap();
+        assert_eq!(host.load_enabled(), ["lib", "app"]);
+        assert_eq!(inactive_ids(&host), Vec::<&str>::new());
+        assert_eq!(chain_of(&host, Hook::BuildView), ["lib", "app"]);
+        assert_eq!(view_x(&mut host), 12.0);
+        assert!(!host.is_turned_off("lib"));
+    }
+
+    #[test]
+    fn a_mod_that_trapped_loads_again_after_an_unload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), vec![view_mod(dir.path(), "bad", "", TRAP)]);
+        assert_eq!(view_x(&mut host), 1.0);
+        assert!(host.entries().all(|entry| entry.disabled.is_some()));
+        assert_eq!(host.unload("bad"), ["bad"]);
+        assert_eq!(host.load_enabled(), ["bad"]);
+        assert!(host.entries().all(|entry| entry.disabled.is_none()));
+    }
+
+    #[test]
+    fn a_mod_loaded_while_in_a_world_registers_and_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = "(call $log (i32.const 2) (i32.const 1088) (i32.const 18))".to_owned();
+        let lifecycle = [("register", call.clone()), ("join", call)];
+        let package = imports_package(dir.path(), "mm", "", &lifecycle);
+        let storage = storage_in(dir.path());
+        let mut host = ModHost::new(vec![package], &storage);
+        host.join(&WorldKey::server("example.org"));
+        assert_eq!(host.unload("mm"), ["mm"]);
+        let logs = unload_logs(|| {
+            assert_eq!(host.load_enabled(), ["mm"]);
+        });
+        assert_eq!(logs, ["mm", "mm"]);
+    }
+
+    #[test]
+    fn a_failed_mod_keeps_its_name_version_and_signature_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm {
+            view: Some(SET_VIEW),
+            ..Wasm::default()
+        };
+        let broken = package_with(
+            dir.path(),
+            "broken",
+            r#""filter_input""#,
+            r#","name":"Broken Mod""#,
+            &wasm,
+        );
+        let key_id = sign_in_place(
+            &broken,
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        );
+        let host = new_host(dir.path(), vec![broken]);
+        let [failure] = host.load_failures() else {
+            panic!("one failure");
+        };
+        assert_eq!(failure.name.as_deref(), Some("Broken Mod"));
+        assert_eq!(failure.version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            failure.verification,
+            Some(Verification::Untrusted { key_id })
+        );
+    }
+
+    #[test]
+    fn trusting_a_key_saves_it_and_checks_the_mods_signed_by_it_again() {
+        const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm::default();
+        let running = package(dir.path(), "running", "", &wasm);
+        let key_id = sign_in_place(&running, SEED);
+        let mut host = new_host(dir.path(), vec![running.clone()]);
+        let verification = |host: &ModHost| host.entries().next().unwrap().verification.clone();
+        assert_eq!(
+            verification(&host),
+            Verification::Untrusted {
+                key_id: key_id.clone()
+            }
+        );
+
+        assert!(matches!(
+            host.trust_key("0000", None),
+            Err(TrustError::Unknown(_))
+        ));
+        host.trust_key(&key_id, Some("Me".to_owned())).unwrap();
+        let trusted = Verification::Trusted {
+            key_id: key_id.clone(),
+            label: Some("Me".to_owned()),
+        };
+        assert_eq!(verification(&host), trusted);
+        assert_eq!(host.trusted_keys().iter().count(), 1);
+        assert_eq!(verification(&new_host(dir.path(), vec![running])), trusted);
+
+        assert!(host.untrust_key(&key_id).unwrap());
+        assert!(!host.untrust_key(&key_id).unwrap());
+        assert_eq!(verification(&host), Verification::Untrusted { key_id });
+        assert_eq!(host.trusted_keys().iter().count(), 0);
+    }
+
+    #[test]
+    fn a_reorder_changes_the_chain_and_is_kept_in_the_order_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), mixed_view_mods(dir.path()));
+        let before = chain_of(&host, Hook::BuildView).join(",");
+        assert_eq!(before, "cc,aa,bb");
+        assert!(
+            host.move_in_order(Some(Hook::BuildView), "cc", false)
+                .unwrap()
+        );
+        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "cc", "bb"]);
+        assert!(
+            !host
+                .move_in_order(Some(Hook::BuildView), "aa", true)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .move_in_order(Some(Hook::BuildView), "bb", false)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .move_in_order(Some(Hook::BuildView), "none", true)
+                .unwrap()
+        );
+        assert!(host.order().overrides(Some(Hook::BuildView)));
+
+        let restarted = new_host(dir.path(), mixed_view_mods(dir.path()));
+        assert_eq!(chain_of(&restarted, Hook::BuildView), ["aa", "cc", "bb"]);
+
+        host.reset_order(Some(Hook::BuildView)).unwrap();
+        assert_eq!(chain_of(&host, Hook::BuildView).join(","), before);
+        assert!(!host.order().overrides(Some(Hook::BuildView)));
+    }
+
+    #[test]
+    fn data_can_be_measured_and_cleared_for_a_mod_that_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "mm", "", &add_x(1.0))],
+        );
+        let data = dir.path().join("mod-data").join("mm");
+        std::fs::write(data.join("save.bin"), [0u8; 100]).unwrap();
+        assert_eq!(host.data_size("mm"), Some(100));
+        host.unload("mm");
+        assert_eq!(host.data_size("mm"), Some(100));
+        host.clear_data("mm").unwrap();
+        assert_eq!(host.data_size("mm"), Some(0));
+        assert_eq!(host.data_size("other"), None);
+        assert!(host.clear_data("other").is_err());
     }
 }

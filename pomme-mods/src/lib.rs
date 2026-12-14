@@ -2,6 +2,7 @@
 //! `pomme.mod.json`. The `host` feature adds the wasm runtime; without it the
 //! crate only parses and discovers packages.
 
+mod disabled;
 mod discovery;
 #[cfg(feature = "host")]
 mod draw;
@@ -24,6 +25,7 @@ mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
 
+pub use disabled::{DISABLED_FILE, DisabledError, DisabledMods};
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
 #[cfg(feature = "host")]
 pub use draw::{
@@ -34,7 +36,7 @@ pub use draw::{
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
-pub use host::{Lifecycle, ModEntry, ModHost, ModInput, ModView};
+pub use host::{InactiveEntry, Lifecycle, ModEntry, ModHost, ModInput, ModView, TrustError};
 #[cfg(feature = "host")]
 pub use imports::KeyState;
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};

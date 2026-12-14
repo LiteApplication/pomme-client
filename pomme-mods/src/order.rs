@@ -6,10 +6,13 @@ use std::path::Path;
 use std::{fs, io};
 
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::discovery::ModPackage;
-use crate::manifest::{Hook, Priority};
+use crate::discovery::{ModPackage, ModSource};
+use crate::manifest::{DEFAULT_PRIORITY_KEY, Hook, Priority};
+use crate::settings::write_atomic;
+use crate::signature::Verification;
 
 /// The dependency name for the host's own API; it is not a mod.
 pub const HOST_API_ID: &str = "pomme-api";
@@ -20,6 +23,35 @@ pub const ORDER_FILE: &str = "mod-order.json";
 pub struct LoadFailure {
     pub id: String,
     pub error: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub source: Option<ModSource>,
+    /// What the package's signature showed; the host fills it in.
+    pub verification: Option<Verification>,
+}
+
+impl LoadFailure {
+    #[must_use]
+    pub fn new(id: String, error: String) -> Self {
+        Self {
+            id,
+            error,
+            name: None,
+            version: None,
+            source: None,
+            verification: None,
+        }
+    }
+
+    #[must_use]
+    pub fn of(package: &ModPackage, error: String) -> Self {
+        Self {
+            name: package.manifest.name.clone(),
+            version: Some(package.manifest.version.to_string()),
+            source: Some(package.source.clone()),
+            ..Self::new(package.manifest.id.clone(), error)
+        }
+    }
 }
 
 /// The mods that can load, dependencies before dependents, and those that
@@ -45,10 +77,10 @@ pub fn resolve(packages: Vec<ModPackage>) -> Resolution {
             Entry::Vacant(slot) => {
                 slot.insert(package);
             }
-            Entry::Occupied(slot) => failures.push(LoadFailure {
-                error: format!("mod id {:?} is already provided by another mod", slot.key()),
-                id: slot.key().clone(),
-            }),
+            Entry::Occupied(slot) => failures.push(LoadFailure::of(
+                &package,
+                format!("mod id {:?} is already provided by another mod", slot.key()),
+            )),
         }
     }
     loop {
@@ -63,10 +95,9 @@ pub fn resolve(packages: Vec<ModPackage>) -> Resolution {
             break;
         };
         for id in ids {
-            by_id.remove(&id);
-            failures.push(LoadFailure {
-                id,
-                error: error.clone(),
+            failures.push(match by_id.remove(&id) {
+                Some(package) => LoadFailure::of(&package, error.clone()),
+                None => LoadFailure::new(id, error.clone()),
             });
         }
     }
@@ -270,6 +301,72 @@ impl ModOrder {
             .or_else(|| player.and_then(|p| p.default))
             .or(manifest.default)
             .unwrap_or(0)
+    }
+
+    /// Makes the mods run in the order of `ids` on `hook` (lifecycle calls and
+    /// hooks without an entry for `None`): the player's priority for each is
+    /// set from the last, 0, to the first, `ids.len() - 1`.
+    pub fn set_hook_order(&mut self, hook: Option<Hook>, ids: &[String]) {
+        for (rank, id) in ids.iter().rev().enumerate() {
+            let priority = self.priorities.entry(id.clone()).or_default();
+            let value = i32::try_from(rank).unwrap_or(i32::MAX);
+            match hook {
+                Some(hook) => {
+                    priority.hooks.insert(hook, value);
+                }
+                None => priority.default = Some(value),
+            }
+        }
+    }
+
+    /// Drops the player's priorities for `hook` (or the defaults for `None`)
+    /// so the manifests decide again.
+    pub fn clear_hook_order(&mut self, hook: Option<Hook>) {
+        for priority in self.priorities.values_mut() {
+            match hook {
+                Some(hook) => {
+                    priority.hooks.remove(&hook);
+                }
+                None => priority.default = None,
+            }
+        }
+        self.priorities
+            .retain(|_, priority| priority.default.is_some() || !priority.hooks.is_empty());
+    }
+
+    /// Whether the player set a priority for `hook` (or a default for
+    /// `None`) on any mod.
+    #[must_use]
+    pub fn overrides(&self, hook: Option<Hook>) -> bool {
+        self.priorities.values().any(|priority| match hook {
+            Some(hook) => priority.hook(hook).is_some(),
+            None => priority.default.is_some(),
+        })
+    }
+
+    /// Writes the file in `config_dir`.
+    pub fn save(&self, config_dir: &Path) -> io::Result<()> {
+        let priority: Map<String, Value> = self
+            .priorities
+            .iter()
+            .map(|(id, priority)| {
+                let mut entry = Map::new();
+                if let Some(default) = priority.default {
+                    entry.insert(DEFAULT_PRIORITY_KEY.to_owned(), json!(default));
+                }
+                for hook in Hook::ALL {
+                    if let Some(value) = priority.hook(hook) {
+                        entry.insert(hook.name().to_owned(), json!(value));
+                    }
+                }
+                (id.clone(), Value::Object(entry))
+            })
+            .collect();
+        let text = serde_json::to_string_pretty(&json!({
+            "order": self.pins,
+            "priority": priority,
+        }))?;
+        write_atomic(&config_dir.join(ORDER_FILE), &text)
     }
 
     /// The place of `id` in the pinned list, after every pinned mod when it is
@@ -502,5 +599,31 @@ mod tests {
         assert_eq!(ModOrder::load(dir.path()).unwrap().pin_rank("aa"), 0);
         fs::write(dir.path().join(ORDER_FILE), "3").unwrap();
         assert!(ModOrder::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_reorder_is_written_and_read_back_and_can_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut order = ModOrder::parse(r#"{"order":["a"]}"#).unwrap();
+        let ids = ["b".to_owned(), "a".to_owned(), "c".to_owned()];
+        order.set_hook_order(Some(Hook::BuildView), &ids);
+        order.set_hook_order(None, &ids);
+        let manifest = Priority::default();
+        let ranked =
+            |order: &ModOrder, hook| ids.clone().map(|id| order.priority(&id, &manifest, hook));
+        assert_eq!(ranked(&order, Some(Hook::BuildView)), [2, 1, 0]);
+        assert_eq!(ranked(&order, None), [2, 1, 0]);
+        assert!(order.overrides(Some(Hook::BuildView)));
+        assert!(!order.overrides(Some(Hook::Hud)));
+        order.save(dir.path()).unwrap();
+        let loaded = ModOrder::load(dir.path()).unwrap();
+        assert_eq!(loaded, order);
+        assert_eq!(loaded.pin_rank("a"), 0);
+        let mut loaded = loaded;
+        loaded.clear_hook_order(Some(Hook::BuildView));
+        assert!(!loaded.overrides(Some(Hook::BuildView)));
+        assert!(loaded.overrides(None));
+        loaded.clear_hook_order(None);
+        assert_eq!(loaded, ModOrder::parse(r#"{"order":["a"]}"#).unwrap());
     }
 }
