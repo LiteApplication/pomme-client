@@ -6,10 +6,11 @@ use std::collections::HashMap;
 
 use pomme_block::BlockState;
 
+use super::dynamic_blocks::DynamicStates;
 use super::{
     BEDROCK_LIGHT, BLOCK_DATA, BLOCK_TABLES, BlockStateData, FIRST_STATES, Fluid, FluidKind,
     NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
-    block_data_slot, build_table,
+    block_data_slot, build_table, find_sibling,
 };
 
 /// A cheap, immutable handle to one cached version-selected state-ID table.
@@ -18,6 +19,7 @@ use super::{
 pub(crate) struct BlockStateTable {
     slot: usize,
     table: &'static [BlockStateData],
+    dynamic: Option<&'static DynamicStates>,
 }
 
 impl BlockStateTable {
@@ -26,7 +28,22 @@ impl BlockStateTable {
     pub(crate) fn for_protocol(protocol: i32) -> Self {
         let slot = block_data_slot(protocol).unwrap_or(NATIVE_SLOT);
         let table = BLOCK_TABLES[slot].get_or_init(|| build_table(&BLOCK_DATA[slot]));
-        Self { slot, table }
+        Self {
+            slot,
+            table,
+            dynamic: None,
+        }
+    }
+
+    pub(super) fn with_dynamic(self, dynamic: &'static DynamicStates) -> Self {
+        Self {
+            dynamic: Some(dynamic),
+            ..self
+        }
+    }
+
+    pub(super) fn dynamic_entry(self, state: BlockState) -> Option<usize> {
+        self.dynamic?.entry(state)
     }
 
     #[cfg(test)]
@@ -45,11 +62,8 @@ impl BlockStateTable {
 
     /// Validates a wire-side state id in this selected table.
     pub(crate) fn try_state(self, id: u32) -> Option<BlockState> {
-        if (id as usize) < self.table.len() {
-            BlockState::try_from(id).ok()
-        } else {
-            None
-        }
+        let state = BlockState::try_from(id).ok()?;
+        ((id as usize) < self.table.len() || self.dynamic?.data(state).is_some()).then_some(state)
     }
 
     pub(crate) fn registry_name(self, registry_id: u32) -> Option<&'static str> {
@@ -64,7 +78,9 @@ impl BlockStateTable {
             }
             first
         });
-        map.get(name).copied()
+        map.get(name)
+            .copied()
+            .or_else(|| self.dynamic?.first_state_of(name))
     }
 
     /// How many block states the table holds (vanilla
@@ -84,7 +100,9 @@ impl BlockStateTable {
     ) -> Option<BlockState> {
         let table = self.table;
         let id = u32::from(state) as usize;
-        let data = table.get(id)?;
+        let Some(data) = table.get(id) else {
+            return self.dynamic?.with_property(state, key, value);
+        };
         let current = data.properties.get(key)?;
         if current == value {
             return Some(state);
@@ -99,16 +117,7 @@ impl BlockStateTable {
             .iter()
             .position(|d| !same_block(d))
             .map_or(table.len(), |i| id + i);
-        let wanted = |k: &str, v: &str| {
-            if k == key {
-                v == value
-            } else {
-                data.properties.get(k) == Some(v)
-            }
-        };
-        (start..end)
-            .find(|&i| table[i].properties.entries().all(|(k, v)| wanted(k, v)))
-            .map(state_at)
+        find_sibling(&table[start..end], data, key, value).map(|i| state_at(start + i))
     }
 
     /// The first state of block `name` with the given property values set.
@@ -196,6 +205,7 @@ impl BlockStateTable {
         });
         self.table
             .get(u32::from(state) as usize)
+            .or_else(|| self.dynamic?.data(state))
             .unwrap_or(&UNKNOWN)
     }
 }
