@@ -113,10 +113,12 @@ pub fn sync_mod_blocks(core: &mut AppCore) {
 impl ModBlocks {
     fn shape(&mut self, boxes: &[[f64; 6]]) -> &'static [LocalBox] {
         let key = format!("{boxes:?}");
-        *self
-            .shapes
-            .entry(key)
-            .or_insert_with(|| Box::leak(boxes.to_vec().into_boxed_slice()))
+        if let Some(known) = self.shapes.get(&key) {
+            return known;
+        }
+        let leaked: &'static [LocalBox] = Box::leak(boxes.to_vec().into_boxed_slice());
+        self.shapes.insert(key, leaked);
+        leaked
     }
 
     fn sound_source(&mut self, name: &str) -> &'static str {
