@@ -179,6 +179,32 @@ id. A call over its line or size budget is cut.
 Only these three hooks exist in the SDK for now. A manifest that lists another hook
 fails to build.
 
+## Several mods on one hook
+
+Mods that declare the same hook run in a chain: each gets what the previous one
+returned, so a frame an earlier mod cleared reaches the later mods cleared, and the last
+mod to set a field of the view wins. The order is by priority, highest first:
+
+```json
+"priority": { "default": 0, "build_view": 100 }
+```
+
+A mod's priority for a hook is its entry for that hook, else `default`, else 0 (an
+`i32`; a hook the mod does not declare is an error). Equal priorities run after the
+mods the mod lists in `depends` or `suggests`, then by mod id, so the order is the same
+on every machine. The player can pin an order or change a priority in
+`<profile>/config/mod-order.json`, which wins over manifests:
+
+```json
+{ "order": ["freecam", "zoom"], "priority": { "zoom": { "default": 5, "build_view": -1 } } }
+```
+
+A file that does not parse is ignored with a warning. A required dependency (`depends`,
+except `pomme-api`) that is missing, out of range or in a cycle stops the mod from
+loading. A mod that traps leaves every chain and the others keep their order. Events are
+observed only, so no mod can cancel one yet. Mods unload in the reverse of the order they
+registered in, and unloading a mod also unloads the mods that require it.
+
 ## Types
 
 Types that carry data keep the names of Minecraft and the WIT: `RenderView`

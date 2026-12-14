@@ -57,6 +57,7 @@ pub use crate::app::input::{
     DynamicActionDef, DynamicActionHandle, InputState, KeyBindings, KeybindTarget, ModActionId,
     RegisterError,
 };
+pub use crate::app::mod_host::{SharedDefault, unload_mod};
 pub use crate::args::{LAUNCH_FILE, LaunchArgs};
 pub use crate::logging::install_panic_hook;
 use crate::user::UserData;

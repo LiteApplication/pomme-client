@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use semver::{Version, VersionReq};
@@ -62,6 +62,42 @@ impl FromStr for Hook {
             .into_iter()
             .find(|hook| hook.name() == name)
             .ok_or_else(|| format!("unknown hook {name:?}"))
+    }
+}
+
+/// The key of a `priority` entry that applies to every hook without its own.
+pub const DEFAULT_PRIORITY_KEY: &str = "default";
+
+/// How early a mod runs in a hook's chain: higher runs first. The manifest
+/// sets `default` and an entry per hook; the player's `mod-order.json` uses
+/// the same shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Priority {
+    pub default: Option<i32>,
+    pub hooks: HashMap<Hook, i32>,
+}
+
+impl Priority {
+    #[must_use]
+    pub fn hook(&self, hook: Hook) -> Option<i32> {
+        self.hooks.get(&hook).copied()
+    }
+}
+
+impl<'de> Deserialize<'de> for Priority {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut priority = Self::default();
+        for (key, value) in BTreeMap::<String, i32>::deserialize(deserializer)? {
+            if key == DEFAULT_PRIORITY_KEY {
+                priority.default = Some(value);
+            } else {
+                let hook = key
+                    .parse()
+                    .map_err(|e: String| serde::de::Error::custom(format!("priority: {e}")))?;
+                priority.hooks.insert(hook, value);
+            }
+        }
+        Ok(priority)
     }
 }
 
@@ -154,6 +190,8 @@ pub struct Manifest {
     pub capabilities: Vec<Capability>,
     #[serde(default)]
     pub settings: Vec<SettingDecl>,
+    #[serde(default)]
+    pub priority: Priority,
 }
 
 #[derive(Debug, Error)]
@@ -172,6 +210,8 @@ pub enum ManifestError {
     HooksWithoutWasm,
     #[error("duplicate hook {0:?}")]
     DuplicateHook(Hook),
+    #[error("priority for hook {0:?} which the mod does not declare")]
+    PriorityForUndeclaredHook(Hook),
     #[error("duplicate capability {0:?}")]
     DuplicateCapability(Capability),
     #[error("duplicate keybind {0:?}")]
@@ -229,6 +269,12 @@ impl Manifest {
         let mut hooks = HashSet::new();
         if let Some(hook) = self.hooks.iter().find(|h| !hooks.insert(**h)) {
             return Err(ManifestError::DuplicateHook(*hook));
+        }
+        if let Some(hook) = Hook::ALL
+            .into_iter()
+            .find(|hook| self.priority.hook(*hook).is_some() && !self.declares(*hook))
+        {
+            return Err(ManifestError::PriorityForUndeclaredHook(hook));
         }
         let mut capabilities = HashSet::new();
         if let Some(capability) = self.capabilities.iter().find(|c| !capabilities.insert(**c)) {
@@ -486,5 +532,50 @@ mod tests {
             r#""namespace": "Bad""#,
         );
         assert!(matches!(err.unwrap_err(), ManifestError::InvalidId(_)));
+    }
+
+    #[test]
+    fn priority_has_a_default_and_an_entry_per_hook() {
+        let manifest = with(
+            FREECAM,
+            r#""hooks": ["build_view", "filter_input"],"#,
+            r#""hooks": ["build_view", "filter_input"], "priority": {"default": -5, "build_view": 100},"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.priority.default, Some(-5));
+        assert_eq!(manifest.priority.hook(Hook::BuildView), Some(100));
+        assert_eq!(manifest.priority.hook(Hook::FilterInput), None);
+        assert_eq!(
+            Manifest::parse(FREECAM).unwrap().priority,
+            Priority::default()
+        );
+    }
+
+    #[test]
+    fn bad_priorities_are_rejected() {
+        let hooks = r#""hooks": ["build_view", "filter_input"],"#;
+        for priority in [
+            r#"{"build_viw": 1}"#,
+            r#"{"events": 1}"#,
+            r#"{"default": 1.5}"#,
+            r#"{"default": "high"}"#,
+            r#"{"default": 2147483648}"#,
+            r#"{"build_view": null}"#,
+            "3",
+        ] {
+            let json = format!(r#"{hooks} "priority": {priority},"#);
+            assert!(with(FREECAM, hooks, &json).is_err(), "{priority}");
+        }
+        assert!(matches!(
+            with(
+                FREECAM,
+                hooks,
+                r#""hooks": ["build_view"], "priority": {"filter_input": 1},"#
+            ),
+            Err(ManifestError::PriorityForUndeclaredHook(Hook::FilterInput))
+        ));
+        let extreme =
+            format!(r#"{hooks} "priority": {{"default": -2147483648, "build_view": 2147483647}},"#);
+        assert!(with(FREECAM, hooks, &extreme).is_ok());
     }
 }
