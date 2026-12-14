@@ -9,7 +9,14 @@ use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{ItemFn, LitStr, parse_macro_input};
 
-const SUPPORTED_HOOKS: [Hook; 3] = [Hook::Events, Hook::BuildView, Hook::FilterInput];
+const SUPPORTED_HOOKS: [Hook; 6] = [
+    Hook::Events,
+    Hook::BuildView,
+    Hook::FilterInput,
+    Hook::Hud,
+    Hook::LocalPlayer,
+    Hook::ItemTooltip,
+];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
 const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
     ("unload", "ClientLifecycleEvents", "client_stopping"),
@@ -177,6 +184,16 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     } else {
         quote! {}
     };
+    let draw_hud = if manifest.declares(Hook::Hud) {
+        quote! { ::pomme_sdk::hud::draw(&frame) }
+    } else {
+        quote! { ::std::vec::Vec::new() }
+    };
+    let item_tooltip = if manifest.declares(Hook::ItemTooltip) {
+        quote! { ::pomme_sdk::tooltip::lines(&stack, advanced) }
+    } else {
+        quote! { ::std::vec::Vec::new() }
+    };
     let handlers = HANDLER_HOOKS
         .iter()
         .filter(|hook| manifest.declares(**hook))
@@ -234,7 +251,9 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
 
         #[allow(unused_imports)]
         const _: () = {
-            use ::pomme_sdk::bindings::exports::pomme::mods::{events, input, lifecycle, view};
+            use ::pomme_sdk::bindings::exports::pomme::mods::{
+                events, hud, input, lifecycle, tooltip, view,
+            };
             use ::pomme_sdk::hooks::Defaults as _;
             use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
 
@@ -252,6 +271,21 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                 fn build_view(mut view: ::pomme_sdk::RenderView) -> ::pomme_sdk::RenderView {
                     #build_view
                     view
+                }
+            }
+
+            impl hud::Guest for PommeMod {
+                fn draw_hud(frame: hud::Frame) -> ::std::vec::Vec<hud::Element> {
+                    #draw_hud
+                }
+            }
+
+            impl tooltip::Guest for PommeMod {
+                fn item_tooltip(
+                    stack: ::pomme_sdk::tooltip::ItemStack,
+                    advanced: bool,
+                ) -> ::std::vec::Vec<tooltip::Line> {
+                    #item_tooltip
                 }
             }
 

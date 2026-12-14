@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::DVec3;
 use pomme_item::ItemStack;
+use pomme_mods::HudLayer;
 
 use super::common::{self, FONT_SIZE, TextWidthFn, WHITE, push_item_icon_with_owner};
 use crate::app::input::{Action, KeyBindings};
@@ -28,6 +29,33 @@ pub enum ContextualBarKind<'a> {
     JumpableVehicle {
         charge: f32,
     },
+}
+
+/// Where one vanilla layer's elements sit in the list `build_hud` filled, and
+/// where it was drawn, in framebuffer pixels (`[x, y, w, h]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerSpan {
+    pub layer: HudLayer,
+    pub start: usize,
+    pub end: usize,
+    pub bounds: [f32; 4],
+}
+
+/// The layers `build_hud` drew this frame, for mods to attach elements to.
+#[derive(Debug, Default, PartialEq)]
+pub struct HudLayout {
+    pub layers: Vec<LayerSpan>,
+}
+
+impl HudLayout {
+    fn mark(&mut self, layer: HudLayer, start: usize, end: usize, bounds: [f32; 4]) {
+        self.layers.push(LayerSpan {
+            layer,
+            start,
+            end,
+            bounds,
+        });
+    }
 }
 
 pub struct FrameTimings {
@@ -713,7 +741,8 @@ pub fn build_hud(
     gs: f32,
     attack: &AttackIndicatorState,
     text_width_fn: TextWidthFn,
-) {
+) -> HudLayout {
+    let mut layout = HudLayout::default();
     let cx = common::gui_half_width(screen_w, gs);
     let cy = common::gui_half_height(screen_h, gs);
 
@@ -729,6 +758,7 @@ pub fn build_hud(
 
     // Vanilla `Hud.extractHotbarAndDecorations`: spectators get the spectator
     // command bar (pushed by the caller) instead of the item hotbar.
+    let hotbar_start = elements.len();
     if game_mode != 3 {
         elements.push(MenuElement::Image {
             x: hotbar_x,
@@ -785,6 +815,12 @@ pub fn build_hud(
             let owner = player(item_uses[1], false);
             push_item_icon_with_owner(elements, item_x, item_y, item_size, gs, data, owner);
         }
+        layout.mark(
+            HudLayer::Hotbar,
+            hotbar_start,
+            elements.len(),
+            [hotbar_x, hotbar_y, hotbar_w, hotbar_h],
+        );
     }
 
     // Vanilla `Hud.extractItemHotbar`: 18x18 indicator on the main-hand side
@@ -894,22 +930,30 @@ pub fn build_hud(
     let is_survival = crate::player::is_survival(game_mode);
     if is_survival {
         let absorption_halves = absorption.ceil().max(0.0) as i32;
-        let layout = heart_layout(max_health, health, absorption_halves);
+        let hearts = heart_layout(max_health, health, absorption_halves);
+        let hearts_start = elements.len();
         build_hearts(
             elements,
             hotbar_x,
             status_bar_y,
-            &layout,
+            &hearts,
             health,
             absorption_halves,
             hardcore,
             &mut hud_rng,
             gs,
         );
+        layout.mark(
+            HudLayer::HealthBar,
+            hearts_start,
+            elements.len(),
+            status_row_bounds(hotbar_x, status_bar_y, gs),
+        );
         // Mount hearts replace the food bar (vanilla extractPlayerHealth).
         // TODO: food shake consumes from hud_rng between hearts and bubbles in
         // vanilla.
         if vehicle_hearts == 0 {
+            let food_start = elements.len();
             build_status_bar(
                 elements,
                 hotbar_x + hotbar_w,
@@ -921,12 +965,19 @@ pub fn build_hud(
                 SpriteId::FoodHalf,
                 gs,
             );
+            layout.mark(
+                HudLayer::FoodBar,
+                food_start,
+                elements.len(),
+                status_row_bounds(hotbar_x + hotbar_w - STATUS_ROW_W * gs, status_bar_y, gs),
+            );
         }
 
         if armor > 0 {
             // Vanilla `yLineBase - (rows - 1) * rowHeight - 10`.
             let armor_y =
-                (status_bar_y - ((layout.rows - 1) * layout.row_height + 10) as f32 * gs).round();
+                (status_bar_y - ((hearts.rows - 1) * hearts.row_height + 10) as f32 * gs).round();
+            let armor_start = elements.len();
             build_status_bar(
                 elements,
                 hotbar_x,
@@ -937,6 +988,12 @@ pub fn build_hud(
                 SpriteId::ArmorFull,
                 SpriteId::ArmorHalf,
                 gs,
+            );
+            layout.mark(
+                HudLayer::ArmorBar,
+                armor_start,
+                elements.len(),
+                status_row_bounds(hotbar_x, armor_y, gs),
             );
         }
     }
@@ -967,6 +1024,7 @@ pub fn build_hud(
         ContextualBarKind::JumpableVehicle { .. } => Some(SpriteId::JumpBarBackground),
         ContextualBarKind::Empty => None,
     };
+    let experience_start = elements.len();
     if let Some(sprite) = bar_background {
         elements.push(MenuElement::Image {
             x: bar_x,
@@ -1041,6 +1099,15 @@ pub fn build_hud(
         });
     }
 
+    if matches!(bar, ContextualBarKind::Experience) {
+        layout.mark(
+            HudLayer::ExperienceBar,
+            experience_start,
+            elements.len(),
+            [bar_x, bar_y, bar_w, bar_h],
+        );
+    }
+
     if let ContextualBarKind::Locator {
         dots,
         arrow_frame_1,
@@ -1058,6 +1125,7 @@ pub fn build_hud(
             .round();
         let icon_size = ICON_SIZE * gs;
         let wobbling = bubbles.empty == 10 && tick.is_multiple_of(2);
+        let air_start = elements.len();
         for b in 1..=10i32 {
             let mut y = bubble_y;
             let sprite = if b <= bubbles.full {
@@ -1082,7 +1150,31 @@ pub fn build_hud(
                 tint: WHITE,
             });
         }
+        layout.mark(
+            HudLayer::AirBar,
+            air_start,
+            elements.len(),
+            status_row_bounds(
+                hotbar_x + hotbar_w - STATUS_ROW_W * gs,
+                bubble_y + icon_size,
+                gs,
+            ),
+        );
     }
+    layout
+}
+
+/// A row of ten status icons: ten 8-unit strides and the last icon's overhang.
+const STATUS_ROW_W: f32 = 81.0;
+
+/// The bounds of a status row whose bottom edge is `y_bottom`.
+fn status_row_bounds(x: f32, y_bottom: f32, gs: f32) -> [f32; 4] {
+    [
+        x,
+        y_bottom - ICON_SIZE * gs,
+        STATUS_ROW_W * gs,
+        ICON_SIZE * gs,
+    ]
 }
 
 /// Vanilla `Hud.extractEffects`: active effect icons anchored to the top-right,

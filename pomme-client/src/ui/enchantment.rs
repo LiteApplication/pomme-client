@@ -518,10 +518,7 @@ fn push_clue_tooltip(
             continue;
         };
 
-        let mut lines = vec![TooltipLine {
-            spans: clue,
-            right_align: false,
-        }];
+        let mut lines = vec![TooltipLine::from_spans(clue)];
         if !creative {
             lines.push(TooltipLine::new(String::new(), WHITE));
             if experience_level < min_level {
@@ -547,6 +544,7 @@ fn push_clue_tooltip(
             x: cursor.0,
             y: cursor.1,
             lines,
+            subject: None,
             scale: FONT_SIZE * s,
             screen_w,
             screen_h,

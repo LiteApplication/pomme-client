@@ -460,7 +460,7 @@ impl MenuGeometry {
     ) -> Result<(Self, MenuAtlases), String> {
         let resources = font_sources.resources;
         let (atlas, font) = build_font_atlas(resources)?;
-        let (sprite_atlas, sprites) = build_sprite_atlas(resources, pomme_logo);
+        let (sprite_atlas, sprites) = build_sprite_atlas(resources, pomme_logo, &[]);
         let mc_glyph_map = match GlyphMap::load(font_sources, font_layer_limit) {
             Ok(map) => Some(map),
             Err(error) => {
@@ -685,17 +685,7 @@ impl MenuGeometry {
                     tint,
                 } => {
                     if let Some(region) = self.sprite_atlas.regions.get(sprite) {
-                        let u_span = region.u1 - region.u0;
-                        let v_span = region.v1 - region.v0;
-                        let sub = SpriteRegion {
-                            u0: region.u0 + src_rect[0] * u_span,
-                            v0: region.v0 + src_rect[1] * v_span,
-                            u1: region.u0 + src_rect[2] * u_span,
-                            v1: region.v0 + src_rect[3] * v_span,
-                            src_w: region.src_w * (src_rect[2] - src_rect[0]),
-                            src_h: region.src_h * (src_rect[3] - src_rect[1]),
-                            nine_slice_border: 0.0,
-                        };
+                        let sub = sub_region(region, *src_rect);
                         push_textured_quad(&mut vertices, *x, *y, *w, *h, &sub, *tint, 2.0);
                     }
                 }
@@ -1204,36 +1194,123 @@ impl MenuGeometry {
         let px = scale / gm.cell_h as f32;
         let line_widths: Vec<f32> = lines
             .iter()
-            .map(|line| self.spans_width(&line.spans, scale))
+            .map(|line| match &line.block {
+                Some(block) => block.width as f32 * px,
+                None => self.spans_width(&line.spans, scale),
+            })
             .collect();
         let content_w = line_widths.iter().copied().fold(0.0f32, f32::max);
-        let line_h = scale + 2.0 * px;
+        let text_h = scale + 2.0 * px;
+        let line_heights: Vec<f32> = lines
+            .iter()
+            .map(|line| line.block.as_ref().map_or(text_h, |b| b.height as f32 * px))
+            .collect();
+        let total_h: f32 = line_heights.iter().sum();
         let content_h = if lines.len() == 1 {
-            scale
+            total_h - 2.0 * px
         } else {
-            lines.len() as f32 * line_h
+            total_h
         };
         let layout = tooltip_box(draw, px, content_w, content_h);
         self.push_tooltip_frame(vertices, layout.bg, px);
 
+        let mut above = 0.0;
         for (i, (line, line_w)) in lines.iter().zip(&line_widths).enumerate() {
             let line_x = if line.right_align {
                 layout.text_x + content_w - line_w
             } else {
                 layout.text_x
             };
+            let line_y = tooltip_line_y(layout.text_y, above, i, px);
+            above += line_heights[i];
+            if let Some(block) = &line.block {
+                self.push_tooltip_block(
+                    vertices,
+                    drawn_objects,
+                    obfuscation_rng,
+                    (line_x, line_y),
+                    (px, scale),
+                    block,
+                );
+                continue;
+            }
             self.push_text_into(
                 drawn_objects,
                 vertices,
                 &line.spans,
                 McTextDraw {
                     x: line_x,
-                    y: tooltip_line_y(layout.text_y, i, line_h, px),
+                    y: line_y,
                     scale,
                     drop_shadow: true,
                 },
                 obfuscation_rng,
             );
+        }
+    }
+
+    /// A [`TooltipBlock`]'s drawing, whose gui unit is `px`, with its
+    /// text at font size `scale`.
+    fn push_tooltip_block(
+        &self,
+        vertices: &mut Vec<Vertex>,
+        drawn_objects: &mut std::collections::HashMap<String, InlineObject>,
+        obfuscation_rng: &mut ObfuscationRng,
+        (left, top): (f32, f32),
+        (px, scale): (f32, f32),
+        block: &TooltipBlock,
+    ) {
+        for op in &block.ops {
+            match op {
+                BlockOp::Rect { x, y, w, h, color } => push_rect(
+                    vertices,
+                    left + x * px,
+                    top + y * px,
+                    w * px,
+                    h * px,
+                    0.0,
+                    *color,
+                ),
+                BlockOp::Sprite {
+                    x,
+                    y,
+                    w,
+                    h,
+                    sprite,
+                    src_rect,
+                    tint,
+                } => {
+                    if let Some(region) = self.sprite_atlas.regions.get(sprite) {
+                        push_textured_quad(
+                            vertices,
+                            left + x * px,
+                            top + y * px,
+                            w * px,
+                            h * px,
+                            &sub_region(region, *src_rect),
+                            *tint,
+                            2.0,
+                        );
+                    }
+                }
+                BlockOp::Text {
+                    x,
+                    y,
+                    spans,
+                    shadow,
+                } => self.push_text_into(
+                    drawn_objects,
+                    vertices,
+                    spans,
+                    McTextDraw {
+                        x: left + x * px,
+                        y: top + y * px,
+                        scale,
+                        drop_shadow: *shadow,
+                    },
+                    obfuscation_rng,
+                ),
+            }
         }
     }
 
@@ -1650,6 +1727,7 @@ impl MenuGeometry {
 pub struct MenuOverlayPipeline {
     pub geometry: MenuGeometry,
     pomme_logo: Option<image::RgbaImage>,
+    mod_sprites: Vec<(u32, image::RgbaImage)>,
     /// One per [`OverlayBlend`], in its order.
     pipelines: [rhi::backend::RenderPipeline; 3],
     pipeline_layout: rhi::backend::PipelineLayout,
@@ -1816,6 +1894,7 @@ impl MenuOverlayPipeline {
         Ok(Self {
             geometry,
             pomme_logo,
+            mod_sprites: Vec::new(),
             pipelines,
             pipeline_layout,
             globals_layout,
@@ -2193,7 +2272,8 @@ impl MenuOverlayPipeline {
                 return;
             }
         };
-        let (atlas, sprites) = build_sprite_atlas(resources, pomme_logo.as_ref());
+        let (atlas, sprites) =
+            build_sprite_atlas(resources, pomme_logo.as_ref(), &self.mod_sprites);
         self.publish_sprite_atlas(device, atlas, sprites);
         self.pomme_logo = pomme_logo;
     }
@@ -2205,8 +2285,20 @@ impl MenuOverlayPipeline {
         resources: &dyn ResourceManager,
         device: &rhi::backend::Device,
     ) {
-        let (atlas, sprites) = build_sprite_atlas(resources, self.pomme_logo.as_ref());
+        let (atlas, sprites) =
+            build_sprite_atlas(resources, self.pomme_logo.as_ref(), &self.mod_sprites);
         self.publish_sprite_atlas(device, atlas, sprites);
+    }
+
+    /// Adds the images mods draw, by [`SpriteId::Mod`] id, to the atlas.
+    pub(crate) fn add_mod_sprites(
+        &mut self,
+        resources: &dyn ResourceManager,
+        device: &rhi::backend::Device,
+        sprites: impl IntoIterator<Item = (u32, image::RgbaImage)>,
+    ) {
+        self.mod_sprites.extend(sprites);
+        self.reload_sprite_atlas(resources, device);
     }
 
     fn publish_sprite_atlas(
@@ -2324,10 +2416,46 @@ impl MenuOverlayPipeline {
     }
 }
 
+/// One thing drawn in a [`TooltipBlock`], in gui units from the block's
+/// top-left corner.
+pub enum BlockOp {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [f32; 4],
+    },
+    Sprite {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        sprite: SpriteId,
+        src_rect: [f32; 4],
+        tint: [f32; 4],
+    },
+    Text {
+        x: f32,
+        y: f32,
+        spans: Vec<TextSpan>,
+        shadow: bool,
+    },
+}
+
+/// A tooltip line that is a drawing, `width` by `height` gui units.
+pub struct TooltipBlock {
+    pub width: i32,
+    pub height: i32,
+    pub ops: Vec<BlockOp>,
+}
+
 pub struct TooltipLine {
     pub spans: Vec<TextSpan>,
     /// Aligned against the widest line in the tooltip instead of the left.
     pub right_align: bool,
+    /// Drawn instead of `spans`.
+    pub block: Option<TooltipBlock>,
 }
 
 impl TooltipLine {
@@ -2335,6 +2463,14 @@ impl TooltipLine {
         Self {
             spans,
             right_align: false,
+            block: None,
+        }
+    }
+
+    pub fn from_block(block: TooltipBlock) -> Self {
+        Self {
+            block: Some(block),
+            ..Self::from_spans(Vec::new())
         }
     }
 
@@ -2539,6 +2675,8 @@ pub enum MenuElement {
         x: f32,
         y: f32,
         lines: Vec<TooltipLine>,
+        /// The stack the lines describe, for mods that add to its tooltip.
+        subject: Option<Box<pomme_item::ItemStackData>>,
         scale: f32,
         screen_w: f32,
         screen_h: f32,
@@ -2656,6 +2794,8 @@ pub enum SpriteId {
     EffectInventoryBackgroundAmbient,
     /// Index into `mob_effect::MOB_EFFECTS`.
     MobEffect(u8),
+    /// An image a mod draws, by the id its registry gave it.
+    Mod(u32),
     /// Boss bar sprites, indexed by the wire ordinals: color 0..=6 (pink,
     /// blue, red, green, yellow, purple, white), notch 0..=3 (6/10/12/20).
     BossBarBackground(u8),
@@ -3165,6 +3305,7 @@ fn load_pomme_logo(resources: &dyn ResourceManager) -> io::Result<Option<image::
 fn build_sprite_atlas(
     resources: &dyn ResourceManager,
     pomme_logo: Option<&image::RgbaImage>,
+    mod_sprites: &[(u32, image::RgbaImage)],
 ) -> (SpriteAtlas, AtlasImage) {
     let sprites = [
         (
@@ -4473,6 +4614,16 @@ fn build_sprite_atlas(
         }
     }
 
+    for (id, image) in mod_sprites {
+        images.push((
+            SpriteId::Mod(*id),
+            image.as_raw().clone(),
+            image.width(),
+            image.height(),
+            0.0,
+        ));
+    }
+
     // `DefaultPlayerSkin`'s faces: each 8x8 face composited with its hat.
     for (index, texture) in default_skin::TEXTURES.iter().enumerate() {
         let id = SpriteId::DefaultHead(index as u8);
@@ -5779,8 +5930,23 @@ fn tooltip_box(draw: McTooltipDraw, px: f32, content_w: f32, content_h: f32) -> 
 
 /// `localY += line.getHeight(font) + (i == 0 ? 2 : 0)`: every line after the
 /// first sits two pixels lower.
-fn tooltip_line_y(text_y: f32, index: usize, line_h: f32, px: f32) -> f32 {
-    text_y + index as f32 * line_h + if index > 0 { 2.0 * px } else { 0.0 }
+fn tooltip_line_y(text_y: f32, above: f32, index: usize, px: f32) -> f32 {
+    text_y + above + if index > 0 { 2.0 * px } else { 0.0 }
+}
+
+/// `src_rect`, fractions of `region`, as a region of its own.
+fn sub_region(region: &SpriteRegion, src_rect: [f32; 4]) -> SpriteRegion {
+    let u_span = region.u1 - region.u0;
+    let v_span = region.v1 - region.v0;
+    SpriteRegion {
+        u0: region.u0 + src_rect[0] * u_span,
+        v0: region.v0 + src_rect[1] * v_span,
+        u1: region.u0 + src_rect[2] * u_span,
+        v1: region.v0 + src_rect[3] * v_span,
+        src_w: region.src_w * (src_rect[2] - src_rect[0]),
+        src_h: region.src_h * (src_rect[3] - src_rect[1]),
+        nine_slice_border: 0.0,
+    }
 }
 
 /// Advance of an inline object glyph in font pixels (vanilla
@@ -6200,8 +6366,33 @@ mod tests {
 
     #[test]
     fn tooltip_lines_after_the_first_drop_two_pixels() {
-        let y = |i| tooltip_line_y(88.0, i, 10.0, 1.0);
-        assert_eq!([y(0), y(1), y(2)], [88.0, 100.0, 110.0]);
+        let y = |above, i| tooltip_line_y(88.0, above, i, 1.0);
+        assert_eq!([y(0.0, 0), y(10.0, 1), y(20.0, 2)], [88.0, 100.0, 110.0]);
+    }
+
+    #[test]
+    fn a_block_line_pushes_the_lines_below_it_by_its_height() {
+        let y = |above, i| tooltip_line_y(88.0, above, i, 1.0);
+        assert_eq!([y(0.0, 0), y(10.0, 1), y(30.0, 2)], [88.0, 100.0, 120.0]);
+    }
+
+    #[test]
+    fn a_sub_region_is_a_fraction_of_its_region() {
+        let region = SpriteRegion {
+            u0: 0.5,
+            v0: 0.0,
+            u1: 0.75,
+            v1: 0.5,
+            src_w: 16.0,
+            src_h: 16.0,
+            nine_slice_border: 3.0,
+        };
+        let sub = sub_region(&region, [0.5, 0.0, 1.0, 0.5]);
+        assert_eq!([sub.u0, sub.v0, sub.u1, sub.v1], [0.625, 0.0, 0.75, 0.25]);
+        assert_eq!(
+            [sub.src_w, sub.src_h, sub.nine_slice_border],
+            [8.0, 8.0, 0.0]
+        );
     }
 
     #[test]

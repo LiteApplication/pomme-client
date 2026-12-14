@@ -12,6 +12,8 @@ use crate::manifest::{Manifest, ManifestError};
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_WASM_BYTES: u64 = 64 << 20;
+const MAX_ASSET_BYTES: u64 = 8 << 20;
+const ASSETS_DIR: &str = "assets";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModSource {
@@ -46,6 +48,34 @@ impl ModPackage {
         }
         Ok(bytes)
     }
+
+    /// The bytes of `assets/<path>` in the package, capped at
+    /// `MAX_ASSET_BYTES`. A path that leaves the folder is refused.
+    pub fn read_asset(&self, path: &str) -> Result<Vec<u8>, LoadError> {
+        let relative = Path::new(path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(LoadError::Io(io::Error::from(io::ErrorKind::InvalidInput)));
+        }
+        let name = format!("{ASSETS_DIR}/{path}");
+        let mut bytes = Vec::new();
+        let read = match &self.source {
+            ModSource::Folder(dir) => File::open(dir.join(&name))?
+                .take(MAX_ASSET_BYTES + 1)
+                .read_to_end(&mut bytes)?,
+            ModSource::Zip(zip) => ZipArchive::new(File::open(zip)?)?
+                .by_name(&name)?
+                .take(MAX_ASSET_BYTES + 1)
+                .read_to_end(&mut bytes)?,
+        };
+        if read as u64 > MAX_ASSET_BYTES {
+            return Err(LoadError::AssetTooLarge);
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -66,6 +96,8 @@ pub enum LoadError {
     MissingWasm(String),
     #[error("wasm entry is larger than {MAX_WASM_BYTES} bytes")]
     WasmTooLarge,
+    #[error("asset is larger than {MAX_ASSET_BYTES} bytes")]
+    AssetTooLarge,
     #[error("mod id {0:?} is already provided by another mod")]
     DuplicateId(String),
 }
@@ -199,6 +231,34 @@ mod tests {
             zip.write_all(body.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn assets_are_read_from_folders_and_zips_but_not_outside_them() {
+        let root = TempDir::new().unwrap();
+        folder_mod(root.path(), "folder", "folder", true);
+        fs::create_dir_all(root.path().join("folder/assets/img")).unwrap();
+        fs::write(root.path().join("folder/assets/img/a.png"), b"folder").unwrap();
+        fs::write(root.path().join("secret"), b"secret").unwrap();
+        zip_mod(
+            root.path(),
+            "zipped.zip",
+            &[
+                (MANIFEST_FILE, manifest("zipped")),
+                ("mod.wasm", "\0asm".into()),
+                ("assets/img/a.png", "zipped".into()),
+            ],
+        );
+        let discovery = discover(root.path());
+        let asset = |id: &str, path: &str| {
+            let package = discovery.mods.iter().find(|m| m.manifest.id == id).unwrap();
+            package.read_asset(path)
+        };
+        assert_eq!(asset("folder", "img/a.png").unwrap(), b"folder");
+        assert_eq!(asset("zipped", "img/a.png").unwrap(), b"zipped");
+        assert!(asset("folder", "img/missing.png").is_err());
+        assert!(asset("folder", "../../secret").is_err());
+        assert!(asset("folder", "/etc/passwd").is_err());
     }
 
     #[test]

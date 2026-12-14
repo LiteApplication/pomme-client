@@ -16,9 +16,17 @@ pub const DEFAULT_PHASE: Identifier = Identifier::new("pomme", "default");
 const HOOK_EVENTS: &str = "events";
 const HOOK_BUILD_VIEW: &str = "build_view";
 const HOOK_FILTER_INPUT: &str = "filter_input";
+const HOOK_DRAW_HUD: &str = "draw_hud";
+const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
 
 /// The hooks the host calls a mod for: each needs a handler or a listener.
-const HANDLED_HOOKS: [&str; 3] = [HOOK_EVENTS, HOOK_BUILD_VIEW, HOOK_FILTER_INPUT];
+const HANDLED_HOOKS: [&str; 5] = [
+    HOOK_EVENTS,
+    HOOK_BUILD_VIEW,
+    HOOK_FILTER_INPUT,
+    HOOK_DRAW_HUD,
+    HOOK_ITEM_TOOLTIP,
+];
 
 struct Entry<L> {
     phase: Identifier,
@@ -192,6 +200,15 @@ impl Registration {
         }
     }
 
+    fn check_namespace(&mut self, id: Identifier) {
+        if id.namespace != self.mod_id {
+            self.fail(format!(
+                "uses the id {id} of another mod, ids of this mod start with {}:",
+                self.mod_id
+            ));
+        }
+    }
+
     fn check_key(&mut self, key: Identifier) {
         if key.namespace != self.mod_id {
             self.fail(format!(
@@ -253,8 +270,16 @@ pub fn finish(own: Result<(), String>) -> Result<(), String> {
     registration(|state| state.finish(own))
 }
 
-fn allow_listener(event: &str, hook: Option<&'static str>) -> bool {
+pub(crate) fn allow_listener(event: &str, hook: Option<&'static str>) -> bool {
     registration(|state| state.allow_listener(event, hook))
+}
+
+pub(crate) fn fail(message: String) {
+    registration(|state| state.fail(message));
+}
+
+pub(crate) fn check_namespace(id: Identifier) {
+    registration(|state| state.check_namespace(id));
 }
 
 pub(crate) fn check_key(key: Identifier) {

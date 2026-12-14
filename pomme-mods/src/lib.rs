@@ -4,6 +4,8 @@
 
 mod discovery;
 #[cfg(feature = "host")]
+mod draw;
+#[cfg(feature = "host")]
 mod events;
 #[cfg(feature = "host")]
 mod host;
@@ -23,6 +25,12 @@ mod trusted;
 mod wasi;
 
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
+#[cfg(feature = "host")]
+pub use draw::{
+    Clip, DrawOp, DrawRect, DrawSprite, DrawText, EffectView, Food, FoodEffect, HudElement,
+    HudFrame, HudLayer, ItemView, LayerBounds, Placement, PlayerView, TooltipBlock, TooltipLine,
+    TooltipSpan,
+};
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]

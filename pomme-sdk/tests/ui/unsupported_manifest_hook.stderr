@@ -1,4 +1,4 @@
-error: hook "draw_hud" is not supported by this SDK version
+error: hook "raw_input" is not supported by this SDK version
  --> tests/ui/unsupported_manifest_hook.rs:3:11
   |
 3 | mod_main!("unsupported_manifest_hook.json");
