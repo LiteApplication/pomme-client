@@ -70,8 +70,9 @@ fn register() -> Result<(), String> {
 }
 ```
 
-Build, then put `pomme.mod.json` and the wasm, renamed to the manifest's `wasm` path,
-in a folder (or a zip) under the profile's `mods/` folder:
+Build and pack with `cargo pomme` (below), or by hand: put `pomme.mod.json` and the wasm,
+renamed to the manifest's `wasm` path, in a folder (or a zip) under the profile's `mods/`
+folder:
 
 ```sh
 cargo build --release --target wasm32-wasip2
@@ -80,6 +81,56 @@ cp target/wasm32-wasip2/release/freecam.wasm mod.wasm
 
 A complete mod is in `examples/freecam`. It is its own workspace, so the normal Pomme
 build never compiles it.
+
+## cargo pomme
+
+`pomme-cargo` builds the `cargo-pomme` binary. Install it from a Pomme checkout, which
+is also where `new` finds this SDK:
+
+```sh
+cargo install --path pomme-cargo
+```
+
+- `cargo pomme new <id>` makes `<id>/` with `pomme.mod.json`, a `Cargo.toml` that
+  depends on `pomme-sdk`, `src/lib.rs` with `mod_main!`, a keybind and a setting,
+  `assets/<id>/` and `blocks/`. `--sdk <path>` points it at another copy of this crate
+  and `--path` picks the parent folder.
+- `cargo pomme pack [--key <file>] [--out <zip>]` builds for `wasm32-wasip2`, stages the
+  manifest, the wasm at the manifest's `wasm` path and the `assets/` and `blocks/`
+  folders (`.gitkeep` files are left out), and writes `target/pomme/<id>-<version>.zip`.
+  Given a key it also writes `signature.json`, see Signing.
+- `cargo pomme keygen [--out <file>]` makes a secret key (readable by you only, never
+  overwritten) and `<file>.pub` with the public key, and prints the key id.
+- `cargo pomme run [--client <binary>] [--profile <dir>] [-- <client args>]` builds the
+  mod into `<profile>/mods/<id>/` (default `target/pomme/dev-profile`) and starts the
+  client with `--game-dir` on that profile. The client is `--client`, `$POMME_CLIENT` or
+  `pomme-client`. Its output, with the mod's log, is the command's output. When you save
+  the manifest, the crate or an asset, it rebuilds and **restarts** the client: Pomme has
+  no hot reload yet, so a restart is how a change shows. A failed build keeps the running
+  client and prints the error.
+
+## Signing
+
+A package can carry a `signature.json` at its root: the SHA-256 of every other file
+(paths relative to the root, with `/`, sorted), the id and public key of an Ed25519 key,
+and the signature of that list. It is the same for a folder and a zip of it. A key id is
+the first 16 bytes of the SHA-256 of the public key, in hex.
+
+At load Pomme checks it and each mod's `ModEntry::verification` is one of:
+
+- `Trusted`: valid, and the key is in `<profile>/config/trusted-keys.json`;
+- `Untrusted`: valid, and the key is not trusted;
+- `Unsigned`: no `signature.json` (logged as a warning);
+- `Invalid`: a file changed, was added or is missing, or the signature does not match
+  (logged as a warning).
+
+```json
+{ "keys": { "<key id>": { "publicKey": "<hex>", "label": "Alice" } } }
+```
+
+`keygen` prints the line to add. A trusted-keys file that does not parse trusts nothing.
+The state only changes what the mod list will show and how a later permission prompt is
+worded. It grants nothing and does not stop a mod from loading.
 
 ## Macros
 
@@ -236,9 +287,10 @@ just mod-sdk-test
 
 runs the compile-fail tests for the macros and integration tests that build the examples
 (`freecam`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
-load them into the real mod host.
+load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
+with its signature checked, and the `run` loop against a fake client.
 
 ## Not yet
 
-`cargo pomme new/run/pack`, signed packages, `#[state]` segments, `#[block]`, and a
+Hot reload (`cargo pomme run` restarts the client), `#[state]` segments, `#[block]`, and a
 host import for blocks.
