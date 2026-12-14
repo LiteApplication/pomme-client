@@ -144,6 +144,134 @@ pub struct InputState {
     tap_releases: Vec<Action>,
 }
 
+/// One frame's player input, before it reaches the player and the view: the
+/// movement the player packet carries and the look the player turns by. The
+/// two are read separately, so a later filter can drop one and keep the other.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct InputFrame {
+    movement: PlayerInputState,
+    look: LookDelta,
+}
+
+impl InputFrame {
+    /// The tick's movement keys and stick, with no look yet.
+    pub fn from_input(input: &InputState) -> Self {
+        let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
+        Self {
+            movement: player_input_state(
+                input,
+                analog_move,
+                input.performing_action(Action::Sprint),
+            ),
+            look: LookDelta::default(),
+        }
+    }
+
+    pub fn movement(&self) -> &PlayerInputState {
+        &self.movement
+    }
+
+    /// Fills the movement half from the input the tick is allowed to read.
+    pub fn set_movement(&mut self, input: &InputState) {
+        self.movement = Self::from_input(input).movement;
+    }
+
+    /// Adds this frame's look, in the units `Entity.turn` adds.
+    pub fn set_look(&mut self, look: LookDelta) {
+        self.look = look;
+    }
+
+    /// Takes the frame's look for whoever turns by it, once. A host filter
+    /// replaces it with `set_look` before this call; the player then turns by
+    /// whatever it left, and the view reads the player's look afterwards.
+    pub fn take_look(&mut self) -> LookDelta {
+        std::mem::take(&mut self.look)
+    }
+}
+
+/// A frame's look turning, already scaled by sensitivity and the invert
+/// options: exactly the deltas `Entity.turn` adds to (yaw, pitch).
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct LookDelta {
+    y_rot_deg: f32,
+    x_rot_deg: f32,
+}
+
+impl LookDelta {
+    pub const fn new(y_rot_deg: f32, x_rot_deg: f32) -> Self {
+        Self {
+            y_rot_deg,
+            x_rot_deg,
+        }
+    }
+
+    pub const fn y_rot_deg(self) -> f32 {
+        self.y_rot_deg
+    }
+
+    pub const fn x_rot_deg(self) -> f32 {
+        self.x_rot_deg
+    }
+}
+
+impl std::ops::Add for LookDelta {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(
+            self.y_rot_deg + other.y_rot_deg,
+            self.x_rot_deg + other.x_rot_deg,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct PlayerInputState {
+    forward: bool,
+    backward: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+    shift: bool,
+    sprint: bool,
+}
+
+pub fn player_input_state(
+    input: &InputState,
+    analog_move: glam::Vec2,
+    sprint_key_down: bool,
+) -> PlayerInputState {
+    PlayerInputState {
+        forward: input.action_held(Action::Forward) || analog_move.y > STICK_MOVEMENT_THRESHOLD,
+        backward: input.action_held(Action::Backward) || analog_move.y < -STICK_MOVEMENT_THRESHOLD,
+        left: input.action_held(Action::StrafeLeft) || analog_move.x > STICK_MOVEMENT_THRESHOLD,
+        right: input.action_held(Action::StrafeRight) || analog_move.x < -STICK_MOVEMENT_THRESHOLD,
+        jump: input.performing_action(Action::Jump),
+        shift: input.performing_action(Action::Sneak),
+        sprint: sprint_key_down,
+    }
+}
+
+impl PlayerInputState {
+    /// Vanilla `LocalPlayer.tick`'s `input.jump() || autoJumping`.
+    pub fn with_jump(mut self, jump: bool) -> Self {
+        self.jump |= jump;
+        self
+    }
+}
+
+pub fn serverbound_player_input(state: &PlayerInputState) -> pomme_protocol::serverbound::Input {
+    pomme_protocol::serverbound::Input {
+        forward: state.forward,
+        backward: state.backward,
+        left: state.left,
+        right: state.right,
+        jump: state.jump,
+        shift: state.shift,
+        sprint: state.sprint,
+    }
+}
+
 #[derive(Default)]
 pub struct ClickState {
     held: bool,
@@ -706,6 +834,11 @@ impl InputState {
         } else {
             self.pressed.remove(&key);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cursor_captured_for_test(&mut self, captured: bool) {
+        self.cursor_captured = captured;
     }
 
     /// Pressed since the last `end_frame`, OS key repeats included (vanilla
@@ -1460,6 +1593,83 @@ fn build_rumble_effect(
 #[cfg(test)]
 mod binding_capture_tests {
     use super::*;
+
+    fn input_with(key: KeyCode) -> InputState {
+        let mut input = InputState::released();
+        input.set_key_pressed_for_test(key, true);
+        input
+    }
+
+    #[test]
+    fn a_frame_carries_the_movement_keys_and_the_sprint_key() {
+        let input = input_with(KeyCode::KeyW);
+        let frame = InputFrame::from_input(&input);
+        assert!(frame.movement().forward);
+        assert!(!frame.movement().backward);
+        assert!(!frame.movement().sprint);
+
+        let input = input_with(KeyCode::ControlLeft);
+        assert_eq!(
+            InputFrame::from_input(&input).movement().sprint,
+            input.action_held(Action::Sprint)
+        );
+    }
+
+    #[test]
+    fn a_frame_starts_with_no_look() {
+        let mut frame = InputFrame::from_input(&InputState::released());
+        assert_eq!(frame.take_look(), LookDelta::default());
+    }
+
+    #[test]
+    fn filling_the_movement_later_keeps_the_look() {
+        let mut frame = InputFrame::from_input(&InputState::released());
+        frame.set_look(LookDelta::new(3.0, -1.0));
+        frame.set_movement(&input_with(KeyCode::KeyW));
+        assert!(frame.movement().forward);
+        assert_eq!(frame.take_look(), LookDelta::new(3.0, -1.0));
+    }
+
+    #[test]
+    fn taking_the_look_keeps_the_movement() {
+        let mut frame = InputFrame::from_input(&input_with(KeyCode::KeyW));
+        frame.set_look(LookDelta::new(4.0, -2.0));
+        assert_eq!(frame.take_look(), LookDelta::new(4.0, -2.0));
+        assert_eq!(frame.take_look(), LookDelta::default());
+        assert!(frame.movement().forward);
+    }
+
+    #[test]
+    fn the_jump_a_frame_carries_can_be_forced_on() {
+        let state = player_input_state(&InputState::released(), glam::Vec2::ZERO, false);
+        assert!(state.with_jump(true).jump);
+        assert!(serverbound_player_input(&state.with_jump(true)).jump);
+        assert!(!state.with_jump(false).jump);
+    }
+
+    #[test]
+    fn a_frames_movement_converts_to_the_player_input_packet_unchanged() {
+        let input = input_with(KeyCode::KeyW);
+        let frame = InputFrame::from_input(&input);
+        let packet = serverbound_player_input(frame.movement());
+        assert!(packet.forward);
+        assert!(!packet.backward && !packet.left && !packet.right);
+    }
+
+    #[test]
+    fn a_neutral_frame_sends_a_neutral_packet() {
+        let frame = InputFrame::from_input(&InputState::released());
+        let packet = serverbound_player_input(frame.movement());
+        assert!(
+            !packet.forward
+                && !packet.backward
+                && !packet.left
+                && !packet.right
+                && !packet.jump
+                && !packet.shift
+                && !packet.sprint
+        );
+    }
 
     #[test]
     fn fixed_catalog_escape_preserves_legacy_pause_routing() {

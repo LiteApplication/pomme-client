@@ -65,7 +65,8 @@ pub fn update_connecting(
         if game.level_load.is_some() {
             let ticks = super::in_game::ticks_to_run(&mut core.tick_accumulator);
             for done in 0..ticks {
-                AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+                let anchor = game.gameplay_anchor(1.0);
+                AppCore::tick_level_load(anchor, connection, game);
                 if game.client_loaded {
                     // Vanilla closes `LevelLoadingScreen` on the same tick that
                     // sends `player_loaded`, and the local player then ticks
