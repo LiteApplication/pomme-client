@@ -1,0 +1,11 @@
+{
+  "id": "cable",
+  "hardness": 0.5,
+  "cache": {
+    "fields": [
+      { "name": "lit", "type": "bool" },
+      { "name": "shape", "type": "enum", "values": ["flat", "tall"] }
+    ],
+    "invalidate_on": ["neighbour"]
+  }
+}

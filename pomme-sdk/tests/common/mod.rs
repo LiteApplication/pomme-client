@@ -75,6 +75,10 @@ pub fn install(example: &str, wasm: &Path) -> Installed {
     if assets.is_dir() {
         copy_dir(&assets, &package.join("assets"));
     }
+    let blocks = Path::new(EXAMPLES).join(example).join("blocks");
+    if blocks.is_dir() {
+        copy_dir(&blocks, &package.join("blocks"));
+    }
     let host = load(&dir);
     Installed { dir, host }
 }

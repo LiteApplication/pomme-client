@@ -452,6 +452,7 @@ world mod-world {
     export input;
     export hud;
     export tooltip;
+    export block-handler;
     export payload-handler;
     export worker-handler;
 }
