@@ -15,7 +15,7 @@ use crate::app::core::{AppCore, credits_key_mask};
 use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, PlayerInputState};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::{Gfx, spawner};
-use crate::app::{TICK_RATE, input, mod_host};
+use crate::app::{TICK_RATE, input, mod_host, mod_hud};
 use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
@@ -3873,6 +3873,16 @@ pub fn update_game(
 
     let mut elements: Vec<MenuElement> = Vec::new();
 
+    if core.mods.wants(Hook::LocalPlayer) {
+        let view = mod_hud::player_view(
+            &game.player,
+            game.hardcore,
+            core.input.selected_slot(),
+            &game.player.effects,
+        );
+        core.mods.sync_player(Some(&view));
+    }
+
     // A player head resolves its profile when its item draws: on the HUD's
     // hotbar and offhand, and in the open screen's slots and cursor.
     let inventory = &game.player.inventory;
@@ -4134,7 +4144,7 @@ pub fn update_game(
                 &|t, s| gfx.renderer.menu_text_width(t, s),
             );
         }
-        hud::build_hud(
+        let layout = hud::build_hud(
             &mut elements,
             sw,
             sh,
@@ -4171,6 +4181,17 @@ pub fn update_game(
             &attack,
             &|t, s| gfx.renderer.menu_text_width(t, s),
         );
+        if core.mods.wants(Hook::Hud) {
+            let frame = mod_hud::hud_frame(&layout, sw, sh, gs, game.tick_count);
+            let (mods, sprites, resources) = core.mod_draw();
+            let drawn = mods.draw_hud(&frame);
+            let attached = mod_hud::convert_hud(drawn, gs, sprites, mods, resources);
+            let new_sprites = sprites.take_pending();
+            if !new_sprites.is_empty() {
+                gfx.renderer.add_mod_sprites(resources, new_sprites);
+            }
+            mod_hud::splice_hud(&mut elements, &layout, attached);
+        }
         if core.input.touch().seen() && game.world_has_pointer() {
             let layout = input::touch::TouchLayout {
                 width: sw,
@@ -6279,6 +6300,15 @@ pub fn update_game(
         gfx.renderer
             .set_terrain_format(game.mesh_dispatcher.format());
         game.rebuild_meshes();
+    }
+    if core.mods.wants(Hook::ItemTooltip) {
+        let advanced = core.menu.advanced_item_tooltips;
+        let (mods, sprites, resources) = core.mod_draw();
+        mod_hud::add_item_tooltips(&mut elements, advanced, mods, sprites, resources);
+        let new_sprites = sprites.take_pending();
+        if !new_sprites.is_empty() {
+            gfx.renderer.add_mod_sprites(resources, new_sprites);
+        }
     }
     gfx.renderer.set_skin_parts(game.player.skin_parts);
     if let Err(e) = gfx.renderer.render_world(

@@ -116,12 +116,180 @@ interface input {
     filter-input: func(frame: input-frame) -> input-frame;
 }
 
+interface draw {
+    record rect {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        color: u32,
+    }
+
+    record sprite {
+        texture: string,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        tint: u32,
+    }
+
+    record text {
+        x: s32,
+        y: s32,
+        text: string,
+        color: u32,
+        shadow: bool,
+    }
+
+    variant op {
+        rect(rect),
+        sprite(sprite),
+        text(text),
+    }
+}
+
+interface item {
+    record food-effect {
+        id: string,
+        amplifier: s32,
+        duration: s32,
+        harmful: bool,
+    }
+
+    record food {
+        nutrition: s32,
+        saturation: f32,
+        can-always-eat: bool,
+        effects: list<food-effect>,
+    }
+
+    record item-stack {
+        id: string,
+        count: s32,
+        food: option<food>,
+    }
+}
+
+interface player {
+    use item.{item-stack};
+
+    record effect {
+        id: string,
+        amplifier: u32,
+        duration: s32,
+    }
+
+    record local-player {
+        health: f32,
+        max-health: f32,
+        absorption: f32,
+        food-level: u32,
+        saturation: f32,
+        exhaustion: option<f32>,
+        armor: u32,
+        game-mode: u8,
+        hardcore: bool,
+        x: f64,
+        y: f64,
+        z: f64,
+        selected-slot: u8,
+        main-hand: option<item-stack>,
+        off-hand: option<item-stack>,
+        effects: list<effect>,
+    }
+
+    get: func() -> option<local-player>;
+}
+
+interface hud {
+    use draw.{op};
+
+    enum layer {
+        hotbar,
+        armor-bar,
+        health-bar,
+        food-bar,
+        air-bar,
+        experience-bar,
+    }
+
+    enum placement {
+        before,
+        after,
+    }
+
+    record layer-bounds {
+        layer: layer,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+    }
+
+    record frame {
+        width: s32,
+        height: s32,
+        ticks: u64,
+        layers: list<layer-bounds>,
+    }
+
+    record clip {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+    }
+
+    record element {
+        layer: layer,
+        placement: placement,
+        order: s32,
+        clip: option<clip>,
+        ops: list<op>,
+    }
+
+    draw-hud: func(frame: frame) -> list<element>;
+}
+
+interface tooltip {
+    use draw.{op};
+    use item.{item-stack};
+
+    record span {
+        text: string,
+        color: option<u32>,
+        bold: bool,
+        italic: bool,
+    }
+
+    record block {
+        width: s32,
+        height: s32,
+        ops: list<op>,
+    }
+
+    variant line {
+        text(list<span>),
+        block(block),
+    }
+
+    item-tooltip: func(stack: item-stack, advanced: bool) -> list<line>;
+}
+
 world mod-world {
     import log;
     import keybinds;
     import settings;
+    import player;
     export lifecycle;
     export events;
     export view;
     export input;
+    export hud;
+    export tooltip;
 }

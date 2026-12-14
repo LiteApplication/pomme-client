@@ -154,6 +154,8 @@ handler or a listener (see Events); when it has neither, loading fails, see Regi
   tick with the movement keys. Clear movement or look to keep it from the player.
 - `events`: the mod is told of chat, block changes, entity spawns and removals and player
   status, see Events.
+- `draw_hud`, `item_tooltip` and `local_player` are used through registries, see HUD,
+  tooltips and the player.
 
 `#[lifecycle(event)]` marks the handler of a lifecycle event: `register`, `unload`,
 `tick_start`, `tick_end`, `join`, `disconnect`, `resources_reloaded` or
@@ -209,6 +211,48 @@ hook with no handler or listener, a key mapping the manifest does not declare or
 belongs to another mod, and a contradicting phase ordering. An `Err` returned from
 `register` fails it too. Listeners added after `register` returned are logged as
 errors and dropped.
+
+## HUD, tooltips and the player
+
+`draw_hud` mods attach to a vanilla layer in `register`, like Fabric's
+`HudElementRegistry`:
+
+```rust,ignore
+HudElementRegistry::attach_element_after(
+    VanillaHudElements::FOOD_BAR,
+    Identifier::new(ids::MOD_ID, "saturation"),
+    |context| {
+        if let Some(food) = context.layer_bounds(VanillaHudElements::FOOD_BAR) {
+            context.fill(food.x, food.y, 4, 4, 0xFFFF_FFFF);
+        }
+    },
+);
+```
+
+Layers are `HOTBAR`, `ARMOR_BAR`, `HEALTH_BAR`, `FOOD_BAR`, `AIR_BAR` and
+`EXPERIENCE_BAR`, with `attach_element_before` and `attach_element_after`. Coordinates are
+gui units from the top-left corner of the screen; the client scales them. A layer the
+client did not draw this frame (the food bar in creative, or under a mount) has no bounds
+and takes no elements. `DrawContext` has `fill`, `blit`, `blit_region`, `draw_text`, and
+`set_clip`. A texture is `namespace:path`: when the namespace is the mod's id it is
+`assets/<mod id>/<path>` of the package, else a resource of the game (for example
+`minecraft:textures/gui/sprites/hud/food_full.png`). Elements of one side of a layer are
+drawn by their registration order, then the chain order of the mods.
+
+`ItemTooltipCallback::register(|stack, advanced, lines| ...)` appends to the tooltip of an
+item stack: `lines.add(Component::literal("...").color(0xFF5555))` for text, and
+`lines.add_block(width, height, |block| ...)` for a drawing (`fill`, `draw_text`,
+`blit_region`). `stack` is an `ItemStack` (id, count and, for something edible, `food`
+with its nutrition, saturation and effects).
+
+`LocalPlayer::get()` is a read-only copy of the player for a mod that declares
+`local_player`: health, food, saturation, armor, game mode, position, held items and effects.
+The client does not know the exhaustion, so `exhaustion` is always `None`. A mod cannot
+change the player.
+
+A call draws at most 64 elements, 2048 operations in all, texts of 256 bytes, and a tooltip
+gets 32 lines of 16 spans. The rest is dropped. The `appleskin` example (food values on
+the bars and tooltips) uses all of it.
 
 ## Keybinds, settings and logging
 
@@ -286,11 +330,11 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, and the `run` loop against a fake client.
 
 ## Not yet
 
-Hot reload (`cargo pomme run` restarts the client), `#[state]` segments, `#[block]`, and a
-host import for blocks.
+Hot reload (`cargo pomme run` restarts the client), `#[state]` segments, `#[block]`, a
+host import for blocks, text widths for the HUD (estimate them), and changing the player.

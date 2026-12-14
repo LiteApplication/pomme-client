@@ -333,6 +333,7 @@ pub fn push_tooltip(
             lines: std::iter::once(TooltipLine::from_spans(title))
                 .chain(footer)
                 .collect(),
+            subject: None,
             scale,
             screen_w,
             screen_h,

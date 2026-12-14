@@ -46,7 +46,21 @@ pub fn load(dir: &TempDir) -> ModHost {
     ModHost::new(discovery.mods, &storage(dir))
 }
 
-/// Puts a built example, with its manifest, in a fresh profile and loads it.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("asset dir");
+    for entry in fs::read_dir(from).expect("read assets") {
+        let entry = entry.expect("asset entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy asset");
+        }
+    }
+}
+
+/// Puts a built example, with its manifest and assets, in a fresh profile and
+/// loads it.
 pub fn install(example: &str, wasm: &Path) -> Installed {
     let dir = TempDir::new().expect("temp dir");
     let package = dir.path().join("mods").join(example);
@@ -57,6 +71,10 @@ pub fn install(example: &str, wasm: &Path) -> Installed {
         package.join("pomme.mod.json"),
     )
     .expect("copy manifest");
+    let assets = Path::new(EXAMPLES).join(example).join("assets");
+    if assets.is_dir() {
+        copy_dir(&assets, &package.join("assets"));
+    }
     let host = load(&dir);
     Installed { dir, host }
 }

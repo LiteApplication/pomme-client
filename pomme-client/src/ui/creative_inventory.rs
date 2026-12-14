@@ -1210,6 +1210,7 @@ fn push_item_tooltip(
                 tab_names,
                 tt.operator_tab,
             ),
+            subject: Some(Box::new(data.clone())),
             scale: FONT_SIZE * tt.gs,
             screen_w: tt.screen_w,
             screen_h: tt.screen_h,
