@@ -10,7 +10,6 @@ use gilrs::{Button, GamepadId, Gilrs};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, Touch};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-use self::action::DynamicActionHandle;
 use self::touch::{TouchControls, TouchLayout, TouchOutput};
 use crate::app::TICK_RATE_MS;
 use crate::app::phases::AppPhase;
@@ -24,10 +23,10 @@ pub mod key_bindings;
 mod metadata;
 pub mod touch;
 
-pub use action::Action;
+pub use action::{Action, DynamicActionDef, DynamicActionHandle, RegisterError};
 pub use controls::ControlOptions;
 pub use input_key::InputKey;
-pub use key_bindings::{KeyBindings, KeybindRow, KeybindTarget};
+pub use key_bindings::{KeyBindings, KeybindTarget};
 pub use metadata::{ActionId, BindingMetadata, DisplayText, ModActionId, NOT_BOUND, StringId};
 
 /// Left-stick deflection past which a direction counts as a digital press.
@@ -411,7 +410,7 @@ impl InputState {
         }
     }
 
-    pub fn update(&mut self, phase: &mut StateSlot<AppPhase>) -> bool {
+    pub(crate) fn update(&mut self, phase: &mut StateSlot<AppPhase>) -> bool {
         let events: Vec<gilrs::Event> = match self.gamepad_manager.as_mut() {
             Some(manager) => std::iter::from_fn(|| manager.next_event()).collect(),
             None => Vec::new(),
@@ -1696,7 +1695,6 @@ fn build_rumble_effect(
 
 #[cfg(test)]
 mod binding_capture_tests {
-    use super::action::DynamicActionDef;
     use super::*;
 
     fn input_with(key: KeyCode) -> InputState {
@@ -1928,6 +1926,7 @@ mod key_code_tests {
 
 #[cfg(test)]
 mod binding_lookup_tests {
+    use super::action::DynamicActionDef;
     use super::*;
 
     #[test]

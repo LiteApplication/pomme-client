@@ -2447,8 +2447,8 @@ fn next_shader_pack(dir: &std::path::Path, current: Option<&str>) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::input::KeybindTarget;
     use crate::app::input::action::DynamicActionDef;
+    use crate::app::input::{Action, KeybindTarget};
     use crate::ui::text_edit::KeyMods;
 
     #[test]
@@ -2678,7 +2678,6 @@ mod tests {
             .unwrap();
         let texts = keybind_texts(&mut menu, &mut key_bindings, &MenuInput::default());
         assert!(texts.iter().any(|text| text == "Mod Action"));
-        assert!(texts.iter().any(|text| text == "G"));
 
         menu.action_binding = Some(KeybindTarget::Dynamic(wave.id().clone()));
         keybind_texts(

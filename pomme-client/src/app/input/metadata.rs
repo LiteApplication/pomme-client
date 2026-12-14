@@ -85,7 +85,6 @@ impl ModActionId {
         &self.namespace
     }
 
-    #[allow(dead_code)]
     pub fn path(&self) -> &str {
         &self.path
     }

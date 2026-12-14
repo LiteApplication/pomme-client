@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::{ActionCategory, DisplayText, ModActionId};
-use crate::app::input::InputKey;
+use super::{ActionCategory, DisplayText};
+use crate::app::input::{InputKey, ModActionId};
 
 /// Display metadata and default inputs a mod registers for one action.
 #[derive(Clone, Debug)]
