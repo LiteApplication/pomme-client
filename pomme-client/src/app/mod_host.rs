@@ -1,12 +1,20 @@
 use std::borrow::Cow;
 
-use pomme_mods::{KeyState, KeybindDecl, ModHost};
+use pomme_block::BlockState;
+use pomme_mods::{
+    BlockChange, ChatMessage, EntitySpawn, KeyState, KeybindDecl, ModEvent, ModHost,
+    PlayerExperience, PlayerHealth,
+};
 
 use crate::app::input::{
     DisplayText, DynamicActionDef, InputKey, InputState, KeyBindings, KeybindCategory, ModActionId,
 };
+use crate::chat_component::ComponentText;
+use crate::net::NetworkEvent;
+use crate::position::BlockPos;
 
 const KEYBOARD_PREFIX: &str = "key.keyboard.";
+const DEFAULT_NAMESPACE: &str = "minecraft:";
 
 /// A manifest `default`: a full input id such as `key.mouse.left`, or a
 /// keyboard key by its name, such as `F6` or `Left Shift`.
@@ -76,14 +84,240 @@ pub fn sync_keys(input: &mut InputState, mods: &mut ModHost) {
     });
 }
 
+fn block_change(
+    pos: BlockPos,
+    state: BlockState,
+    block_name: &impl Fn(BlockState) -> String,
+) -> BlockChange {
+    BlockChange {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        block: block_name(state),
+    }
+}
+
+/// The registry id of a block with its namespace, as a mod reads it.
+pub fn namespaced(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("{DEFAULT_NAMESPACE}{id}")
+    }
+}
+
+/// The part of a network event `Hook::Events` mods are told about: chat,
+/// block changes, entity spawns and removals, and player status. `block_name`
+/// names a block state.
+pub fn mod_event(
+    event: &NetworkEvent,
+    block_name: impl Fn(BlockState) -> String,
+) -> Option<ModEvent> {
+    Some(match event {
+        NetworkEvent::ChatMessage {
+            component,
+            sender_uuid,
+            ..
+        } => ModEvent::ChatMessage(ChatMessage {
+            text: component.plain_text(),
+            sender: sender_uuid.map(|uuid| uuid.to_string()),
+        }),
+        NetworkEvent::BlockUpdate { pos, state } => {
+            ModEvent::BlockChanges(vec![block_change(*pos, *state, &block_name)])
+        }
+        NetworkEvent::SectionBlocksUpdate { updates } => ModEvent::BlockChanges(
+            updates
+                .iter()
+                .map(|(pos, state)| block_change(*pos, *state, &block_name))
+                .collect(),
+        ),
+        NetworkEvent::EntitySpawned {
+            id,
+            entity_type,
+            position,
+            ..
+        } => ModEvent::EntitySpawned(EntitySpawn {
+            id: *id,
+            kind: entity_type.to_str().to_owned(),
+            x: position.x,
+            y: position.y,
+            z: position.z,
+        }),
+        NetworkEvent::EntitiesRemoved { ids } => ModEvent::EntitiesRemoved(ids.clone()),
+        NetworkEvent::PlayerHealth {
+            health,
+            food,
+            saturation,
+        } => ModEvent::PlayerHealth(PlayerHealth {
+            health: *health,
+            food: *food,
+            saturation: *saturation,
+        }),
+        NetworkEvent::PlayerExperience { progress, level } => {
+            ModEvent::PlayerExperience(PlayerExperience {
+                progress: *progress,
+                level: *level,
+            })
+        }
+        NetworkEvent::GameModeChanged { game_mode, .. } => ModEvent::GameModeChanged(*game_mode),
+        NetworkEvent::DimensionName { name, .. } => ModEvent::DimensionChanged(name.clone()),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use pomme_registry::builtin::EntityKind;
     use winit::keyboard::KeyCode;
 
     use super::*;
+    use crate::chat_component::Component;
+    use crate::entity::components::Position;
+    use crate::ui::chat::ChatMessageSource;
+
+    fn stone(_: BlockState) -> String {
+        "minecraft:stone".to_owned()
+    }
+
+    fn chat(text: &str, sender: Option<uuid::Uuid>) -> NetworkEvent {
+        NetworkEvent::ChatMessage {
+            component: Box::new(
+                Component::from_value(&serde_json::json!({ "text": text })).unwrap(),
+            ),
+            secure_component: None,
+            missing_profile_component: None,
+            signature: None,
+            sender_uuid: sender,
+            signed_body: None,
+            source: ChatMessageSource::Player,
+            tag: None,
+        }
+    }
 
     fn decl(json: &str) -> KeybindDecl {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn chat_reaches_mods_as_plain_text_with_its_sender() {
+        let sender = uuid::Uuid::from_u128(7);
+        assert_eq!(
+            mod_event(&chat("hello", Some(sender)), stone),
+            Some(ModEvent::ChatMessage(ChatMessage {
+                text: "hello".into(),
+                sender: Some(sender.to_string()),
+            }))
+        );
+        assert_eq!(
+            mod_event(&chat("server notice", None), stone),
+            Some(ModEvent::ChatMessage(ChatMessage {
+                text: "server notice".into(),
+                sender: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn block_changes_carry_the_position_and_block_name() {
+        let pos = BlockPos { x: 1, y: -64, z: 3 };
+        let one = NetworkEvent::BlockUpdate {
+            pos,
+            state: BlockState::AIR,
+        };
+        let change = BlockChange {
+            x: 1,
+            y: -64,
+            z: 3,
+            block: "minecraft:stone".into(),
+        };
+        assert_eq!(
+            mod_event(&one, stone),
+            Some(ModEvent::BlockChanges(vec![change.clone()]))
+        );
+        let section = NetworkEvent::SectionBlocksUpdate {
+            updates: vec![(pos, BlockState::AIR), (pos, BlockState::AIR)],
+        };
+        assert_eq!(
+            mod_event(&section, stone),
+            Some(ModEvent::BlockChanges(vec![change.clone(), change]))
+        );
+    }
+
+    #[test]
+    fn entities_and_player_status_are_passed_on() {
+        let spawned = NetworkEvent::EntitySpawned {
+            id: 9,
+            uuid: uuid::Uuid::nil(),
+            entity_type: EntityKind::Pig,
+            position: Position::new(1.0, 2.0, 3.0),
+            velocity: glam::DVec3::ZERO,
+            x_rot_deg: 0.0,
+            y_rot_deg: 0.0,
+            head_y_rot_deg: 0.0,
+            data: 0,
+        };
+        assert_eq!(
+            mod_event(&spawned, stone),
+            Some(ModEvent::EntitySpawned(EntitySpawn {
+                id: 9,
+                kind: "minecraft:pig".into(),
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            }))
+        );
+        assert_eq!(
+            mod_event(&NetworkEvent::EntitiesRemoved { ids: vec![1, 2] }, stone),
+            Some(ModEvent::EntitiesRemoved(vec![1, 2]))
+        );
+        let health = NetworkEvent::PlayerHealth {
+            health: 12.5,
+            food: 18,
+            saturation: 2.0,
+        };
+        assert_eq!(
+            mod_event(&health, stone),
+            Some(ModEvent::PlayerHealth(PlayerHealth {
+                health: 12.5,
+                food: 18,
+                saturation: 2.0,
+            }))
+        );
+        let experience = NetworkEvent::PlayerExperience {
+            progress: 0.5,
+            level: 7,
+        };
+        assert_eq!(
+            mod_event(&experience, stone),
+            Some(ModEvent::PlayerExperience(PlayerExperience {
+                progress: 0.5,
+                level: 7,
+            }))
+        );
+        let mode = NetworkEvent::GameModeChanged {
+            game_mode: 1,
+            previous: None,
+        };
+        assert_eq!(mod_event(&mode, stone), Some(ModEvent::GameModeChanged(1)));
+        let dimension = NetworkEvent::DimensionName {
+            name: "minecraft:the_nether".into(),
+            login: false,
+        };
+        assert_eq!(
+            mod_event(&dimension, stone),
+            Some(ModEvent::DimensionChanged("minecraft:the_nether".into()))
+        );
+    }
+
+    #[test]
+    fn other_network_events_are_not_passed_on() {
+        assert_eq!(mod_event(&NetworkEvent::LoggedIn, stone), None);
+    }
+
+    #[test]
+    fn block_ids_get_the_default_namespace() {
+        assert_eq!(namespaced("stone"), "minecraft:stone");
+        assert_eq!(namespaced("create:cogwheel"), "create:cogwheel");
     }
 
     #[test]

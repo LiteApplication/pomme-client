@@ -7,6 +7,7 @@ use wasmtime::component::{
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::discovery::{ModPackage, ModSource};
+use crate::events::ModEvent;
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Hook, KeybindDecl, Manifest};
 use crate::settings::{ModSettings, SettingError, SettingValue};
@@ -247,6 +248,7 @@ struct LoadedMod {
     lifecycle: Option<LifecycleFuncs>,
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
+    events: Option<TypedFunc<(ModEvent,), ()>>,
     disabled: Option<String>,
 }
 
@@ -324,6 +326,13 @@ impl LoadedMod {
         let input = declared(Hook::FilterInput)
             .then(|| hook_export(&instance, &mut store, "input", "filter-input"))
             .transpose()?;
+        let events = declared(Hook::Events)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "events")
+                    .ok_or_else(|| wasmtime::format_err!("missing export events"))?;
+                typed_export(&instance, &mut store, &iface, "on-event")
+            })
+            .transpose()?;
         Ok(Self {
             package,
             storage: storage.clone(),
@@ -332,6 +341,7 @@ impl LoadedMod {
             lifecycle,
             view,
             input,
+            events,
             disabled: None,
         })
     }
@@ -422,6 +432,13 @@ impl LoadedMod {
         } else {
             self.disable(&"returned an invalid input frame");
         }
+    }
+
+    fn event(&mut self, event: &ModEvent) {
+        let Some(func) = self.events else {
+            return;
+        };
+        self.call(|store| func.call(store, (event.clone(),)));
     }
 
     fn notify(&mut self, event: Lifecycle) {
@@ -530,6 +547,14 @@ impl ModHost {
     pub fn filter_input(&mut self, input: &mut ModInput) {
         for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::FilterInput)) {
             loaded.filter_input(input);
+        }
+    }
+
+    /// Tells every enabled `events` mod, each on its own budget. The mod only
+    /// observes: the event goes on to the client unchanged.
+    pub fn event(&mut self, event: &ModEvent) {
+        for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::Events)) {
+            loaded.event(event);
         }
     }
 
@@ -1872,6 +1897,7 @@ mod tests {
         assert_eq!(functions("lifecycle"), lifecycle);
         assert_eq!(functions("view"), ["build-view"]);
         assert_eq!(functions("input"), ["filter-input"]);
+        assert_eq!(functions("events"), ["on-event"]);
         assert_eq!(functions("log"), ["log"]);
         assert_eq!(
             functions("keybinds"),

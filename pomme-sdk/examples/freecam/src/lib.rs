@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
-use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
+use pomme_sdk::keys::{KeyMapping, KeyMappingHelper};
+use pomme_sdk::{InputFrame, RenderView, hook, info, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
@@ -17,6 +18,7 @@ struct Camera {
 #[derive(Default)]
 struct State {
     speed: f64,
+    toggle: Option<KeyMapping>,
     last_view: Option<RenderView>,
     camera: Option<Camera>,
 }
@@ -33,6 +35,9 @@ fn load_speed() {
 
 #[lifecycle(register)]
 fn register() {
+    STATE.with_borrow_mut(|state| {
+        state.toggle = Some(KeyMappingHelper::register_key_mapping(ids::KEY_TOGGLE));
+    });
     load_speed();
 }
 
@@ -57,8 +62,8 @@ fn freecam(view: &mut RenderView) {
 
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
-    let toggled = keys::take_clicks(ids::KEY_TOGGLE) % 2 == 1;
     STATE.with_borrow_mut(|state| {
+        let toggled = state.toggle.map_or(0, KeyMapping::take_clicks) % 2 == 1;
         if toggled {
             state.camera = match (&state.camera, &state.last_view) {
                 (None, Some(view)) => Some(Camera {

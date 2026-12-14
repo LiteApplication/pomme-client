@@ -1,61 +1,22 @@
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
-use pomme_mods::{
-    Hook, KeyState, ModHost, ModInput, ModStorage, ModView, SettingError, SettingValue, discover,
-};
-use tempfile::TempDir;
+use pomme_mods::{Hook, KeyState, ModHost, ModInput, ModView, SettingError, SettingValue};
 
-const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/freecam");
-const TARGET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/mod-examples");
+mod common;
+
+use common::{Installed, build, install as install_example, load};
+
+const EXAMPLE: &str = "freecam";
 const SPEED: f64 = 2.0;
 
 fn built_wasm() -> &'static Path {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
-    WASM.get_or_init(|| {
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "--release", "--target", "wasm32-wasip2"])
-            .current_dir(EXAMPLE)
-            .env("CARGO_TARGET_DIR", TARGET_DIR)
-            .status()
-            .expect("cargo runs");
-        assert!(
-            status.success(),
-            "the freecam example builds for wasm32-wasip2"
-        );
-        Path::new(TARGET_DIR).join("wasm32-wasip2/release/freecam.wasm")
-    })
-}
-
-struct Installed {
-    dir: TempDir,
-    host: ModHost,
-}
-
-fn storage(dir: &TempDir) -> ModStorage {
-    ModStorage::new(dir.path().join("mod-data"), dir.path().join("config"))
-}
-
-fn load(dir: &TempDir) -> ModHost {
-    let discovery = discover(&dir.path().join("mods"));
-    assert!(discovery.failures.is_empty(), "{:?}", discovery.failures);
-    ModHost::new(discovery.mods, &storage(dir))
+    WASM.get_or_init(|| build(EXAMPLE, ""))
 }
 
 fn install() -> Installed {
-    let dir = TempDir::new().expect("temp dir");
-    let package = dir.path().join("mods/freecam");
-    fs::create_dir_all(&package).expect("package dir");
-    fs::copy(built_wasm(), package.join("mod.wasm")).expect("copy wasm");
-    fs::copy(
-        Path::new(EXAMPLE).join("pomme.mod.json"),
-        package.join("pomme.mod.json"),
-    )
-    .expect("copy manifest");
-    let host = load(&dir);
-    Installed { dir, host }
+    install_example(EXAMPLE, built_wasm())
 }
 
 fn set_speed(host: &mut ModHost, speed: f64) {

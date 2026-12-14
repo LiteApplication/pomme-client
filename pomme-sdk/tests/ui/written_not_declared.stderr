@@ -9,9 +9,9 @@ help: the trait `DeclaresFilterInput` is not implemented for `PommeMod`
   |
 3 | mod_main!("written_not_declared.json");
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `FilterInput`
- --> src/lib.rs
+note: required by a bound in `_::{closure#0}::declared`
+ --> tests/ui/written_not_declared.rs:8:1
   |
-  |     pub trait FilterInput: DeclaresFilterInput {
-  |                            ^^^^^^^^^^^^^^^^^^^ required by this bound in `FilterInput`
-  = note: this error originates in the attribute macro `hook` which comes from the expansion of the macro `mod_main` (in Nightly builds, run with -Z macro-backtrace for more info)
+8 | #[hook(filter_input)]
+  | ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `declared`
+  = note: this error originates in the attribute macro `hook` (in Nightly builds, run with -Z macro-backtrace for more info)

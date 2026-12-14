@@ -41,6 +41,52 @@ interface settings {
     get: func(id: string) -> option<setting-value>;
 }
 
+interface events {
+    record chat-message {
+        text: string,
+        sender: option<string>,
+    }
+
+    record block-change {
+        x: s32,
+        y: s32,
+        z: s32,
+        block: string,
+    }
+
+    record entity-spawn {
+        id: s32,
+        kind: string,
+        x: f64,
+        y: f64,
+        z: f64,
+    }
+
+    record player-health {
+        health: f32,
+        food: u32,
+        saturation: f32,
+    }
+
+    record player-experience {
+        progress: f32,
+        level: s32,
+    }
+
+    variant event {
+        chat-message(chat-message),
+        block-changes(list<block-change>),
+        entity-spawned(entity-spawn),
+        entities-removed(list<s32>),
+        player-health(player-health),
+        player-experience(player-experience),
+        game-mode-changed(u8),
+        dimension-changed(string),
+    }
+
+    on-event: func(event: event);
+}
+
 interface view {
     record render-view {
         x: f64,
@@ -75,6 +121,7 @@ world mod-world {
     import keybinds;
     import settings;
     export lifecycle;
+    export events;
     export view;
     export input;
 }

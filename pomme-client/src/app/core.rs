@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
-use pomme_mods::{Lifecycle, ModHost, ModStorage, WorldKey, discover};
+use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, WorldKey, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -2596,7 +2596,13 @@ impl AppCore {
                     | NetworkEvent::ChunkBiomes { .. }
             )
             .then(std::time::Instant::now);
-            // TODO: pass a curated subset of events to `Hook::Events` mods.
+            if self.mods.wants(Hook::Events)
+                && let Some(mod_event) = mod_host::mod_event(&event, |state| {
+                    mod_host::namespaced(game.block_registry.block_state_data(state).id())
+                })
+            {
+                self.mods.event(&mod_event);
+            }
             match event {
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::LoggedIn => {

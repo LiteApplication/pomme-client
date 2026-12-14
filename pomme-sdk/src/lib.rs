@@ -13,6 +13,8 @@ pub mod bindings {
     });
 }
 
+pub mod events;
+
 pub use bindings::exports::pomme::mods::input::InputFrame;
 pub use bindings::exports::pomme::mods::view::RenderView;
 pub use bindings::pomme::mods::log::Level;
@@ -36,26 +38,26 @@ pub mod hooks {
     pub trait DeclaresBuildView {}
 
     #[diagnostic::on_unimplemented(
-        message = "pomme.mod.json declares the hook build_view but no #[hook(build_view)] function exists",
-        label = "write a #[hook(build_view)] function or remove the hook from the manifest"
-    )]
-    pub trait BuildView: DeclaresBuildView {
-        fn build_view(view: &mut RenderView);
-    }
-
-    #[diagnostic::on_unimplemented(
         message = "#[hook(filter_input)] is used but pomme.mod.json does not declare the hook",
         label = "add \"filter_input\" to \"hooks\" in pomme.mod.json"
     )]
     pub trait DeclaresFilterInput {}
 
-    #[diagnostic::on_unimplemented(
-        message = "pomme.mod.json declares the hook filter_input but no #[hook(filter_input)] function exists",
-        label = "write a #[hook(filter_input)] function or remove the hook from the manifest"
-    )]
-    pub trait FilterInput: DeclaresFilterInput {
-        fn filter_input(frame: &mut InputFrame);
+    pub trait DeclaresEvents {}
+
+    /// What a mod without a `#[hook]` handler does: nothing. A handler's own
+    /// inherent items take precedence.
+    #[doc(hidden)]
+    pub trait Defaults {
+        const __POMME_HAS_BUILD_VIEW: bool = false;
+        const __POMME_HAS_FILTER_INPUT: bool = false;
+
+        fn __pomme_build_view(_: &mut RenderView) {}
+
+        fn __pomme_filter_input(_: &mut InputFrame) {}
     }
+
+    impl<T> Defaults for T {}
 }
 
 pub mod lifecycle {
@@ -136,7 +138,42 @@ pub fn error(message: &str) {
 /// Reads a manifest keybind by its `ids::KEY_*` constant. The state is that of
 /// the start of the frame the call runs in.
 pub mod keys {
-    use super::{Identifier, keybinds};
+    use super::{Identifier, events, keybinds};
+
+    pub struct KeyMappingHelper;
+
+    impl KeyMappingHelper {
+        /// Claims a keybind of the manifest for the mod. Registration fails
+        /// when the manifest declares no such keybind.
+        #[must_use]
+        pub fn register_key_mapping(id: Identifier) -> KeyMapping {
+            events::check_key(id);
+            KeyMapping { id }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct KeyMapping {
+        id: Identifier,
+    }
+
+    impl KeyMapping {
+        #[must_use]
+        pub fn is_down(self) -> bool {
+            held(self.id)
+        }
+
+        #[must_use]
+        pub fn was_just_pressed(self) -> bool {
+            just_pressed(self.id)
+        }
+
+        /// The presses since the last call; a press is returned once.
+        #[must_use]
+        pub fn take_clicks(self) -> u32 {
+            take_clicks(self.id)
+        }
+    }
 
     #[must_use]
     pub fn held(key: Identifier) -> bool {
