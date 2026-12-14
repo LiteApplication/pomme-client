@@ -91,6 +91,12 @@ impl ModStorage {
         self.config_dir.join(format!("{id}.json"))
     }
 
+    /// A mod's persisted state segments are `<config_dir>/<id>.state.json`.
+    #[must_use]
+    pub fn state_file(&self, id: &str) -> PathBuf {
+        self.config_dir.join(format!("{id}.state.json"))
+    }
+
     #[must_use]
     pub fn data_dir(&self, id: &str) -> PathBuf {
         self.root.join(id)

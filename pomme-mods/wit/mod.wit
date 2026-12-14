@@ -373,9 +373,46 @@ interface payload-handler {
     on-payload: func(channel: string, data: list<u8>);
 }
 
+interface state {
+    enum state-error {
+        absent,
+        no-access,
+        not-declared,
+        layout-mismatch,
+        conflict,
+        bad-data,
+    }
+
+    record snapshot {
+        revision: u64,
+        data: list<u8>,
+    }
+
+    read: func(owner: string, segment: string, layout: string) -> result<snapshot, state-error>;
+    write: func(owner: string, segment: string, layout: string, revision: u64, data: list<u8>) -> result<_, state-error>;
+}
+
+interface worker {
+    enum worker-error {
+        unknown-target,
+        too-large,
+        full,
+        stopped,
+    }
+
+    name: func() -> string;
+    post: func(target: string, data: list<u8>) -> result<_, worker-error>;
+}
+
+interface worker-handler {
+    on-message: func(sender: string, data: list<u8>);
+}
+
 world mod-world {
     import log;
     import payload;
+    import state;
+    import worker;
     import keybinds;
     import settings;
     import player;
@@ -391,4 +428,5 @@ world mod-world {
     export hud;
     export tooltip;
     export payload-handler;
+    export worker-handler;
 }

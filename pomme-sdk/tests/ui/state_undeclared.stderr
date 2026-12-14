@@ -1,0 +1,5 @@
+error: the manifest has no state segment "zoom", declare it under "state" in pomme.mod.json
+ --> tests/ui/state_undeclared.rs:7:8
+  |
+7 | struct Zoom {
+  |        ^^^^

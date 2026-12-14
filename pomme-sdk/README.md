@@ -371,7 +371,7 @@ listens on, and the `ids::CHANNEL_*` constants are generated from them:
 "server": { "requires": true, "namespace": "copperworks", "channels": ["pipes", "ping"] }
 ```
 
-```rust
+```rust,ignore
 ClientPlayNetworking::register_global_receiver(ids::CHANNEL_PIPES, |data| { /* bytes */ });
 ClientPlayNetworking::send(ids::CHANNEL_PING, b"hello")?;
 ```
@@ -384,6 +384,48 @@ connection where the server announced no channel under the namespace, or lacks o
 declares, and in singleplayer; the Mods screen names the check and the mod loads again after
 the connection. A namespace belongs to one mod. The `payloads` example echoes a payload back reversed.
 
+## State and workers
+
+A mod declares blocks of typed fields the host owns under `state`, and writes them as a struct that
+the compiler checks against the manifest:
+
+```json
+"state": [{ "name": "totals", "persist": true, "layout": [["ticks", "u64"], ["label", "bytes"]] }]
+```
+
+```rust,ignore
+#[state]
+struct Totals { ticks: u64, label: Vec<u8> }
+
+Totals::update(|totals| totals.ticks += 1)?;
+let now = Totals::read()?;
+```
+
+Fields are `bool`, integers, `f32`, `f64` and `Vec<u8>` (`bytes`, 64 KiB at most; 256 KiB per
+segment). Each segment has its own lock; `update` runs its closure on a fresh copy again when another
+instance wrote in between. A `persist` segment is saved under `config/<id>.state.json` and comes
+back at the next start; after a layout change the fields with the same name and type are kept and the
+rest start zero. A mod reads and writes the segments of a mod it requires, or suggests and finds in
+range, by declaring the same struct with `#[state(owner = "copperworks", name = "totals")]`; the host
+checks the layout and refuses any other mod. The `counter` and `reader` examples show both.
+
+`workers` names extra instances of the mod, each on its own thread with its own memory, fuel and
+wall-clock budget, for work that must not stall the tick. They share only state and messages:
+
+```rust,ignore
+#[worker(crunch)]
+fn crunch(sender: &str, data: &[u8]) { /* runs on the worker thread */ }
+
+#[worker(main)]
+fn answer(sender: &str, data: &[u8]) { /* runs on the game thread, at the start of a tick */ }
+
+pomme_sdk::worker::post("crunch", b"job")?;
+```
+
+Queues are bounded and a message is at most 1 MiB. Every call into a mod, in any instance, is cut off
+by its fuel or after 500 ms of wall-clock time, whichever comes first, and a worker that traps or
+overruns disables the whole mod.
+
 ## Tests
 
 ```sh
@@ -391,11 +433,11 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, `payloads`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, and the `run` loop against a fake client.
 
 ## Not yet
 
-Hot reload (`cargo pomme run` restarts the client), `#[state]` segments, `#[block]`, a
+Hot reload (`cargo pomme run` restarts the client), `#[block]`, a
 host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.

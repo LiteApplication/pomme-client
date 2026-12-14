@@ -2,7 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use thiserror::Error;
@@ -28,20 +29,63 @@ use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
 use crate::payload::{self, ModPayloads, OutgoingPayload};
+use crate::segments::{self, Readable, Segments};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
 use crate::wasi::{self, ModWasi, Mounts};
+use crate::workers::{self, Peers, WorkerEnv, WorkerLink, WorkerSeed, WorkerSet};
 
 mod grants;
 
 pub use grants::{Access, CapabilityStatus, GrantError};
 
+use crate::manifest::MAIN_INSTANCE;
+
 const PACKAGE: &str = "pomme:mods";
 const FUEL_PER_CALL: u64 = 5_000_000;
-const MEMORY_LIMIT_BYTES: usize = 64 << 20;
+const WALL_CLOCK_BUDGET: Duration = Duration::from_millis(500);
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+pub(crate) const MEMORY_LIMIT_BYTES: usize = 64 << 20;
+const WORKER_MESSAGES_PER_TICK: usize = 64;
+const STATE_FLUSH_TICKS: u32 = 200;
+
+/// What one call into a mod may spend: instructions (fuel) and wall-clock
+/// time (epochs). Overrunning either traps the call and disables the mod. Each
+/// instance of a mod, workers included, gets a fresh budget per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgets {
+    pub fuel: u64,
+    pub wall_clock: Duration,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            fuel: FUEL_PER_CALL,
+            wall_clock: WALL_CLOCK_BUDGET,
+        }
+    }
+}
+
+pub(crate) type SharedBudgets = Arc<RwLock<Budgets>>;
+
+impl Budgets {
+    pub(crate) fn current(shared: &SharedBudgets) -> Self {
+        *shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives `store` a fresh budget for the next call into it.
+    pub(crate) fn arm(self, store: &mut Store<ModState>) -> wasmtime::Result<()> {
+        let ticks = self.wall_clock.as_nanos().div_ceil(EPOCH_TICK.as_nanos());
+        store.set_epoch_deadline(u64::try_from(ticks).unwrap_or(u64::MAX));
+        store.set_fuel(self.fuel)
+    }
+}
 const MAX_FOV_DEGREES: f32 = 180.0;
 
 /// What a `build_view` mod sees and may override of the frame's view.
@@ -218,7 +262,7 @@ pub(crate) fn interface(name: &str) -> String {
     format!("{PACKAGE}/{name}@{API_VERSION}")
 }
 
-fn typed_export<P, R>(
+pub(crate) fn typed_export<P, R>(
     instance: &Instance,
     store: &mut Store<ModState>,
     interface: &ComponentExportIndex,
@@ -245,7 +289,7 @@ fn hook_export<T: ComponentType + Lift + Lower>(
     typed_export(instance, store, &iface, name)
 }
 
-fn interface_export(
+pub(crate) fn interface_export(
     instance: &Instance,
     store: &mut Store<ModState>,
     name: &str,
@@ -254,7 +298,7 @@ fn interface_export(
 }
 
 pub(crate) struct ModState {
-    limits: StoreLimits,
+    pub(crate) limits: StoreLimits,
     pub(crate) wasi: ModWasi,
     pub(crate) id: String,
     pub(crate) keys: ModKeys,
@@ -264,6 +308,9 @@ pub(crate) struct ModState {
     pub(crate) caps: ModCaps,
     pub(crate) mounts: Mounts,
     pub(crate) payloads: ModPayloads,
+    pub(crate) segments: Arc<Segments>,
+    pub(crate) readable: Readable,
+    pub(crate) worker: WorkerLink,
 }
 
 impl ModState {
@@ -305,6 +352,20 @@ impl ModState {
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
 type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
 type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
+type MessageFunc = TypedFunc<(String, Vec<u8>), ()>;
+
+/// A mod's segments in the host's registry, saved and removed when the mod
+/// goes.
+struct Registered {
+    segments: Arc<Segments>,
+    id: String,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.segments.unregister(&self.id);
+    }
+}
 
 struct LifecycleFuncs {
     register: RegisterFunc,
@@ -322,9 +383,14 @@ struct LoadedMod {
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
     payload: Option<PayloadFunc>,
+    on_message: Option<MessageFunc>,
+    peers: Arc<Peers>,
+    workers: Option<WorkerSet>,
+    budgets: SharedBudgets,
     disabled: Option<String>,
     timings: Timings,
     verification: Verification,
+    _registered: Registered,
 }
 
 /// One loaded mod as the future mod list shows it.
@@ -339,7 +405,7 @@ pub struct ModEntry<'a> {
 }
 
 impl LoadedMod {
-    fn load(env: &LoadEnv<'_>, package: ModPackage) -> wasmtime::Result<Self> {
+    fn load(env: &LoadEnv<'_>, package: ModPackage, readable: Readable) -> wasmtime::Result<Self> {
         let LoadEnv {
             runtime,
             storage,
@@ -347,6 +413,8 @@ impl LoadedMod {
             grants,
             devices,
             playback,
+            budgets,
+            segments,
         } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
@@ -394,10 +462,40 @@ impl LoadedMod {
         for keybind in &package.manifest.keybinds {
             keys.declare(&keybind.id);
         }
+        segments.register(id, &package.manifest.state, storage.state_file(id));
+        let registered = Registered {
+            segments: Arc::clone(segments),
+            id: id.to_owned(),
+        };
+        let (peers, queues) = WorkerSet::channels(&package.manifest.workers);
+        let seed = WorkerSeed {
+            id: id.to_owned(),
+            display_name: package.manifest.display_name().to_owned(),
+            gate: gate.clone(),
+            devices: devices.clone(),
+            playback: playback.clone(),
+            quota: wasi.quota(),
+            data: storage.data_dir(id),
+            package: package_dir.clone(),
+            staging: storage.picked_dir(id),
+            world: None,
+            settings: (package.manifest.settings.clone(), storage.config_file(id)),
+            segments: Arc::clone(segments),
+            readable: readable.clone(),
+            keybinds: package
+                .manifest
+                .keybinds
+                .iter()
+                .map(|keybind| keybind.id.clone())
+                .collect(),
+        };
         let mut store = Store::new(
             &runtime.engine,
             ModState {
                 wasi,
+                segments: Arc::clone(segments),
+                readable,
+                worker: WorkerLink::of(MAIN_INSTANCE, &peers),
                 id: id.to_owned(),
                 keys,
                 settings,
@@ -419,7 +517,7 @@ impl LoadedMod {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(FUEL_PER_CALL)?;
+        Budgets::current(budgets).arm(&mut store)?;
         let instance = pre.instantiate(&mut store)?;
         let lifecycle = match interface_export(&instance, &mut store, "lifecycle") {
             Some(iface) => Some(LifecycleFuncs {
@@ -476,10 +574,31 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "on-payload")
             })
             .transpose()?;
+        let on_message = (!package.manifest.workers.is_empty())
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "worker-handler")
+                    .ok_or_else(|| wasmtime::format_err!("missing export worker-handler"))?;
+                typed_export(&instance, &mut store, &iface, "on-message")
+            })
+            .transpose()?;
+        let workers = (!queues.is_empty()).then(|| {
+            let env = WorkerEnv {
+                engine: &runtime.engine,
+                pre: &pre,
+                budgets,
+                seed: &seed,
+            };
+            WorkerSet::start(&env, &peers, queues)
+        });
         Ok(Self {
             package,
             storage: storage.clone(),
             store,
+            on_message,
+            peers,
+            workers,
+            budgets: Arc::clone(budgets),
+            _registered: registered,
             lifecycle,
             view,
             input,
@@ -508,6 +627,9 @@ impl LoadedMod {
     /// Mounts `/world` at the folder for `world`, or unmounts it.
     fn mount_world(&mut self, world: Option<&WorldKey>) {
         let dir = world.map(|key| self.storage.world_dir(self.id(), key));
+        if let Some(workers) = &self.workers {
+            workers.world_changed(dir.as_ref());
+        }
         let state = self.store.data_mut();
         state.mounts.world = dir;
         let mounted = state
@@ -532,9 +654,8 @@ impl LoadedMod {
         self.store.data_mut().reset_log_budget();
         self.store.data_mut().payloads.reset_call();
         let started = Instant::now();
-        let result = self
-            .store
-            .set_fuel(FUEL_PER_CALL)
+        let result = Budgets::current(&self.budgets)
+            .arm(&mut self.store)
             .and_then(|()| call(&mut self.store));
         self.timings.record(kind, started.elapsed());
         match result {
@@ -629,7 +750,40 @@ impl LoadedMod {
         });
     }
 
+    fn poll_workers(&mut self, event: Lifecycle) {
+        if let Some(failure) = self.workers.as_ref().and_then(WorkerSet::failure) {
+            self.disable(&failure);
+            return;
+        }
+        let Some(func) = self.on_message.filter(|_| event == Lifecycle::TickStart) else {
+            return;
+        };
+        for message in self.peers.take_inbox(WORKER_MESSAGES_PER_TICK) {
+            let delivered = self.call(CallKind::Worker, |store| {
+                func.call(store, (message.from, message.data))
+            });
+            if delivered.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn timings(&self) -> Vec<(CallKind, CallStats)> {
+        let mut all: Vec<(CallKind, CallStats)> = self.timings.iter().copied().collect();
+        for (kind, stats) in self.workers.iter().flat_map(WorkerSet::timings) {
+            match all.iter_mut().find(|(known, _)| *known == kind) {
+                Some((_, sum)) => sum.merge(&stats),
+                None => all.push((kind, stats)),
+            }
+        }
+        all
+    }
+
     fn notify(&mut self, event: Lifecycle) {
+        self.poll_workers(event);
+        if self.is_disabled() {
+            return;
+        }
         let Some(funcs) = &self.lifecycle else {
             return;
         };
@@ -674,6 +828,8 @@ impl Runtime {
         wasi::add_to_linker(&mut linker)?;
         imports::add_to_linker(&mut linker)?;
         payload::add_to_linker(&mut linker)?;
+        segments::add_to_linker(&mut linker)?;
+        workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
         Ok(linker)
     }
@@ -687,6 +843,8 @@ struct LoadEnv<'a> {
     grants: &'a Grants,
     devices: &'a SharedDevices,
     playback: &'a Playback,
+    budgets: &'a SharedBudgets,
+    segments: &'a Arc<Segments>,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -753,6 +911,9 @@ pub struct ModHost {
     playback: Playback,
     server_channels: HashSet<String>,
     refused: HashMap<String, String>,
+    budgets: SharedBudgets,
+    segments: Arc<Segments>,
+    ticks_since_flush: u32,
 }
 
 impl ModHost {
@@ -796,6 +957,9 @@ impl ModHost {
             playback: Playback::default(),
             server_channels: HashSet::new(),
             refused: HashMap::new(),
+            budgets: SharedBudgets::default(),
+            segments: Arc::default(),
+            ticks_since_flush: 0,
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -847,6 +1011,25 @@ impl ModHost {
             .source
             .as_ref()
             .map(|source| verify(source, trusted));
+    }
+
+    /// The mods `package` may reach the state of: the ones it requires and the
+    /// ones it suggests that are loaded inside the range.
+    fn readable_by(&self, package: &ModPackage) -> Readable {
+        let manifest = &package.manifest;
+        let required = manifest
+            .depends
+            .keys()
+            .filter(|id| id.as_str() != HOST_API_ID);
+        let suggested = manifest.suggests.iter().filter(|(id, range)| {
+            self.mods.iter().any(|loaded| {
+                loaded.id() == id.as_str() && range.matches(&loaded.package.manifest.version)
+            })
+        });
+        required
+            .chain(suggested.map(|(id, _)| id))
+            .cloned()
+            .collect()
     }
 
     /// The first required mod that has a wasm entry and is not loaded.
@@ -906,6 +1089,7 @@ impl ModHost {
                 continue;
             };
             let spare = package.clone();
+            let readable = self.readable_by(&package);
             let env = LoadEnv {
                 runtime,
                 storage,
@@ -913,8 +1097,10 @@ impl ModHost {
                 grants: &self.grants,
                 devices: &self.devices,
                 playback: &self.playback,
+                budgets: &self.budgets,
+                segments: &self.segments,
             };
-            match LoadedMod::load(&env, package) {
+            match LoadedMod::load(&env, package, readable) {
                 Ok(loaded) => {
                     self.mods.push(loaded);
                     started.insert(id);
@@ -1009,10 +1195,10 @@ impl ModHost {
     /// Every mod's calls by kind, since the host started or `reset_timings`.
     pub fn timings(&self) -> impl Iterator<Item = ModTiming<'_>> {
         self.mods.iter().flat_map(|loaded| {
-            loaded.timings.iter().map(|(kind, stats)| ModTiming {
+            loaded.timings().into_iter().map(|(kind, stats)| ModTiming {
                 mod_id: loaded.id(),
-                kind: *kind,
-                stats: *stats,
+                kind,
+                stats,
             })
         })
     }
@@ -1032,13 +1218,50 @@ impl ModHost {
     pub fn reset_timings(&mut self) {
         for loaded in &mut self.mods {
             loaded.timings.clear();
+            if let Some(workers) = &loaded.workers {
+                workers.clear_timings();
+            }
         }
     }
 
     fn engine() -> wasmtime::Result<Engine> {
         let mut config = Config::new();
-        config.consume_fuel(true).wasm_component_model(true);
-        Engine::new(&config)
+        config
+            .consume_fuel(true)
+            .epoch_interruption(true)
+            .wasm_component_model(true);
+        let engine = Engine::new(&config)?;
+        let weak = engine.weak();
+        std::thread::Builder::new()
+            .name("mod-epochs".to_owned())
+            .spawn(move || {
+                while let Some(engine) = weak.upgrade() {
+                    engine.increment_epoch();
+                    drop(engine);
+                    std::thread::sleep(EPOCH_TICK);
+                }
+            })?;
+        Ok(engine)
+    }
+
+    /// What each call into a mod may spend, from now on.
+    pub fn set_budgets(&self, budgets: Budgets) {
+        *self
+            .budgets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = budgets;
+    }
+
+    /// The bytes of a mod's state segment as the mods share it, or none when
+    /// the mod is not loaded or declares no such segment.
+    #[must_use]
+    pub fn state_snapshot(&self, mod_id: &str, segment: &str) -> Option<Vec<u8>> {
+        self.segments.peek(mod_id, segment)
+    }
+
+    /// Saves the persisted segments that changed since they were last saved.
+    pub fn flush_state(&self) {
+        self.segments.flush_all();
     }
 
     /// Whether some enabled mod declares `hook`; call sites guard on this so
@@ -1111,6 +1334,13 @@ impl ModHost {
     }
 
     fn notify_where(&mut self, event: Lifecycle, mut include: impl FnMut(&str) -> bool) {
+        if event == Lifecycle::TickEnd {
+            self.ticks_since_flush += 1;
+            if self.ticks_since_flush >= STATE_FLUSH_TICKS {
+                self.ticks_since_flush = 0;
+                self.segments.flush_all();
+            }
+        }
         each_in_chain(
             &mut self.mods,
             &self.lifecycle_chain,
@@ -1183,6 +1413,9 @@ impl ModHost {
             .find(|loaded| loaded.id() == mod_id)
             .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?;
         if loaded.store.data_mut().settings.set(setting, value)? {
+            if let Some(workers) = &loaded.workers {
+                workers.settings_changed();
+            }
             loaded.notify(Lifecycle::ConfigChanged);
         }
         Ok(())
@@ -1214,7 +1447,9 @@ impl ModHost {
         if !self.knows(mod_id) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such mod"));
         }
-        self.storage()?.clear_data(mod_id)
+        let storage = self.storage()?;
+        self.segments.clear(mod_id, &storage.state_file(mod_id))?;
+        storage.clear_data(mod_id)
     }
 
     /// Tells a mod and every loaded mod that requires it (directly or not) to
@@ -1918,6 +2153,29 @@ mod tests {
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, view());
+        assert!(!host.wants(Hook::BuildView));
+    }
+
+    #[test]
+    fn a_call_that_outlasts_the_wall_clock_budget_is_interrupted_with_fuel_to_spare() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm {
+            view: Some(SPIN),
+            ..Wasm::default()
+        };
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "spin", r#""build_view""#, &wasm)],
+        );
+        host.set_budgets(Budgets {
+            fuel: u64::MAX / 2,
+            wall_clock: Duration::from_millis(50),
+        });
+        let started = Instant::now();
+        let mut current = view();
+        host.build_view(&mut current);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(host.mods[0].is_disabled());
         assert!(!host.wants(Hook::BuildView));
     }
 
