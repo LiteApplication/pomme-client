@@ -464,7 +464,7 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `bridge`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, the `run` loop against a fake client, and `tests/reload.rs`, which reloads the counter and freecam examples.
 
@@ -505,6 +505,19 @@ block draws with the defaults of the block file, and its chunk is remeshed when 
 differs. A block with a cache and no handler fails the load; a cache without the hook is
 a build error. The cache only changes how the block is drawn: collision, light and
 interaction read the block's own state. Limits: 8 fields, 4096 combinations per block.
+
+## Bridges
+
+A mod with `"bridge": true` may bind the blocks of other mods to the state ids a server gave
+them. A bridge speaks its loader's protocol through custom payloads (declare the channels
+under `server`) and calls `registry::bind_block(block, first_state, &[("axis", &["x", "y", "z"])])`
+for each block it learns, with the server's property layout. The client compares that layout
+with the mod's `blocks/<id>.json`: when the names, values or order differ, the mod's block is
+refused for the connection and the Mods screen names the mod and the block. A block no mod
+declares is ignored, and a block that is never bound stays unavailable. Bindings are
+dropped when the connection ends. Content mods list the bridge under `depends`.
+`examples/bridge` is a bridge for a test server that sends `bridge:sync` lines; Fabric and
+NeoForge bridges need their registry sync packet formats, see the technical reference.
 
 ## Not yet
 

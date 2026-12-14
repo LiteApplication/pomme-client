@@ -186,6 +186,7 @@ fn leave_world(
     core.mods.set_server(None);
     core.forget_companion_check();
     mod_host::end_connection(&mut core.input, &mut core.mods);
+    core.block_definitions.clear_block_bindings();
     core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;

@@ -62,7 +62,20 @@ fn copy_dir(from: &Path, to: &Path) {
 /// Puts a built example, with its manifest and assets, in a fresh profile and
 /// loads it.
 pub fn install(example: &str, wasm: &Path) -> Installed {
+    install_all(&[(example, wasm)])
+}
+
+/// Puts several built examples in one fresh profile and loads them together.
+pub fn install_all(examples: &[(&str, &Path)]) -> Installed {
     let dir = TempDir::new().expect("temp dir");
+    for (example, wasm) in examples {
+        put(&dir, example, wasm);
+    }
+    let host = load(&dir);
+    Installed { dir, host }
+}
+
+fn put(dir: &TempDir, example: &str, wasm: &Path) {
     let package = dir.path().join("mods").join(example);
     fs::create_dir_all(&package).expect("package dir");
     fs::copy(wasm, package.join("mod.wasm")).expect("copy wasm");
@@ -71,14 +84,10 @@ pub fn install(example: &str, wasm: &Path) -> Installed {
         package.join("pomme.mod.json"),
     )
     .expect("copy manifest");
-    let assets = Path::new(EXAMPLES).join(example).join("assets");
-    if assets.is_dir() {
-        copy_dir(&assets, &package.join("assets"));
+    for folder in ["assets", "blocks"] {
+        let source = Path::new(EXAMPLES).join(example).join(folder);
+        if source.is_dir() {
+            copy_dir(&source, &package.join(folder));
+        }
     }
-    let blocks = Path::new(EXAMPLES).join(example).join("blocks");
-    if blocks.is_dir() {
-        copy_dir(&blocks, &package.join("blocks"));
-    }
-    let host = load(&dir);
-    Installed { dir, host }
 }
