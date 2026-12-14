@@ -1,0 +1,5 @@
+error: the manifest declares no worker audio, add it to "workers"
+ --> tests/ui/worker_undeclared.rs:6:10
+  |
+6 | #[worker(audio, manifest = "worker_undeclared.json")]
+  |          ^^^^^

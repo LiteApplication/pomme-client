@@ -10,6 +10,8 @@ pub enum CallKind {
     Lifecycle(Lifecycle),
     /// A custom payload from the server.
     Payload,
+    /// A message between the instances of a mod.
+    Worker,
 }
 
 /// The calls of one kind, as the mod list reports their cost.

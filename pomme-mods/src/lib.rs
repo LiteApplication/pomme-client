@@ -25,6 +25,8 @@ mod manifest;
 mod order;
 #[cfg(feature = "host")]
 mod payload;
+#[cfg(feature = "host")]
+mod segments;
 mod settings;
 mod signature;
 mod state;
@@ -35,6 +37,8 @@ mod timing;
 mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
+#[cfg(feature = "host")]
+mod workers;
 
 pub use consent::{ConsentPrompt, ConsentRequest, Severity, prompt as consent_prompt};
 #[cfg(feature = "host")]
@@ -57,8 +61,8 @@ pub use gate::ServerEndpoint;
 pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};
 #[cfg(feature = "host")]
 pub use host::{
-    Access, CapabilityStatus, GrantError, InactiveEntry, Lifecycle, ModEntry, ModHost, ModInput,
-    ModView, TrustError,
+    Access, Budgets, CapabilityStatus, GrantError, InactiveEntry, Lifecycle, ModEntry, ModHost,
+    ModInput, ModView, TrustError,
 };
 #[cfg(feature = "host")]
 pub use imports::KeyState;

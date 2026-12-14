@@ -1,0 +1,5 @@
+error: a state field is a bool, an integer, f32, f64 or Vec<u8>
+ --> tests/ui/state_field_type.rs:8:8
+  |
+8 |     x: String,
+  |        ^^^^^^
