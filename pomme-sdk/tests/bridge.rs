@@ -5,7 +5,7 @@ use pomme_mods::BlockBinding;
 
 mod common;
 
-use common::{Installed, build, install_all};
+use common::{Installed, build, install, load, put};
 
 const SYNC: &str = "bridge:sync";
 
@@ -13,20 +13,18 @@ fn built(example: &'static str, cell: &'static OnceLock<PathBuf>) -> &'static Pa
     cell.get_or_init(|| build(example, ""))
 }
 
-fn wasm() -> [(&'static str, &'static Path); 2] {
+fn wasm() -> (&'static Path, &'static Path) {
     static BRIDGE: OnceLock<PathBuf> = OnceLock::new();
     static PIPES: OnceLock<PathBuf> = OnceLock::new();
-    [
-        ("bridge", built("bridge", &BRIDGE)),
-        ("pipes", built("pipes", &PIPES)),
-    ]
+    (built("bridge", &BRIDGE), built("pipes", &PIPES))
 }
 
 fn synced(lines: &str) -> (Vec<BlockBinding>, Vec<(String, String)>) {
-    let Installed {
-        dir: _dir,
-        mut host,
-    } = install_all(&wasm());
+    let (bridge, pipes) = wasm();
+    let Installed { dir, host } = install("bridge", bridge);
+    drop(host);
+    put(&dir, "pipes", pipes);
+    let mut host = load(&dir);
     host.connection_started();
     host.server_registered([SYNC.to_owned()]);
     host.receive_payload(SYNC, lines.as_bytes());
