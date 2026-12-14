@@ -1,0 +1,8 @@
+{
+  "variants": {
+    "lit=false,shape=flat": { "model": "minecraft:block/stone" },
+    "lit=true,shape=flat": { "model": "minecraft:block/gold_block" },
+    "lit=false,shape=tall": { "model": "minecraft:block/dirt" },
+    "lit=true,shape=tall": { "model": "minecraft:block/diamond_block" }
+  }
+}

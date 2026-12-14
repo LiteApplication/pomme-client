@@ -104,6 +104,19 @@ impl CacheType {
         }
     }
 
+    fn index_of_text(&self, text: &str) -> Option<u32> {
+        let index = match self {
+            Self::Bool => match text {
+                "true" => 1,
+                "false" => 0,
+                _ => return None,
+            },
+            Self::U8 { .. } | Self::U16 { .. } => text.parse().ok()?,
+            Self::Enum(values) => values.iter().position(|value| value == text)? as u32,
+        };
+        (index < self.cardinality()).then_some(index)
+    }
+
     fn text(&self, index: u32) -> String {
         match self {
             Self::Bool => (index == 1).to_string(),
@@ -204,6 +217,34 @@ impl BlockCache {
                 })?;
                 Ok(combo * field.ty.cardinality() + index)
             })
+    }
+
+    /// The combination that has the given fields at the given values, written
+    /// the way `properties` writes them, and every other field at its default.
+    pub fn combination_of<'a>(
+        &self,
+        texts: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<u32, String> {
+        let mut indices: Vec<u32> = self.fields.iter().map(|field| field.default).collect();
+        for (name, text) in texts {
+            let (slot, field) = self
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == name)
+                .ok_or_else(|| format!("no cached value {name:?}"))?;
+            indices[slot] = field
+                .ty
+                .index_of_text(text)
+                .ok_or_else(|| format!("{text:?} is not a {} for {name:?}", field.ty.label()))?;
+        }
+        Ok(self
+            .fields
+            .iter()
+            .zip(indices)
+            .fold(0, |combo, (field, index)| {
+                combo * field.ty.cardinality() + index
+            }))
     }
 
     /// Each field's name and value as text, the way a blockstate file matches
@@ -324,8 +365,6 @@ pub enum BlockError {
     UnknownShapeState { property: String, value: String },
     #[error("a shape needs a collision or an outline")]
     EmptyShape,
-    #[error("the block has a cache but the mod does not declare the block_cache hook")]
-    CacheWithoutHook,
     #[error("{0} is larger than {MAX_BLOCK_FILE_BYTES} bytes")]
     TooLarge(String),
     #[error("more than {MAX_BLOCKS} blocks")]
@@ -752,21 +791,6 @@ impl BlockSet {
         set
     }
 
-    /// Drops the blocks that need the mod's `block_cache` handler when the
-    /// mod does not declare the hook.
-    pub fn require_cache_hook(&mut self, declared: bool) {
-        if declared {
-            return;
-        }
-        let (cached, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut self.blocks)
-            .into_iter()
-            .partition(|block| block.cache.is_some());
-        self.blocks = plain;
-        for block in cached {
-            self.problem(&format!("{}.json", block.id), BlockError::CacheWithoutHook);
-        }
-    }
-
     fn problem(&mut self, file: &str, error: BlockError) {
         self.problems.push(BlockProblem {
             file: file.to_owned(),
@@ -925,6 +949,29 @@ mod tests {
     }
 
     #[test]
+    fn a_combination_is_found_from_the_text_of_its_values() {
+        let cache = parse(PIPE).unwrap().cache.unwrap();
+        let combination = cache
+            .combination_of([("connected", "12"), ("powered", "true")])
+            .unwrap();
+        assert_eq!(
+            cache.encode(&[
+                CacheValue::Number(12),
+                CacheValue::Flag(true),
+                CacheValue::Choice("glow".to_owned()),
+            ]),
+            Ok(combination)
+        );
+        assert_eq!(cache.combination_of([]), Ok(cache.default_combination()));
+        assert!(cache.combination_of([("connected", "64")]).is_err());
+        assert!(
+            cache
+                .combination_of([("mode", "plain"), ("nope", "1")])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn cache_values_that_do_not_fit_the_declaration_are_refused() {
         let cache = parse(PIPE).unwrap().cache.unwrap();
         let wrong = cache.encode(&[CacheValue::Number(1)]);
@@ -1029,24 +1076,6 @@ mod tests {
         ));
         assert_eq!(bad(r#""shapes":[{"when":{}}]"#), BlockError::EmptyShape);
         assert!(matches!(bad(r#""tint":"purple""#), BlockError::Json(_)));
-    }
-
-    #[test]
-    fn a_cached_block_needs_the_block_cache_hook() {
-        let files = || {
-            [
-                ("pipe.json", Ok(PIPE.to_owned())),
-                ("plain.json", Ok(r#"{"id":"plain"}"#.to_owned())),
-            ]
-        };
-        let mut declared = BlockSet::from_files(files());
-        declared.require_cache_hook(true);
-        assert_eq!(declared.blocks.len(), 2);
-        let mut missing = BlockSet::from_files(files());
-        missing.require_cache_hook(false);
-        let ids: Vec<_> = missing.blocks.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["plain"]);
-        assert_eq!(missing.problems[0].file, "pipe.json");
     }
 
     #[test]

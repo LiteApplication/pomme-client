@@ -240,8 +240,21 @@ fn compute(
             tracing::warn!("Block {name} at {pos:?} failed to compute its cache: {message}");
             default
         }
-        None => default,
+        None => return,
     };
+    store(game, remesh, pos, combination, default);
+}
+
+/// Keeps the combination at `pos` unless it is the default, which a position
+/// without an entry already has, and marks the sections it draws in for a
+/// remesh when that changed what is stored.
+pub(crate) fn store(
+    game: &mut GameState,
+    remesh: &mut Vec<(ChunkPos, i32)>,
+    pos: BlockPos,
+    combination: u32,
+    default: u32,
+) {
     let stored = (combination != default).then_some(combination);
     if game
         .chunk_store

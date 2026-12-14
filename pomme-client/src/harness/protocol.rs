@@ -118,6 +118,9 @@ pub struct ModBlock {
     pub at: [i32; 3],
     #[serde(default)]
     pub properties: std::collections::BTreeMap<String, String>,
+    /// Cached values to give the block as if its mod had computed them.
+    #[serde(default)]
+    pub cache: std::collections::BTreeMap<String, String>,
 }
 
 /// Chunk arenas of `vertices` each, at most `max` of them.

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "pipes",
+  "version": "1.0.0",
+  "name": "Pipes",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["block_cache"]
+}
