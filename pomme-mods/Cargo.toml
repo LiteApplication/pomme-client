@@ -11,7 +11,11 @@ semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["runtime", "cranelift", "component-model"] }
 zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+wat = "1.264.0"
+wit-parser = "=0.263.0"

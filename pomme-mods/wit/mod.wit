@@ -1,0 +1,47 @@
+package pomme:mod@0.1.0;
+
+interface lifecycle {
+    register: func();
+    unload: func();
+    tick-start: func();
+    tick-end: func();
+    join: func();
+    disconnect: func();
+    resources-reloaded: func();
+    config-changed: func();
+}
+
+interface view {
+    record render-view {
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        fov: f32,
+    }
+
+    build-view: func(view: render-view) -> render-view;
+}
+
+interface input {
+    record input-frame {
+        forward: bool,
+        backward: bool,
+        left: bool,
+        right: bool,
+        jump: bool,
+        sneak: bool,
+        sprint: bool,
+        look-yaw: f32,
+        look-pitch: f32,
+    }
+
+    filter-input: func(frame: input-frame) -> input-frame;
+}
+
+world mod-world {
+    export lifecycle;
+    export view;
+    export input;
+}

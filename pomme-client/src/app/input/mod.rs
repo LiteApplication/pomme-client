@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use gilrs::ff::{BaseEffect, Effect, EffectBuilder, Repeat, Replay};
 use gilrs::{Button, GamepadId, Gilrs};
+use pomme_mods::{Hook, ModHost, ModInput};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, Touch};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
@@ -188,6 +189,42 @@ impl InputFrame {
     /// Adds this frame's look, in the units `Entity.turn` adds.
     pub fn set_look(&mut self, look: LookDelta) {
         self.look = look;
+    }
+
+    pub fn to_mod(self) -> ModInput {
+        let m = &self.movement;
+        ModInput {
+            forward: m.forward,
+            backward: m.backward,
+            left: m.left,
+            right: m.right,
+            jump: m.jump,
+            sneak: m.shift,
+            sprint: m.sprint,
+            look_yaw: self.look.y_rot_deg,
+            look_pitch: self.look.x_rot_deg,
+        }
+    }
+
+    pub fn filter(&mut self, mods: &mut ModHost) {
+        if mods.wants(Hook::FilterInput) {
+            let mut input = self.to_mod();
+            mods.filter_input(&mut input);
+            self.apply_mod(input);
+        }
+    }
+
+    pub fn apply_mod(&mut self, input: ModInput) {
+        self.movement = PlayerInputState {
+            forward: input.forward,
+            backward: input.backward,
+            left: input.left,
+            right: input.right,
+            jump: input.jump,
+            shift: input.sneak,
+            sprint: input.sprint,
+        };
+        self.look = LookDelta::new(input.look_yaw, input.look_pitch);
     }
 
     /// Takes the frame's look for whoever turns by it, once. A host filter
@@ -1722,6 +1759,20 @@ mod binding_capture_tests {
             InputFrame::from_input(&input).movement().sprint,
             input.action_held(Action::Sprint)
         );
+    }
+
+    #[test]
+    fn a_frame_round_trips_through_the_mod_form() {
+        let mut frame = InputFrame::from_input(&input_with(KeyCode::KeyW));
+        frame.set_look(LookDelta::new(3.0, -1.0));
+        let mut swallowed = frame.to_mod();
+        assert!(swallowed.forward);
+        assert_eq!((swallowed.look_yaw, swallowed.look_pitch), (3.0, -1.0));
+        swallowed.forward = false;
+        swallowed.look_yaw = 0.0;
+        frame.apply_mod(swallowed);
+        assert!(!frame.movement().forward);
+        assert_eq!(frame.take_look(), LookDelta::new(0.0, -1.0));
     }
 
     #[test]

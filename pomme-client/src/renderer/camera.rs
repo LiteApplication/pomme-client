@@ -1,5 +1,6 @@
 use glam::camera::rh::{proj, view};
 use glam::{DVec3, FloatExt, Mat4, Vec2, Vec3};
+use pomme_mods::ModView;
 
 use crate::app::input::{InputState, LookDelta};
 use crate::entity::HURT_DURATION;
@@ -730,6 +731,23 @@ pub struct RenderView {
 }
 
 impl RenderView {
+    pub fn to_mod(self) -> ModView {
+        ModView {
+            x: self.position.x,
+            y: self.position.y,
+            z: self.position.z,
+            yaw: self.look_dir.y_rot_deg(),
+            pitch: self.look_dir.x_rot_deg(),
+            fov: self.base_fov_degrees,
+        }
+    }
+
+    pub fn apply_mod(&mut self, view: ModView) {
+        self.position = Position::new(view.x, view.y, view.z);
+        self.look_dir = LookDirection::new(view.yaw, view.pitch);
+        self.base_fov_degrees = view.fov;
+    }
+
     /// Snapshots the frame the camera currently describes.
     pub fn from_camera(camera: &Camera) -> Self {
         Self {
