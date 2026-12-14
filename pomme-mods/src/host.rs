@@ -15,8 +15,10 @@ use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Hook, KeybindDecl, Manifest};
 use crate::order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, Resolution, resolve};
 use crate::settings::{ModSettings, SettingError, SettingValue};
+use crate::signature::{Verification, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
+use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
 use crate::wasi::{self, ModWasi};
 
 const PACKAGE: &str = "pomme:mods";
@@ -261,6 +263,7 @@ struct LoadedMod {
     events: Option<TypedFunc<(ModEvent,), ()>>,
     disabled: Option<String>,
     timings: Timings,
+    verification: Verification,
 }
 
 /// One loaded mod as the future mod list shows it.
@@ -270,6 +273,8 @@ pub struct ModEntry<'a> {
     /// Why the mod stopped running this session; `None` while it runs.
     pub disabled: Option<&'a str>,
     pub settings: &'a ModSettings,
+    /// What the package's `signature.json` showed at load. It grants nothing.
+    pub verification: &'a Verification,
 }
 
 impl LoadedMod {
@@ -278,7 +283,21 @@ impl LoadedMod {
         linker: &Linker<ModState>,
         package: ModPackage,
         storage: &ModStorage,
+        trusted: &TrustedKeys,
     ) -> wasmtime::Result<Self> {
+        let verification = verify(&package.source, trusted);
+        match &verification {
+            Verification::Unsigned => {
+                tracing::warn!("Mod {} is unsigned", package.manifest.id);
+            }
+            Verification::Invalid(reason) => {
+                tracing::warn!(
+                    "Mod {} has an invalid signature: {reason}",
+                    package.manifest.id
+                );
+            }
+            Verification::Untrusted { .. } | Verification::Trusted { .. } => {}
+        }
         let component = Component::new(engine, package.read_wasm()?)?;
         let pre = linker.instantiate_pre(&component)?;
         let id = package.manifest.id.as_str();
@@ -355,6 +374,7 @@ impl LoadedMod {
             events,
             disabled: None,
             timings: Timings::default(),
+            verification,
         })
     }
 
@@ -544,6 +564,13 @@ impl ModHost {
             tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
             return Self::default();
         }
+        let trusted = TrustedKeys::load(&storage.config_dir).unwrap_or_else(|error| {
+            tracing::warn!(
+                "Ignoring {}: {error}",
+                storage.config_dir.join(TRUSTED_KEYS_FILE).display()
+            );
+            TrustedKeys::default()
+        });
         let mut mods: Vec<LoadedMod> = Vec::new();
         let mut unavailable = HashSet::new();
         for package in packages {
@@ -555,7 +582,7 @@ impl ModHost {
                 .find(|dependency| unavailable.contains(*dependency))
             {
                 Some(dependency) => Err(format!("requires {dependency:?}, which failed to load")),
-                None => LoadedMod::load(&engine, &linker, package, storage)
+                None => LoadedMod::load(&engine, &linker, package, storage, &trusted)
                     .map_err(|error| error.to_string()),
             };
             match loaded {
@@ -735,6 +762,7 @@ impl ModHost {
             source: &loaded.package.source,
             disabled: loaded.disabled.as_deref(),
             settings: &loaded.store.data().settings,
+            verification: &loaded.verification,
         })
     }
 
@@ -868,8 +896,10 @@ mod tests {
 
     use super::*;
     use crate::discovery::ModSource;
+    use crate::keys::SecretKey;
     use crate::manifest::Manifest;
     use crate::order::ORDER_FILE;
+    use crate::signature::{InvalidSignature, SIGNATURE_FILE, sign_package};
     use crate::storage::DEFAULT_QUOTA_BYTES;
 
     const SET_VIEW: &str = r#"
@@ -1249,6 +1279,72 @@ mod tests {
         let entry = host.entries().next().unwrap();
         assert_eq!(entry.disabled, Some("failed to register: boom"));
         assert!(!host.wants(Hook::BuildView));
+    }
+
+    fn sign_in_place(package: &ModPackage, seed: &str) -> String {
+        let key = SecretKey::from_hex(seed).unwrap();
+        let ModSource::Folder(root) = &package.source else {
+            unreachable!()
+        };
+        std::fs::write(
+            root.join(SIGNATURE_FILE),
+            sign_package(&package.source, &key).unwrap(),
+        )
+        .unwrap();
+        key.public().id()
+    }
+
+    #[test]
+    fn entries_show_the_signature_state_and_never_block_loading() {
+        const TRUSTED_SEED: &str =
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        const OTHER_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm::default();
+        let mods: Vec<ModPackage> = ["aaa", "bbb", "ccc", "ddd"]
+            .iter()
+            .map(|id| package(dir.path(), id, "", &wasm))
+            .collect();
+        let trusted_id = sign_in_place(&mods[0], TRUSTED_SEED);
+        let untrusted_id = sign_in_place(&mods[1], OTHER_SEED);
+        sign_in_place(&mods[3], TRUSTED_SEED);
+        let ModSource::Folder(tampered) = &mods[3].source else {
+            unreachable!()
+        };
+        std::fs::write(tampered.join("extra.txt"), "x").unwrap();
+        let public = SecretKey::from_hex(TRUSTED_SEED).unwrap().public();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config").join(TRUSTED_KEYS_FILE),
+            format!(
+                r#"{{"keys":{{"{trusted_id}":{{"publicKey":"{}","label":"Me"}}}}}}"#,
+                public.to_hex()
+            ),
+        )
+        .unwrap();
+
+        let host = new_host(dir.path(), mods);
+        let states: Vec<_> = host
+            .entries()
+            .map(|entry| {
+                assert_eq!(entry.disabled, None);
+                entry.verification.clone()
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                Verification::Trusted {
+                    key_id: trusted_id,
+                    label: Some("Me".to_owned())
+                },
+                Verification::Untrusted {
+                    key_id: untrusted_id
+                },
+                Verification::Unsigned,
+                Verification::Invalid(InvalidSignature::ExtraFile("extra.txt".to_owned())),
+            ]
+        );
     }
 
     const FS_REGISTER_RESULT: u32 = 65000;
