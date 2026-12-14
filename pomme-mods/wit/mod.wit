@@ -281,11 +281,92 @@ interface tooltip {
     item-tooltip: func(stack: item-stack, advanced: bool) -> list<line>;
 }
 
+interface capability {
+    enum error {
+        denied,
+        unavailable,
+        invalid,
+        limit,
+    }
+}
+
+interface network {
+    use capability.{error};
+
+    server-addresses: func() -> result<list<string>, error>;
+}
+
+interface audio-playback {
+    use capability.{error};
+
+    open: func(sample-rate: u32) -> result<u32, error>;
+    set-position: func(source: u32, x: f64, y: f64, z: f64) -> result<_, error>;
+    push: func(source: u32, samples: list<s16>) -> result<_, error>;
+    close: func(source: u32);
+}
+
+interface audio-capture {
+    use capability.{error};
+
+    record format {
+        sample-rate: u32,
+        channels: u32,
+    }
+
+    start: func() -> result<format, error>;
+    read: func(max-samples: u32) -> result<list<s16>, error>;
+    stop: func();
+}
+
+interface video-capture {
+    use capability.{error};
+
+    record format {
+        width: u32,
+        height: u32,
+        fps: u32,
+    }
+
+    record frame {
+        width: u32,
+        height: u32,
+        rgba: list<u8>,
+    }
+
+    start: func() -> result<format, error>;
+    read: func() -> result<option<frame>, error>;
+    stop: func();
+}
+
+interface files-pick {
+    use capability.{error};
+
+    enum kind {
+        file,
+        folder,
+    }
+
+    variant status {
+        idle,
+        waiting,
+        cancelled,
+        picked(string),
+    }
+
+    request: func(kind: kind) -> result<_, error>;
+    poll: func() -> status;
+}
+
 world mod-world {
     import log;
     import keybinds;
     import settings;
     import player;
+    import network;
+    import audio-playback;
+    import audio-capture;
+    import video-capture;
+    import files-pick;
     export lifecycle;
     export events;
     export view;

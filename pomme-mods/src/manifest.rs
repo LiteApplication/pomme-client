@@ -120,6 +120,45 @@ pub enum Capability {
     FilesPick,
 }
 
+impl Capability {
+    pub const ALL: [Self; 6] = [
+        Self::AudioCapture,
+        Self::VideoCapture,
+        Self::AudioPlayback,
+        Self::NetworkServer,
+        Self::NetworkHost,
+        Self::FilesPick,
+    ];
+
+    /// The name a manifest and `mod-grants.json` use.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AudioCapture => "audio.capture",
+            Self::VideoCapture => "video.capture",
+            Self::AudioPlayback => "audio.playback",
+            Self::NetworkServer => "network.server",
+            Self::NetworkHost => "network.host",
+            Self::FilesPick => "files.pick",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|capability| capability.name() == name)
+    }
+
+    /// Whether the player is asked before the mod first gets it. Playback and
+    /// the file picker need no prompt: the game's volume applies, and the
+    /// system dialog is the player's choice.
+    #[must_use]
+    pub const fn asks_consent(self) -> bool {
+        !matches!(self, Self::AudioPlayback | Self::FilesPick)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionRange(VersionReq);
 

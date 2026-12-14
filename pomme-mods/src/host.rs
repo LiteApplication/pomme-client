@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 use std::{fs, io};
 
@@ -11,14 +11,19 @@ use wasmtime::component::{
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
+use crate::capabilities::{self, ModCaps, PickPoll};
+use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
+use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
 use crate::disabled::{DISABLED_FILE, DisabledMods};
 use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
     HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
+use crate::gate::{Grants, ServerEndpoint};
+use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
 use crate::imports::{self, KeyState, ModKeys};
-use crate::manifest::{Hook, KeybindDecl, Manifest};
+use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
     HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
@@ -27,7 +32,11 @@ use crate::signature::{Verification, signer, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
-use crate::wasi::{self, ModWasi};
+use crate::wasi::{self, ModWasi, Mounts};
+
+mod grants;
+
+pub use grants::{Access, CapabilityStatus, GrantError};
 
 const PACKAGE: &str = "pomme:mods";
 const API_VERSION: &str = "0.2.0";
@@ -252,6 +261,44 @@ pub(crate) struct ModState {
     pub(crate) settings: ModSettings,
     pub(crate) log_lines_left: u32,
     pub(crate) player: Option<PlayerView>,
+    pub(crate) caps: ModCaps,
+    pub(crate) mounts: Mounts,
+}
+
+impl ModState {
+    /// Builds the WASI context again from `mounts`, after one changed.
+    pub(crate) fn remount(&mut self) -> wasmtime::Result<()> {
+        self.wasi.set_ctx(self.mounts.build()?);
+        Ok(())
+    }
+
+    /// Copies what the player picked into `/picked`, once the dialog answered.
+    pub(crate) fn poll_pick(&mut self) -> PickPoll {
+        let path = match self.caps.poll_pick() {
+            PickPoll::Picked(path) => path,
+            other => return other,
+        };
+        match self.mounts.pick(&path) {
+            Ok(opened) => PickPoll::Picked(opened.into()),
+            Err(error) => {
+                tracing::warn!(
+                    "Mod {} could not mount {}: {error}",
+                    self.id,
+                    path.display()
+                );
+                PickPoll::Cancelled
+            }
+        }
+    }
+
+    /// Takes back what a capability gave the mod: its streams and sources, and
+    /// what it picked.
+    pub(crate) fn release(&mut self, capability: Capability) {
+        self.caps.release(capability);
+        if capability == Capability::FilesPick {
+            self.mounts.unpick_all();
+        }
+    }
 }
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
@@ -265,7 +312,6 @@ struct LifecycleFuncs {
 struct LoadedMod {
     package: ModPackage,
     storage: ModStorage,
-    package_dir: PathBuf,
     store: Store<ModState>,
     lifecycle: Option<LifecycleFuncs>,
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
@@ -290,13 +336,15 @@ pub struct ModEntry<'a> {
 }
 
 impl LoadedMod {
-    fn load(
-        engine: &Engine,
-        linker: &Linker<ModState>,
-        package: ModPackage,
-        storage: &ModStorage,
-        trusted: &TrustedKeys,
-    ) -> wasmtime::Result<Self> {
+    fn load(env: &LoadEnv<'_>, package: ModPackage) -> wasmtime::Result<Self> {
+        let LoadEnv {
+            runtime,
+            storage,
+            trusted,
+            grants,
+            devices,
+            playback,
+        } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
             Verification::Unsigned => {
@@ -310,16 +358,31 @@ impl LoadedMod {
             }
             Verification::Untrusted { .. } | Verification::Trusted { .. } => {}
         }
-        let component = Component::new(engine, package.read_wasm()?)?;
-        let pre = linker.instantiate_pre(&component)?;
         let id = package.manifest.id.as_str();
+        let declared = &package.manifest.capabilities;
+        grants.retain_declared(id, declared)?;
+        let gate = grants.gate(
+            id,
+            verification.key_id(),
+            declared,
+            matches!(verification, Verification::Invalid(_)),
+        );
+        let component = Component::new(&runtime.engine, package.read_wasm()?)?;
+        let pre = runtime.linker(declared)?.instantiate_pre(&component)?;
         let data = storage.data_dir(id);
         fs::create_dir_all(&data)?;
         let package_dir = storage.package_dir(&package)?;
-        let wasi = ModWasi::new(
-            wasi::build_ctx(id, &data, &package_dir, None)?,
-            Quota::new(data, storage.quota_bytes),
-        );
+        let mounts = Mounts {
+            id: id.to_owned(),
+            data: data.clone(),
+            package: package_dir.clone(),
+            world: None,
+            picks: 0,
+            staging: storage.picked_dir(id),
+            gate: gate.clone(),
+        };
+        let _ = fs::remove_dir_all(&mounts.staging);
+        let wasi = ModWasi::new(mounts.build()?, Quota::new(data, storage.quota_bytes));
         let settings = ModSettings::load(&package.manifest.settings, storage.config_file(id));
         for problem in settings.problems() {
             tracing::warn!("Mod {id}: {problem}");
@@ -329,7 +392,7 @@ impl LoadedMod {
             keys.declare(&keybind.id);
         }
         let mut store = Store::new(
-            engine,
+            &runtime.engine,
             ModState {
                 wasi,
                 id: id.to_owned(),
@@ -337,6 +400,14 @@ impl LoadedMod {
                 settings,
                 log_lines_left: 0,
                 player: None,
+                caps: ModCaps::new(
+                    gate,
+                    devices.clone(),
+                    playback.clone(),
+                    id,
+                    package.manifest.display_name(),
+                ),
+                mounts,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -393,7 +464,6 @@ impl LoadedMod {
         Ok(Self {
             package,
             storage: storage.clone(),
-            package_dir,
             store,
             lifecycle,
             view,
@@ -421,22 +491,18 @@ impl LoadedMod {
 
     /// Mounts `/world` at the folder for `world`, or unmounts it.
     fn mount_world(&mut self, world: Option<&WorldKey>) {
-        let id = self.id();
-        let dir = world.map(|key| self.storage.world_dir(id, key));
-        let mounted = (|| {
-            if let Some(dir) = &dir {
-                fs::create_dir_all(dir)?;
-            }
-            wasi::build_ctx(
-                id,
-                &self.storage.data_dir(id),
-                &self.package_dir,
-                dir.as_deref(),
-            )
-        })();
-        match mounted {
-            Ok(ctx) => self.store.data_mut().wasi.set_ctx(ctx),
-            Err(error) => tracing::warn!("Mod {id} could not mount its world folder: {error}"),
+        let dir = world.map(|key| self.storage.world_dir(self.id(), key));
+        let state = self.store.data_mut();
+        state.mounts.world = dir;
+        let mounted = state
+            .mounts
+            .world
+            .as_ref()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(wasmtime::Error::from)
+            .and_then(|()| state.remount());
+        if let Err(error) = mounted {
+            tracing::warn!("Mod {} could not mount its world folder: {error}", state.id);
         }
     }
 
@@ -572,7 +638,28 @@ fn each_in_chain(
 
 struct Runtime {
     engine: Engine,
-    linker: Linker<ModState>,
+}
+
+impl Runtime {
+    /// The imports a mod may use: the base ones, and the interfaces of the
+    /// capabilities its manifest declares.
+    fn linker(&self, declared: &[Capability]) -> wasmtime::Result<Linker<ModState>> {
+        let mut linker = Linker::<ModState>::new(&self.engine);
+        wasi::add_to_linker(&mut linker)?;
+        imports::add_to_linker(&mut linker)?;
+        capabilities::add_to_linker(&mut linker, declared)?;
+        Ok(linker)
+    }
+}
+
+/// What every mod load shares.
+struct LoadEnv<'a> {
+    runtime: &'a Runtime,
+    storage: &'a ModStorage,
+    trusted: &'a TrustedKeys,
+    grants: &'a Grants,
+    devices: &'a SharedDevices,
+    playback: &'a Playback,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -632,6 +719,9 @@ pub struct ModHost {
     chains: HashMap<Hook, Vec<usize>>,
     lifecycle_chain: Vec<usize>,
     world: Option<WorldKey>,
+    grants: Grants,
+    devices: SharedDevices,
+    playback: Playback,
 }
 
 impl ModHost {
@@ -667,6 +757,12 @@ impl ModHost {
             chains: HashMap::new(),
             lifecycle_chain: Vec::new(),
             world: None,
+            grants: Grants::new(
+                read_config(storage, GRANTS_FILE, GrantStore::load),
+                Some(storage.config_dir.clone()),
+            ),
+            devices: SharedDevices::default(),
+            playback: Playback::default(),
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -703,14 +799,14 @@ impl ModHost {
                 tracing::warn!("Mods are disabled, the wasm runtime failed to start: {error}");
             })
             .ok()?;
-        let mut linker = Linker::<ModState>::new(&engine);
-        wasi::add_to_linker(&mut linker)
-            .and(imports::add_to_linker(&mut linker))
+        let runtime = Runtime { engine };
+        runtime
+            .linker(&Capability::ALL)
             .inspect_err(|error| {
                 tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
             })
             .ok()?;
-        Some(Runtime { engine, linker })
+        Some(runtime)
     }
 
     fn verify_failure(trusted: &TrustedKeys, failure: &mut LoadFailure) {
@@ -771,13 +867,15 @@ impl ModHost {
                 continue;
             };
             let spare = package.clone();
-            match LoadedMod::load(
-                &runtime.engine,
-                &runtime.linker,
-                package,
+            let env = LoadEnv {
+                runtime,
                 storage,
-                &self.trusted,
-            ) {
+                trusted: &self.trusted,
+                grants: &self.grants,
+                devices: &self.devices,
+                playback: &self.playback,
+            };
+            match LoadedMod::load(&env, package) {
                 Ok(loaded) => {
                     self.mods.push(loaded);
                     started.insert(id);
@@ -1115,6 +1213,8 @@ impl ModHost {
             .into_iter()
             .partition(|loaded| gone.contains(loaded.id()));
         self.mods = kept;
+        self.grants
+            .forget_pending(|request| gone.contains(&request.mod_id));
         self.inactive
             .extend(stopped.into_iter().map(|loaded| InactiveMod {
                 verification: loaded.verification,
@@ -2295,18 +2395,30 @@ mod tests {
     }
 
     #[test]
-    fn sockets_are_not_linked() {
+    fn sockets_are_linked_only_for_a_declared_network_capability() {
         let engine = ModHost::engine().unwrap();
-        let mut linker = Linker::<ModState>::new(&engine);
-        wasi::add_to_linker(&mut linker).unwrap();
         let wasm = wat::parse_str(
             r#"(component (import "wasi:sockets/instance-network@0.2.12"
                 (instance (export "instance-network" (func)))))"#,
         )
         .unwrap();
         let component = Component::new(&engine, wasm).unwrap();
-        let error = linker.instantiate_pre(&component).err().unwrap();
-        assert!(format!("{error:?}").contains("wasi:sockets"));
+        let runtime = Runtime { engine };
+        for (declared, linked) in [
+            (&[][..], false),
+            (&[Capability::AudioPlayback][..], false),
+            (&[Capability::NetworkServer][..], true),
+            (&[Capability::NetworkHost][..], true),
+        ] {
+            let linker = runtime.linker(declared).unwrap();
+            let result = linker.instantiate_pre(&component);
+            let error = format!("{:?}", result.err().unwrap());
+            assert_eq!(
+                error.contains("function implementation is missing"),
+                !linked,
+                "{declared:?}: {error}"
+            );
+        }
     }
 
     const IMPORT_TYPES: &str = r#"
@@ -3057,6 +3169,41 @@ mod tests {
         assert_eq!(functions("player"), ["get"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
+        assert_eq!(functions("network"), ["server-addresses"]);
+        assert_eq!(
+            functions("audio-playback"),
+            ["open", "set-position", "push", "close"]
+        );
+        assert_eq!(functions("audio-capture"), ["start", "read", "stop"]);
+        assert_eq!(functions("video-capture"), ["start", "read", "stop"]);
+        assert_eq!(functions("files-pick"), ["request", "poll"]);
+    }
+
+    #[test]
+    fn no_interface_reaches_the_account_or_the_session() {
+        const FORBIDDEN: [&str; 6] = ["token", "session", "account", "auth", "credential", "uuid"];
+        let mut resolve = wit_parser::Resolve::default();
+        let (package, _) = resolve.push_path("wit").unwrap();
+        let mut names: Vec<String> = Vec::new();
+        for (name, &id) in &resolve.packages[package].interfaces {
+            names.push(name.clone());
+            let interface = &resolve.interfaces[id];
+            names.extend(interface.functions.keys().cloned());
+            names.extend(interface.types.keys().cloned());
+        }
+        for name in &names {
+            assert!(
+                !FORBIDDEN.iter().any(|word| name.contains(word)),
+                "{name} names something private"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mod_inherits_no_environment_and_no_arguments() {
+        let source = include_str!("wasi.rs");
+        assert!(!source.contains("inherit_env") && !source.contains("inherit_args"));
+        assert!(!source.contains(".env(") && !source.contains(".args("));
     }
 
     fn app_and_lib(dir: &Path) -> Vec<ModPackage> {

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "capabilities",
+  "version": "1.0.0",
+  "name": "Capabilities",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": [],
+  "capabilities": [
+    "audio.capture",
+    "video.capture",
+    "audio.playback",
+    "network.server",
+    "network.host",
+    "files.pick"
+  ]
+}

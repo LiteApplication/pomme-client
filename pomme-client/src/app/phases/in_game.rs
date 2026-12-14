@@ -308,6 +308,8 @@ pub struct GameState {
     pub chat: ChatState,
     pub server_dialog: Option<crate::ui::server_dialog::ServerDialogState>,
     pub pack_prompt: Option<crate::ui::pack_prompt::PackPrompt>,
+    /// A mod asking for a capability, shown once no pack prompt is up.
+    pub mod_consent: Option<crate::ui::mod_consent::ModConsentPrompt>,
     pub sign_editor: Option<crate::ui::sign_edit::SignEditState>,
     pub server_links: Vec<crate::ui::server_dialog::ServerLink>,
     pub dialog_registry: Arc<crate::ui::server_dialog::DialogRegistry>,
@@ -699,6 +701,7 @@ impl GameState {
             },
             server_dialog: None,
             pack_prompt: None,
+            mod_consent: None,
             sign_editor: None,
             server_links: Vec::new(),
             dialog_registry: Arc::default(),
@@ -1116,6 +1119,7 @@ impl GameState {
     pub fn dialog_open(&self) -> bool {
         self.server_dialog.is_some()
             || self.pack_prompt.is_some()
+            || self.mod_consent.is_some()
             || self.chat.has_pending_modal_prompt()
     }
 
@@ -2441,6 +2445,25 @@ pub(crate) fn build_server_screens(
         return;
     }
 
+    if let Some(prompt) = game.mod_consent.as_mut() {
+        elements.push(MenuElement::BlurBackground);
+        let cursor = core.input.cursor_pos();
+        if prompt.build(
+            elements,
+            sw,
+            sh,
+            gs,
+            cursor,
+            core.input.left_just_pressed(),
+            &|spans| gfx.renderer.menu_spans_width(spans, common::FONT_SIZE),
+        ) {
+            core.audio.play_ui_click();
+        }
+        core.input.clear_just_pressed_actions();
+        core.apply_cursor_grab(&gfx.window, Some(game));
+        return;
+    }
+
     let modal_open = game.chat.has_pending_modal_prompt();
     if let Some(dialog) = game.server_dialog.as_mut() {
         // The dialog types while it is the top screen; a confirm screen over
@@ -2525,6 +2548,15 @@ pub(crate) fn server_dialog_key(
 
     if let Some(prompt) = game.pack_prompt.as_mut() {
         // `ConfirmScreen.keyPressed` answers Escape with `accept(false)`.
+        if core.input.key_bindings.matches_key(Action::Close, code) {
+            prompt.answer = Some(false);
+            core.input.clear_action(input::Action::OpenMenu);
+        } else {
+            core.input.on_menu_key_event(event);
+        }
+        return;
+    }
+    if let Some(prompt) = game.mod_consent.as_mut() {
         if core.input.key_bindings.matches_key(Action::Close, code) {
             prompt.answer = Some(false);
             core.input.clear_action(input::Action::OpenMenu);
@@ -3527,6 +3559,7 @@ fn run_ticks(
             state.tick(&c.slots);
         }
         core.mods.notify(Lifecycle::TickEnd);
+        mod_host::apply_playback(&core.audio, &mut core.mods);
         AppCore::send_client_tick_end(connection);
     }
     gfx.renderer.tick_lightmap(lightmap_info(

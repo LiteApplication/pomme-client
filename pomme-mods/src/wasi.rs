@@ -1,6 +1,6 @@
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{fs, io};
 
 use bytes::Bytes;
 use tracing::Level;
@@ -20,11 +20,17 @@ use wasmtime_wasi::p2::{DynOutputStream, FsResult, OutputStream, Pollable, Strea
 use wasmtime_wasi::random::WasiRandom;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, async_trait};
 
+use crate::gate::ModGate;
 use crate::host::ModState;
 use crate::imports;
+use crate::manifest::Capability;
 use crate::storage::Quota;
 
 const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
+const PICKED: &str = "/picked";
+const MAX_PICKED_BYTES: u64 = 64 << 20;
+const MAX_PICKED_ENTRIES: usize = 4096;
+const MAX_PICKS: usize = 32;
 const LOG_CHUNK_BYTES: usize = 64 << 10;
 const LOG_LINE_BYTES: usize = 8 << 10;
 
@@ -57,26 +63,129 @@ impl WasiView for ModState {
     }
 }
 
-/// The mod's whole filesystem: `/data` and `/world` read-write, `/mod` read
-/// only. Nothing else is mounted, and there is no environment, stdin or
-/// network; stdout and stderr go to the log.
-pub(crate) fn build_ctx(
-    id: &str,
-    data: &Path,
-    package: &Path,
-    world: Option<&Path>,
-) -> wasmtime::Result<WasiCtx> {
-    let mut builder = WasiCtxBuilder::new();
-    builder
-        .allow_blocking_current_thread(true)
-        .stdout(ModLog::new(id))
-        .stderr(ModLog::new(id))
-        .preopened_dir(data, "/data", FsPerms::ReadWrite)?
-        .preopened_dir(package, "/mod", FsPerms::ReadOnly)?;
-    if let Some(world) = world {
-        builder.preopened_dir(world, "/world", FsPerms::ReadWrite)?;
+/// What a mod's WASI context mounts: `/data` and `/world` read-write, `/mod`
+/// read only, and, for a mod that may pick files, `/picked` read only. There
+/// is no environment or stdin; stdout and stderr go to the log. A mod that
+/// declares network capabilities gets sockets that the gate checks for every
+/// address.
+pub(crate) struct Mounts {
+    pub(crate) id: String,
+    pub(crate) data: PathBuf,
+    pub(crate) package: PathBuf,
+    pub(crate) world: Option<PathBuf>,
+    pub(crate) picks: usize,
+    pub(crate) staging: PathBuf,
+    pub(crate) gate: ModGate,
+}
+
+#[derive(Default)]
+struct CopyBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl CopyBudget {
+    fn take(&mut self, bytes: u64) -> wasmtime::Result<()> {
+        self.entries += 1;
+        self.bytes += bytes;
+        if self.entries > MAX_PICKED_ENTRIES || self.bytes > MAX_PICKED_BYTES {
+            wasmtime::bail!(
+                "more than {MAX_PICKED_ENTRIES} entries or {MAX_PICKED_BYTES} bytes were picked"
+            );
+        }
+        Ok(())
     }
-    Ok(builder.build())
+}
+
+fn copy_picked(from: &Path, to: &Path, budget: &mut CopyBudget) -> wasmtime::Result<()> {
+    let kind = fs::symlink_metadata(from)?.file_type();
+    if kind.is_dir() {
+        budget.take(0)?;
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_picked(&entry.path(), &to.join(entry.file_name()), budget)?;
+        }
+    } else if kind.is_file() {
+        budget.take(fs::metadata(from)?.len())?;
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+impl Mounts {
+    /// Copies what the player picked under `/picked/<n>`, where the mod reads
+    /// it: a file as `/picked/<n>/<name>`, a folder as `/picked/<n>`. The mod
+    /// sees a snapshot, never the player's own files. Returns the path to open.
+    pub(crate) fn pick(&mut self, path: &Path) -> wasmtime::Result<String> {
+        if self.picks >= MAX_PICKS {
+            wasmtime::bail!("the mod has already picked {MAX_PICKS} times");
+        }
+        let number = self.picks + 1;
+        let dir = self.staging.join(number.to_string());
+        let mut budget = CopyBudget::default();
+        let copied = if path.is_dir() {
+            copy_picked(path, &dir, &mut budget).map(|()| format!("/picked/{number}"))
+        } else {
+            path.file_name()
+                .ok_or_else(|| wasmtime::format_err!("{} has no file name", path.display()))
+                .and_then(|name| {
+                    fs::create_dir_all(&dir)?;
+                    copy_picked(path, &dir.join(name), &mut budget)?;
+                    Ok(format!("/picked/{number}/{}", name.to_string_lossy()))
+                })
+        };
+        match copied {
+            Ok(opened) => {
+                self.picks = number;
+                Ok(opened)
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
+    }
+
+    /// Empties `/picked`.
+    pub(crate) fn unpick_all(&mut self) {
+        self.picks = 0;
+        let Ok(entries) = fs::read_dir(&self.staging) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+
+    pub(crate) fn build(&self) -> wasmtime::Result<WasiCtx> {
+        let mut builder = WasiCtxBuilder::new();
+        builder
+            .allow_blocking_current_thread(true)
+            .stdout(ModLog::new(&self.id))
+            .stderr(ModLog::new(&self.id))
+            .preopened_dir(&self.data, "/data", FsPerms::ReadWrite)?
+            .preopened_dir(&self.package, "/mod", FsPerms::ReadOnly)?;
+        if let Some(world) = &self.world {
+            builder.preopened_dir(world, "/world", FsPerms::ReadWrite)?;
+        }
+        if self.gate.declares(Capability::FilesPick) {
+            fs::create_dir_all(&self.staging)?;
+            builder.preopened_dir(&self.staging, PICKED, FsPerms::ReadOnly)?;
+        }
+        if self.gate.declares_network() {
+            let gate = self.gate.clone();
+            builder
+                .allow_tcp(true)
+                .allow_udp(true)
+                .allow_ip_name_lookup(self.gate.declares(Capability::NetworkHost))
+                .socket_addr_check(move |addr, usage| {
+                    let allowed = gate.socket_allowed(addr, usage);
+                    Box::pin(async move { allowed })
+                });
+        }
+        Ok(builder.build())
+    }
 }
 
 struct TableData;
@@ -85,7 +194,8 @@ impl HasData for TableData {
     type Data<'a> = &'a mut ResourceTable;
 }
 
-/// Adds the WASI interfaces a mod needs, without sockets, and replaces the
+/// Adds the WASI interfaces a mod needs, without sockets (see
+/// `capabilities::add_to_linker`), and replaces the
 /// filesystem calls that can grow a mod's data with ones that charge its quota.
 pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<()> {
     let l = &mut *linker;
@@ -389,5 +499,82 @@ impl OutputStream for LogLines {
 
     fn check_write(&mut self) -> Result<usize, StreamError> {
         Ok(LOG_CHUNK_BYTES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::Grants;
+
+    fn mounts(root: &Path) -> Mounts {
+        Mounts {
+            id: "voice".to_owned(),
+            data: root.join("data"),
+            package: root.join("package"),
+            world: None,
+            picks: 0,
+            staging: root.join("picked"),
+            gate: Grants::default().gate("voice", None, &[Capability::FilesPick], false),
+        }
+    }
+
+    #[test]
+    fn a_picked_file_is_copied_beside_nothing_else_and_a_folder_with_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/a.txt"), "a").unwrap();
+        let mut mounts = mounts(dir.path());
+
+        let opened = mounts.pick(&source.join("sub/a.txt")).unwrap();
+        assert_eq!(opened, "/picked/1/a.txt");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("picked/1/a.txt")).unwrap(),
+            "a"
+        );
+        assert!(!dir.path().join("picked/1/sub").exists());
+
+        assert_eq!(mounts.pick(&source).unwrap(), "/picked/2");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("picked/2/sub/a.txt")).unwrap(),
+            "a"
+        );
+
+        mounts.unpick_all();
+        assert!(
+            fs::read_dir(dir.path().join("picked"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert_eq!(mounts.pick(&source).unwrap(), "/picked/1");
+    }
+
+    #[test]
+    fn a_pick_past_the_limits_is_refused_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("many");
+        fs::create_dir_all(&big).unwrap();
+        for n in 0..=MAX_PICKED_ENTRIES {
+            fs::write(big.join(n.to_string()), "").unwrap();
+        }
+        let mut mounts = mounts(dir.path());
+        assert!(mounts.pick(&big).is_err());
+        assert!(!dir.path().join("picked/1").exists());
+        assert_eq!(mounts.picks, 0);
+    }
+
+    #[test]
+    fn symlinks_in_a_picked_folder_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), source.join("link")).unwrap();
+        let mut mounts = mounts(dir.path());
+        mounts.pick(&source).unwrap();
+        assert!(!dir.path().join("picked/1/link").exists());
     }
 }

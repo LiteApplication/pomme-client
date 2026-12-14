@@ -11,6 +11,7 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 256 << 20;
 const ENTRY_COST: u64 = 512;
 const WORLDS_DIR: &str = "worlds";
 const PACKAGE_CACHE_DIR: &str = ".package-cache";
+const PICKED_DIR: &str = ".picked";
 const MAX_EXTRACTED_BYTES: u64 = 512 << 20;
 const MAX_EXTRACTED_ENTRIES: usize = 20_000;
 const MAX_WORLD_NAME_CHARS: usize = 48;
@@ -124,6 +125,12 @@ impl ModStorage {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Where the files a mod's player picked are copied to.
+    #[must_use]
+    pub(crate) fn picked_dir(&self, id: &str) -> PathBuf {
+        self.root.join(PICKED_DIR).join(id)
     }
 
     /// The folder a mod's `/mod` shows: the package folder itself, or a zip
