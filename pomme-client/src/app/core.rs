@@ -278,6 +278,7 @@ fn write_block(
     );
     game.edited_columns
         .insert(crate::position::ChunkPos::containing(pos));
+    crate::app::mod_block_cache::block_changed(game, pos);
     dirty_sections_for_block(
         priority_remesh,
         pos.x,
@@ -647,6 +648,9 @@ impl GameState {
             .recreate_for_version(self.block_registry.owned_render_view());
         self.sync_distant_colors();
         self.set_distant_cache_key();
+        self.light_engine
+            .set_block_state_table(self.block_registry.block_state_table());
+        crate::app::mod_block_cache::blocks_changed(self);
         self.reset_mesh_columns();
         self.remesh_all_columns();
     }
@@ -804,6 +808,7 @@ impl GameState {
             self.light_engine.chunk_loaded((pos.x, pos.z), chunk);
         }
         self.walker.update(VisUpdate::Load(pos));
+        crate::app::mod_block_cache::column_loaded(self, pos);
         // The column meshes once its queued light applies (vanilla
         // schedules the rebuild from enableChunkLight, not here).
         queue_light_apply(self, pos, light, true);
@@ -943,7 +948,7 @@ fn queue_light_apply(
 /// its own 16³ section plus any neighbour section it touches when on a boundary
 /// (the 3×3×3-block cascade → up to a few sections). Pushes deduped
 /// `(column, section_index)` keys.
-fn dirty_sections_for_block(
+pub(crate) fn dirty_sections_for_block(
     out: &mut Vec<(crate::position::ChunkPos, i32)>,
     x: i32,
     y: i32,
@@ -3492,6 +3497,7 @@ impl AppCore {
                         )
                         .load_over(game.chunk_store.block_entities.get(&pos));
                         game.chunk_store.block_entities.insert(pos, entity);
+                        crate::app::mod_block_cache::block_entity_changed(game, pos);
                     }
                 }
                 NetworkEvent::BlockEvent {
@@ -4487,6 +4493,7 @@ impl AppCore {
             self.start_next_server_pack();
         }
 
+        crate::app::mod_block_cache::run(&mut self.mods, game, &mut priority_remesh);
         let player_chunk = game.player_chunk();
         enqueue_edits(game, &priority_remesh);
 

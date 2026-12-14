@@ -3,9 +3,10 @@
 //! are an immutable snapshot the mesher reads without a lock.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use pomme_block::BlockState;
+use pomme_mods::BlockCache;
 
 use super::render_assets::StateRender;
 use super::{
@@ -17,6 +18,16 @@ use crate::physics::block_shape::LocalBox;
 const OPAQUE_DAMPENING: u8 = 15;
 const CLEAR_DAMPENING: u8 = 0;
 const FULL_SHAPE_DAMPENING: u8 = 1;
+const VARIANT_SPACE_END: u32 = 1 << 16;
+
+/// A collision and outline for the states of a block whose properties match
+/// `when`; a shape left out is the block's own.
+#[derive(Clone, Copy, Debug)]
+pub struct StateShape {
+    pub when: &'static [(&'static str, &'static str)],
+    pub collision: Option<&'static [LocalBox]>,
+    pub outline: Option<&'static [LocalBox]>,
+}
 
 /// What a block's data gives its states. `None` shapes are a full cube, as
 /// in the vanilla table, and an empty slice is no shape at all.
@@ -31,6 +42,11 @@ pub struct DynamicBlockData {
     pub push_reaction: PushReaction,
     /// The vanilla block whose sounds the block makes.
     pub sounds: Option<&'static str>,
+    /// Shapes of the states that differ from the block's own, first match
+    /// first.
+    pub state_shapes: &'static [StateShape],
+    /// The values the mesher reads for each position of the block.
+    pub cache: Option<&'static BlockCache>,
 }
 
 impl Default for DynamicBlockData {
@@ -44,6 +60,42 @@ impl Default for DynamicBlockData {
             outline: None,
             push_reaction: PushReaction::Normal,
             sounds: None,
+            state_shapes: &[],
+            cache: None,
+        }
+    }
+}
+
+fn intern(text: &str) -> &'static str {
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut interned = INTERNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = interned.get(text) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    interned.insert(leaked);
+    leaked
+}
+
+impl DynamicBlockData {
+    /// The data of the state whose properties are `properties`: the shapes of
+    /// the first rule it matches replace the block's.
+    fn for_state(self, properties: &[(&'static str, &'static str)]) -> Self {
+        let rule = self.state_shapes.iter().find(|rule| {
+            rule.when
+                .iter()
+                .all(|(key, value)| properties.contains(&(*key, *value)))
+        });
+        match rule {
+            Some(rule) => Self {
+                collision: rule.collision.or(self.collision),
+                outline: rule.outline.or(self.outline),
+                ..self
+            },
+            None => self,
         }
     }
 }
@@ -131,7 +183,6 @@ fn layout_state_count(layout: &Layout) -> u32 {
 pub struct DynamicBlocks {
     entries: Vec<Entry>,
     ids: HashMap<&'static str, usize>,
-    interned: HashSet<&'static str>,
     generation: u64,
 }
 
@@ -155,7 +206,7 @@ impl DynamicBlocks {
             self.generation += 1;
             return Ok(DynamicBlockId(id));
         }
-        let name = self.intern(name);
+        let name = intern(name);
         let id = self.entries.len();
         self.entries.push(Entry {
             name,
@@ -275,15 +326,52 @@ impl DynamicBlocks {
                     states: build_states(entry, data),
                     sounds: data.sounds,
                     render: OnceLock::new(),
+                    cache: data.cache,
+                    variants: Box::default(),
+                    variant_first: 0,
+                    variant_render: OnceLock::new(),
                 })
             })
             .collect();
         blocks.sort_unstable_by_key(|block| block.first);
-        DynamicStates { blocks }
+        let mut variant_end = VARIANT_SPACE_END;
+        let free_from = blocks.last().map_or(vanilla_len as u32, |last| {
+            last.end().max(vanilla_len as u32)
+        });
+        for block in &mut blocks {
+            let Some(cache) = block.cache else { continue };
+            let count = block.states.len() as u32 * cache.combinations();
+            let first = variant_end
+                .checked_sub(count)
+                .filter(|&first| first >= free_from);
+            let Some(first) = first else {
+                tracing::warn!(
+                    "Block {} has no room for its {count} cache variants and renders its default",
+                    block.states[0].id
+                );
+                continue;
+            };
+            let entry = &self.entries[block.entry];
+            block.variants = build_variants(entry, entry.data.unwrap_or_default(), cache);
+            block.variant_first = first;
+            variant_end = first;
+        }
+        let variant_start = blocks
+            .iter()
+            .filter(|block| !block.variants.is_empty())
+            .map(|block| block.variant_first)
+            .min()
+            .unwrap_or(VARIANT_SPACE_END);
+        let any_cache = blocks.iter().any(|block| block.cache.is_some());
+        DynamicStates {
+            blocks,
+            variant_start,
+            any_cache,
+        }
     }
 
     fn validated_layout(
-        &mut self,
+        &self,
         properties: &[(&str, &[&str])],
     ) -> Result<Layout, BlockRegistrationError> {
         let mut seen = HashSet::new();
@@ -303,60 +391,97 @@ impl DynamicBlocks {
                 .checked_mul(values.len() as u32)
                 .filter(|&c| c <= u32::from(u16::MAX) + 1)
                 .ok_or(BlockRegistrationError::TooManyStates)?;
-            let values = values.iter().map(|v| self.intern(v)).collect();
-            layout.push((self.intern(key), values));
+            let values = values.iter().map(|v| intern(v)).collect();
+            layout.push((intern(key), values));
         }
         Ok(layout)
     }
+}
 
-    fn intern(&mut self, s: &str) -> &'static str {
-        if let Some(&interned) = self.interned.get(s) {
-            return interned;
-        }
-        let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
-        self.interned.insert(leaked);
-        leaked
-    }
+fn cache_pairs(cache: &BlockCache, combination: u32) -> Vec<(&'static str, &'static str)> {
+    cache
+        .properties(combination)
+        .into_iter()
+        .map(|(key, value)| (intern(key), intern(&value)))
+        .collect()
+}
+
+fn state_pairs(entry: &Entry, offset: u32) -> Vec<(&'static str, &'static str)> {
+    let mut stride = entry.state_count();
+    entry
+        .properties
+        .iter()
+        .map(|(key, values)| {
+            stride /= values.len() as u32;
+            (*key, values[(offset / stride) as usize % values.len()])
+        })
+        .collect()
 }
 
 fn build_states(entry: &Entry, data: DynamicBlockData) -> Box<[BlockStateData]> {
-    let count = entry.state_count();
-    (0..count)
+    let defaults = data
+        .cache
+        .map(|cache| cache_pairs(cache, cache.default_combination()))
+        .unwrap_or_default();
+    (0..entry.state_count())
         .map(|offset| {
-            let mut stride = count;
-            let pairs = entry
-                .properties
-                .iter()
-                .map(|(key, values)| {
-                    stride /= values.len() as u32;
-                    (*key, values[(offset / stride) as usize % values.len()])
-                })
-                .collect();
-            BlockStateData {
-                id: entry.name,
-                properties: PropMap::from_pairs(pairs),
-                shape: data.collision,
-                outline: data.outline,
-                is_air: false,
-                collides: true,
-                special_collision: SpecialCollision::None,
-                blocks_motion: None,
-                legacy_solid: None,
-                replaceable: None,
-                full_face_sturdy: None,
-                large_collision_shape: false,
-                collision_shape_uses_offset: false,
-                outline_shape_uses_offset: false,
-                position_offset: None,
-                fluid: NO_FLUID,
-                light: light_props(data),
-                push_reaction: data.push_reaction,
-                has_block_entity: false,
-                render: super::RenderProps::UNSET,
-            }
-            .with_render_props()
+            let mut pairs = state_pairs(entry, offset);
+            let data = data.for_state(&pairs);
+            pairs.extend(&defaults);
+            state_data(entry, data, pairs)
         })
         .collect()
+}
+
+fn build_variants(
+    entry: &Entry,
+    data: DynamicBlockData,
+    cache: &BlockCache,
+) -> Box<[BlockStateData]> {
+    let combinations: Vec<_> = (0..cache.combinations())
+        .map(|combination| cache_pairs(cache, combination))
+        .collect();
+    (0..entry.state_count())
+        .flat_map(|offset| {
+            let base = state_pairs(entry, offset);
+            let data = data.for_state(&base);
+            combinations.iter().map(move |extra| {
+                let mut pairs = base.clone();
+                pairs.extend(extra);
+                state_data(entry, data, pairs)
+            })
+        })
+        .collect()
+}
+
+fn state_data(
+    entry: &Entry,
+    data: DynamicBlockData,
+    pairs: Vec<(&'static str, &'static str)>,
+) -> BlockStateData {
+    BlockStateData {
+        id: entry.name,
+        properties: PropMap::from_pairs(pairs),
+        shape: data.collision,
+        outline: data.outline,
+        is_air: false,
+        collides: true,
+        special_collision: SpecialCollision::None,
+        blocks_motion: None,
+        legacy_solid: None,
+        replaceable: None,
+        full_face_sturdy: None,
+        large_collision_shape: false,
+        collision_shape_uses_offset: false,
+        outline_shape_uses_offset: false,
+        position_offset: None,
+        fluid: NO_FLUID,
+        light: light_props(data),
+        push_reaction: data.push_reaction,
+        has_block_entity: false,
+        render: super::RenderProps::UNSET,
+    }
+    .with_render_props()
 }
 
 /// Vanilla `BlockBehaviour.getLightDampening` and `propagatesSkylightDown`
@@ -387,17 +512,29 @@ struct DynamicBlockStates {
     states: Box<[BlockStateData]>,
     sounds: Option<&'static str>,
     render: OnceLock<Box<[StateRender]>>,
+    cache: Option<&'static BlockCache>,
+    /// One state per (state, cache combination), numbered from `variant_first`
+    /// in the top of the id space, past every state a server can send.
+    variants: Box<[BlockStateData]>,
+    variant_first: u32,
+    variant_render: OnceLock<Box<[StateRender]>>,
 }
 
 impl DynamicBlockStates {
     fn end(&self) -> u32 {
         self.first + self.states.len() as u32
     }
+
+    fn variant_end(&self) -> u32 {
+        self.variant_first + self.variants.len() as u32
+    }
 }
 
 /// Immutable, published states of the bound dynamic blocks, in state-id order.
 pub(crate) struct DynamicStates {
     blocks: Vec<DynamicBlockStates>,
+    variant_start: u32,
+    any_cache: bool,
 }
 
 impl DynamicStates {
@@ -408,9 +545,54 @@ impl DynamicStates {
         (id < block.end()).then(|| (block, (id - block.first) as usize))
     }
 
+    fn locate_variant(&self, state: BlockState) -> Option<(&DynamicBlockStates, usize)> {
+        let id = u32::from(state);
+        if id < self.variant_start {
+            return None;
+        }
+        let block = self
+            .blocks
+            .iter()
+            .find(|block| (block.variant_first..block.variant_end()).contains(&id))?;
+        Some((block, (id - block.variant_first) as usize))
+    }
+
     pub(crate) fn data(&self, state: BlockState) -> Option<&BlockStateData> {
         let (block, offset) = self.locate(state)?;
         Some(&block.states[offset])
+    }
+
+    /// The data of a state, or of a cache variant of one.
+    pub(crate) fn data_or_variant(&self, state: BlockState) -> Option<&BlockStateData> {
+        self.data(state).or_else(|| {
+            let (block, offset) = self.locate_variant(state)?;
+            Some(&block.variants[offset])
+        })
+    }
+
+    /// The cache declaration of the block `state` belongs to, with the
+    /// block's registry entry.
+    pub(crate) fn cache_of(&self, state: BlockState) -> Option<(&'static BlockCache, usize)> {
+        let (block, _) = self.locate(state)?;
+        Some((block.cache?, block.entry))
+    }
+
+    /// The state that draws `state` with the cache combination
+    /// `combination`; the state itself when the block has no room for
+    /// variants.
+    pub(crate) fn variant(&self, state: BlockState, combination: u32) -> BlockState {
+        let Some((block, offset)) = self.locate(state) else {
+            return state;
+        };
+        let Some(cache) = block.cache.filter(|_| !block.variants.is_empty()) else {
+            return state;
+        };
+        let index = offset as u32 * cache.combinations() + combination;
+        BlockState::try_from(block.variant_first + index).unwrap_or(state)
+    }
+
+    pub(crate) fn any_cache(&self) -> bool {
+        self.any_cache
     }
 
     pub(crate) fn entry(&self, state: BlockState) -> Option<usize> {
@@ -424,12 +606,18 @@ impl DynamicStates {
             block
                 .render
                 .get_or_init(|| block.states.iter().map(&render).collect());
+            block
+                .variant_render
+                .get_or_init(|| block.variants.iter().map(&render).collect());
         }
     }
 
     pub(crate) fn render(&self, state: BlockState) -> Option<&StateRender> {
-        let (block, offset) = self.locate(state)?;
-        block.render.get()?.get(offset)
+        if let Some((block, offset)) = self.locate(state) {
+            return block.render.get()?.get(offset);
+        }
+        let (block, offset) = self.locate_variant(state)?;
+        block.variant_render.get()?.get(offset)
     }
 
     /// The vanilla block whose sounds the block named `name` makes.
@@ -516,6 +704,98 @@ mod tests {
     }
 
     const WIDE: [&str; 3] = ["north", "south", "east"];
+
+    const FULL_SHAPE: &[LocalBox] = &[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+    const NARROW_SHAPE: &[LocalBox] = &[[0.25, 0.25, 0.25, 0.75, 0.75, 0.75]];
+
+    fn pipe_cache() -> &'static BlockCache {
+        let counted = |name: &str, max| pomme_mods::CacheField {
+            name: name.to_owned(),
+            ty: pomme_mods::CacheType::U8 { max },
+            default: 0,
+        };
+        Box::leak(Box::new(BlockCache {
+            fields: vec![counted("arms", 3), counted("glow", 1)],
+            invalidate_on: Vec::new(),
+        }))
+    }
+
+    fn pipe_data() -> DynamicBlockData {
+        const RULES: &[StateShape] = &[StateShape {
+            when: &[("facing", "south")],
+            collision: Some(NARROW_SHAPE),
+            outline: None,
+        }];
+        DynamicBlockData {
+            collision: Some(FULL_SHAPE),
+            state_shapes: RULES,
+            cache: Some(pipe_cache()),
+            ..DynamicBlockData::default()
+        }
+    }
+
+    fn published_pipe(first_state: u32, vanilla_len: usize) -> DynamicStates {
+        let mut blocks = DynamicBlocks::default();
+        blocks
+            .add_block("mod:pipe", &machine(), pipe_data())
+            .unwrap();
+        blocks.bind_block("mod:pipe", first_state).unwrap();
+        blocks.publish(vanilla_len)
+    }
+
+    #[test]
+    fn a_cached_block_has_a_state_per_combination_past_the_server_ids() {
+        let states = published_pipe(100, 100);
+        let base = state(101);
+        let combinations = pipe_cache().combinations();
+        let variant = states.variant(base, 5);
+        assert!(u32::from(variant) >= 100 + 4 && u32::from(variant) < 1 << 16);
+        assert_ne!(variant, base);
+        let props = states.data_or_variant(variant).unwrap().properties();
+        assert_eq!(props.get("facing"), Some("north"));
+        assert_eq!(props.get("lit"), Some("true"));
+        assert_eq!(
+            (props.get("arms"), props.get("glow")),
+            (Some("2"), Some("1"))
+        );
+        assert_eq!(combinations, 8);
+        assert!(states.data(variant).is_none());
+        let defaults = states.data(base).unwrap().properties();
+        assert_eq!(
+            (defaults.get("arms"), defaults.get("glow")),
+            (Some("0"), Some("0"))
+        );
+        let distinct: HashSet<_> = (0..combinations)
+            .map(|combination| states.variant(base, combination))
+            .collect();
+        assert_eq!(distinct.len(), combinations as usize);
+        assert_eq!(
+            states.cache_of(base).map(|(cache, _)| cache.fields.len()),
+            Some(2)
+        );
+        assert!(states.cache_of(variant).is_none());
+    }
+
+    #[test]
+    fn a_cached_block_without_room_for_variants_keeps_its_own_state() {
+        let states = published_pipe(65530, 100);
+        let base = state(65530);
+        assert_eq!(states.variant(base, 3), base);
+    }
+
+    #[test]
+    fn the_first_matching_state_shape_replaces_the_blocks_own() {
+        let states = published_pipe(100, 100);
+        let shape = |id| states.data(state(id)).unwrap().collision_boxes();
+        assert_eq!(shape(100), Some(FULL_SHAPE));
+        assert_eq!(shape(102), Some(NARROW_SHAPE));
+        assert_eq!(shape(103), Some(NARROW_SHAPE));
+        let variant = states.variant(state(103), 2);
+        assert_eq!(
+            states.data_or_variant(variant).unwrap().collision_boxes(),
+            Some(NARROW_SHAPE)
+        );
+    }
 
     fn definition<'a>(
         name: &'a str,

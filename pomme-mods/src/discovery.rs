@@ -9,7 +9,7 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::blocks::{BLOCKS_DIR, BlockError, BlockSet, MAX_BLOCK_FILE_BYTES};
-use crate::manifest::{Manifest, ManifestError};
+use crate::manifest::{Hook, Manifest, ManifestError};
 
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
@@ -249,7 +249,8 @@ fn load(source: ModSource) -> Result<ModPackage, LoadError> {
         ModSource::Folder(dir) => load_folder(dir)?,
         ModSource::Zip(path) => load_zip(path)?,
     };
-    let blocks = read_blocks(&source);
+    let mut blocks = read_blocks(&source);
+    blocks.require_cache_hook(manifest.declares(Hook::BlockCache));
     Ok(ModPackage {
         manifest,
         source,
