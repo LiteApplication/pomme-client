@@ -51,6 +51,7 @@ pub(crate) struct ModRow {
     pub depends: Vec<String>,
     pub capabilities: Vec<CapabilityStatus>,
     pub reload_error: Option<String>,
+    pub block_problems: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -699,6 +700,12 @@ impl MainMenu {
                 ""
             };
             rows.push(FormRow::Text(format!("Reload failed: {error}.{kept}"), RED));
+        }
+        for problem in &row.block_problems {
+            rows.push(FormRow::Text(
+                format!("Block file not loaded, {problem}"),
+                RED,
+            ));
         }
 
         if let Some(key_id) = row.verification.as_ref().and_then(Verification::key_id) {
@@ -1394,6 +1401,7 @@ mod tests {
             depends: Vec::new(),
             capabilities: Vec::new(),
             reload_error: None,
+            block_problems: Vec::new(),
         }
     }
 

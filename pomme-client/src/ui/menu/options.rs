@@ -324,6 +324,10 @@ impl MainMenu {
         self.reload_assets = true;
     }
 
+    pub(crate) fn request_asset_reload(&mut self) {
+        self.reload_assets = true;
+    }
+
     pub(super) fn build_options(
         &mut self,
         sw: f32,

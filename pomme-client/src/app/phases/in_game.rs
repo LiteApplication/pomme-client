@@ -3584,7 +3584,7 @@ pub fn update_game(
     // duration.
     let frame_start = std::time::Instant::now();
     let prev_phases = game.last_update_phases;
-    game.block_registry.sync_dynamic_blocks();
+    game.sync_dynamic_blocks();
     mod_host::sync_keys(&mut core.input, &mut core.mods);
 
     // Position the audio listener at the player's head and push current

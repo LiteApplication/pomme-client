@@ -14,6 +14,7 @@ use crate::app::core::AppCore;
 use crate::app::input::{
     DisplayText, DynamicActionDef, InputKey, InputState, KeyBindings, KeybindCategory, ModActionId,
 };
+use crate::app::mod_blocks::sync_mod_blocks;
 use crate::app::mod_hud::ModSprites;
 use crate::audio::AudioEngine;
 use crate::chat_component::ComponentText;
@@ -178,23 +179,57 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
             depends: depends(entry.manifest),
             capabilities: mods.capabilities(&entry.manifest.id),
             reload_error: entry.reload_error.map(str::to_owned),
+            block_problems: entry
+                .block_problems
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         })
         .collect();
-    rows.extend(mods.inactive().map(|entry| ModRow {
-        id: entry.manifest.id.clone(),
-        name: mod_name(entry.manifest),
-        version: Some(entry.manifest.version.to_string()),
-        status: match (entry.turned_off, entry.refused, entry.blocked_by) {
-            (true, _, _) => ModStatus::TurnedOff,
-            (false, Some(check), _) => ModStatus::Refused(check.to_owned()),
-            (false, None, Some(dependency)) => ModStatus::Waiting(dependency.to_owned()),
-            (false, None, None) => ModStatus::TurnedOff,
-        },
-        verification: Some(entry.verification.clone()),
-        settings: Vec::new(),
-        depends: depends(entry.manifest),
-        capabilities: mods.capabilities(&entry.manifest.id),
-        reload_error: entry.reload_error.map(str::to_owned),
+    rows.extend(mods.data_only_entries().map(|entry| {
+        ModRow {
+            id: entry.manifest.id.clone(),
+            name: mod_name(entry.manifest),
+            version: Some(entry.manifest.version.to_string()),
+            status: if entry.turned_off {
+                ModStatus::TurnedOff
+            } else {
+                ModStatus::Running
+            },
+            verification: Some(entry.verification.clone()),
+            settings: Vec::new(),
+            depends: depends(entry.manifest),
+            capabilities: Vec::new(),
+            reload_error: entry.reload_error.map(str::to_owned),
+            block_problems: entry
+                .block_problems
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }));
+    rows.extend(mods.inactive().map(|entry| {
+        ModRow {
+            id: entry.manifest.id.clone(),
+            name: mod_name(entry.manifest),
+            version: Some(entry.manifest.version.to_string()),
+            status: match (entry.turned_off, entry.refused, entry.blocked_by) {
+                (true, _, _) => ModStatus::TurnedOff,
+                (false, Some(check), _) => ModStatus::Refused(check.to_owned()),
+                (false, None, Some(dependency)) => ModStatus::Waiting(dependency.to_owned()),
+                (false, None, None) => ModStatus::TurnedOff,
+            },
+            verification: Some(entry.verification.clone()),
+            settings: Vec::new(),
+            depends: depends(entry.manifest),
+            capabilities: mods.capabilities(&entry.manifest.id),
+            reload_error: entry.reload_error.map(str::to_owned),
+            block_problems: entry
+                .block_problems
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
     }));
     rows.extend(mods.load_failures().iter().map(|failure| ModRow {
         id: failure.id.clone(),
@@ -206,6 +241,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         depends: Vec::new(),
         capabilities: Vec::new(),
         reload_error: mods.reload_error(&failure.id).map(str::to_owned),
+        block_problems: Vec::new(),
     }));
     rows.sort_by_key(|row| row.name.to_lowercase());
 
@@ -439,6 +475,7 @@ pub fn update_mods(core: &mut AppCore) {
             staged,
         );
     }
+    sync_mod_blocks(core);
 }
 
 /// Starts a mod over when taking back a permission left it holding sockets.

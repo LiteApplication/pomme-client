@@ -1,0 +1,53 @@
+# Blocks a mod declares in blocks/*.json draw like the vanilla block with the same model:
+# the mod's twin stone and the vanilla stone beside it look alike, a pipe turns with its axis
+# property, and the lamp lights its neighbours.
+
+mods = ["pipes"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/setblock -34 -60 33 minecraft:stone"
+
+[[step]]
+mod_block = { name = "pipes:twin_stone", at = [-33, -60, 33] }
+
+[[step]]
+mod_block = { name = "pipes:copper_pipe", at = [-32, -60, 33], properties = { axis = "y" } }
+
+[[step]]
+mod_block = { name = "pipes:copper_pipe", at = [-31, -60, 33], properties = { axis = "x" } }
+
+[[step]]
+mod_block = { name = "pipes:copper_pipe", at = [-30, -60, 33], properties = { axis = "z" } }
+
+[[step]]
+mod_block = { name = "pipes:lamp", at = [-29, -60, 33] }
+
+[[step]]
+expect = { block = "pipes:lamp", at = [-29, -60, 33] }
+
+[[step]]
+chat = "/tp @s -31.5 -59.5 30 0 25"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+screenshot = "row"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/fill -34 -60 33 -29 -60 33 minecraft:air"
+
+[[step]]
+chat = "/gamemode survival"

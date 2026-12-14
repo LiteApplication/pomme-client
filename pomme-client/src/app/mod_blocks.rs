@@ -1,0 +1,376 @@
+//! The blocks mods declare in `blocks/*.json`: registered with the dynamic
+//! blocks, with their assets served to the resource manager as a pack.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use pomme_mods::{BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction};
+
+use crate::app::core::AppCore;
+use crate::physics::block_shape::LocalBox;
+use crate::resources::packs::{ModAssets, ModRepositorySource};
+use crate::world::block::dynamic_blocks::{BlockDefinition, BlockReload, DynamicBlockData};
+use crate::world::block::{BlockData, BlockDefinitions, PushReaction};
+
+const BLOCKSTATES_DIR: &str = "blockstates";
+
+/// What the mods' blocks currently are in the client.
+#[derive(Default)]
+pub struct ModBlocks {
+    revision: Option<u64>,
+    registered: HashMap<String, Vec<String>>,
+    assets: Option<u64>,
+    shapes: HashMap<String, &'static [LocalBox]>,
+    sounds: HashMap<String, &'static str>,
+}
+
+/// What a sync changed.
+pub struct BlocksSynced {
+    /// The packs of the mods' assets differ, so the resources should reload.
+    pub assets_changed: bool,
+    /// Something the player has to know, such as to rejoin the world.
+    pub notice: Option<String>,
+}
+
+struct OwnedDefinition {
+    name: String,
+    properties: Vec<(String, Vec<String>)>,
+    data: DynamicBlockData,
+}
+
+fn block_pack_mods(mods: &ModHost) -> impl Iterator<Item = &ModPackage> {
+    mods.enabled_packages()
+        .filter(|package| !package.blocks.blocks.is_empty())
+}
+
+fn push_reaction(reaction: ModPushReaction) -> PushReaction {
+    match reaction {
+        ModPushReaction::Normal => PushReaction::Normal,
+        ModPushReaction::Destroy => PushReaction::Destroy,
+        ModPushReaction::Block => PushReaction::Block,
+        ModPushReaction::Ignore => PushReaction::Ignore,
+        ModPushReaction::PushOnly => PushReaction::PushOnly,
+    }
+}
+
+/// The blockstate a block that names its `model` and has no blockstate file
+/// of its own gets: that model for every state.
+fn model_blockstate(model: &str) -> Vec<u8> {
+    serde_json::json!({ "variants": { "": { "model": model } } })
+        .to_string()
+        .into_bytes()
+}
+
+fn assets_of(package: &ModPackage) -> ModAssets {
+    let mut files = package.read_namespace_assets();
+    for block in &package.blocks.blocks {
+        let path = format!("{BLOCKSTATES_DIR}/{}.json", block.id);
+        if let Some(model) = &block.model
+            && files.iter().all(|(known, _)| *known != path)
+        {
+            files.push((path, model_blockstate(model)));
+        }
+    }
+    ModAssets {
+        mod_id: package.manifest.id.clone(),
+        title: package
+            .manifest
+            .name
+            .clone()
+            .unwrap_or_else(|| package.manifest.id.clone()),
+        files,
+    }
+}
+
+fn fingerprint(assets: &[ModAssets]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for pack in assets {
+        pack.mod_id.hash(&mut hasher);
+        pack.files.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Registers the mods' blocks and hands their assets to the resource
+/// manager; the resources reload on the frame's next resource options pass.
+pub fn sync_mod_blocks(core: &mut AppCore) {
+    let Some(synced) =
+        core.mod_blocks
+            .sync(&core.mods, &core.block_definitions, &core.mod_resources)
+    else {
+        return;
+    };
+    if synced.assets_changed {
+        core.menu.request_asset_reload();
+    }
+    if let Some(notice) = synced.notice {
+        tracing::warn!("{notice}");
+        core.menu.set_mod_notice(Some(notice));
+    }
+}
+
+impl ModBlocks {
+    fn shape(&mut self, boxes: &[[f64; 6]]) -> &'static [LocalBox] {
+        let key = format!("{boxes:?}");
+        *self
+            .shapes
+            .entry(key)
+            .or_insert_with(|| Box::leak(boxes.to_vec().into_boxed_slice()))
+    }
+
+    fn sound_source(&mut self, name: &str) -> &'static str {
+        if let Some(known) = self.sounds.get(name) {
+            return known;
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        self.sounds.insert(name.to_owned(), leaked);
+        leaked
+    }
+
+    fn data(&mut self, block: &BlockDef) -> DynamicBlockData {
+        DynamicBlockData {
+            block: BlockData {
+                destroy_time: block.hardness,
+                requires_correct_tool_for_drops: block.requires_correct_tool,
+            },
+            light_emission: block.light,
+            light_dampening: block.light_dampening,
+            can_occlude: block.occludes.unwrap_or(true),
+            collision: block.collision.as_deref().map(|boxes| self.shape(boxes)),
+            outline: block.outline.as_deref().map(|boxes| self.shape(boxes)),
+            push_reaction: push_reaction(block.push_reaction),
+            sounds: block.sounds.as_deref().map(|name| self.sound_source(name)),
+        }
+    }
+
+    fn definitions(&mut self, package: &ModPackage) -> Vec<OwnedDefinition> {
+        let mod_id = &package.manifest.id;
+        package
+            .blocks
+            .blocks
+            .iter()
+            .map(|block| OwnedDefinition {
+                name: format!("{mod_id}:{}", block.id),
+                properties: block
+                    .properties
+                    .iter()
+                    .map(|property| (property.name.clone(), property.values.clone()))
+                    .collect(),
+                data: self.data(block),
+            })
+            .collect()
+    }
+
+    /// Registers the blocks of the mods that are on, unloads the ones of mods
+    /// that went, and gives the mods' assets to `assets`. Does nothing while
+    /// the mods are the same as at the last call.
+    pub fn sync(
+        &mut self,
+        mods: &ModHost,
+        definitions: &BlockDefinitions,
+        assets: &ModRepositorySource,
+    ) -> Option<BlocksSynced> {
+        let revision = mods.packages_revision();
+        if self.revision == Some(revision) {
+            return None;
+        }
+        let first = self.revision.is_none();
+        self.revision = Some(revision);
+
+        let pack_assets: Vec<ModAssets> = block_pack_mods(mods).map(assets_of).collect();
+        let print = fingerprint(&pack_assets);
+        let assets_changed = self.assets != Some(print);
+        if assets_changed {
+            assets.set_mods(pack_assets);
+            self.assets = Some(print);
+        }
+
+        let wanted: Vec<(String, Vec<OwnedDefinition>)> = block_pack_mods(mods)
+            .map(|package| (package.manifest.id.clone(), self.definitions(package)))
+            .collect();
+        let reload = self.register(definitions, wanted);
+        let notice = reload.needs_rejoin();
+        for (name, error) in &reload.rejected {
+            tracing::warn!("Block {name} was not registered: {error:?}");
+        }
+        Some(BlocksSynced {
+            assets_changed: assets_changed && !first,
+            notice,
+        })
+    }
+
+    fn register(
+        &mut self,
+        definitions: &BlockDefinitions,
+        wanted: Vec<(String, Vec<OwnedDefinition>)>,
+    ) -> BlockReload {
+        let mut total = BlockReload::default();
+        let present: HashSet<&str> = wanted.iter().map(|(id, _)| id.as_str()).collect();
+        let gone: Vec<String> = self
+            .registered
+            .keys()
+            .filter(|id| !present.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let mut merge = |reload: BlockReload| {
+            total.reloaded.extend(reload.reloaded);
+            total.unloaded.extend(reload.unloaded);
+            total.rejoin.extend(reload.rejoin);
+            total.rejected.extend(reload.rejected);
+        };
+        for id in gone {
+            let previous = self.registered.remove(&id).unwrap_or_default();
+            let previous: Vec<&str> = previous.iter().map(String::as_str).collect();
+            merge(definitions.reload_blocks(&previous, &[]));
+        }
+        for (id, owned) in wanted {
+            let previous = self.registered.get(&id).cloned().unwrap_or_default();
+            let previous: Vec<&str> = previous.iter().map(String::as_str).collect();
+            let values: Vec<Vec<Vec<&str>>> = owned
+                .iter()
+                .map(|block| {
+                    block
+                        .properties
+                        .iter()
+                        .map(|(_, values)| values.iter().map(String::as_str).collect())
+                        .collect()
+                })
+                .collect();
+            let properties: Vec<Vec<(&str, &[&str])>> = owned
+                .iter()
+                .zip(&values)
+                .map(|(block, values)| {
+                    block
+                        .properties
+                        .iter()
+                        .zip(values)
+                        .map(|((name, _), values)| (name.as_str(), values.as_slice()))
+                        .collect()
+                })
+                .collect();
+            let next: Vec<BlockDefinition> = owned
+                .iter()
+                .zip(&properties)
+                .map(|(block, properties)| BlockDefinition {
+                    name: &block.name,
+                    properties,
+                    data: block.data,
+                })
+                .collect();
+            merge(definitions.reload_blocks(&previous, &next));
+            self.registered
+                .insert(id, owned.iter().map(|block| block.name.clone()).collect());
+        }
+        total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use pomme_mods::{ModStorage, discover};
+
+    use super::*;
+
+    fn write_mod(root: &Path, id: &str, blocks: &[(&str, &str)]) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        std::fs::write(
+            dir.join("pomme.mod.json"),
+            format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+        for (name, json) in blocks {
+            std::fs::write(dir.join("blocks").join(format!("{name}.json")), json).unwrap();
+        }
+    }
+
+    fn host(root: &Path) -> ModHost {
+        let storage = ModStorage::new(root.join("data"), root.join("config"));
+        ModHost::new(discover(&root.join("mods")).mods, &storage)
+    }
+
+    #[test]
+    fn a_data_only_mod_registers_its_blocks_under_its_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        write_mod(
+            &root.path().join("mods"),
+            "pipes",
+            &[(
+                "pipe",
+                r#"{"id":"pipe","hardness":2,"light":5,"properties":[{"name":"axis","values":["x","y"]}],"sounds":"copper_block"}"#,
+            )],
+        );
+        let definitions = BlockDefinitions::new();
+        let source = ModRepositorySource::default();
+        let mut blocks = ModBlocks::default();
+        let synced = blocks
+            .sync(&host(root.path()), &definitions, &source)
+            .unwrap();
+        assert!(!synced.assets_changed);
+        assert!(definitions.block_id("pipes:pipe").is_some());
+        assert!(!definitions.is_block_available("pipes:pipe"));
+        definitions.bind_block("pipes:pipe", 40_000).unwrap();
+        assert!(definitions.is_block_available("pipes:pipe"));
+    }
+
+    #[test]
+    fn a_block_with_a_model_and_no_blockstate_gets_that_model_for_every_state() {
+        let root = tempfile::tempdir().unwrap();
+        write_mod(
+            &root.path().join("mods"),
+            "pipes",
+            &[("twin", r#"{"id":"twin","model":"minecraft:block/stone"}"#)],
+        );
+        let host = host(root.path());
+        let assets = host.enabled_packages().map(assets_of).next().unwrap();
+        let blockstate = assets
+            .files
+            .iter()
+            .find(|(path, _)| path == "blockstates/twin.json")
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&blockstate.1).unwrap();
+        assert_eq!(json["variants"][""]["model"], "minecraft:block/stone");
+    }
+
+    #[test]
+    fn syncing_the_same_mods_again_changes_nothing_and_turning_a_mod_off_unloads_its_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let mods = root.path().join("mods");
+        write_mod(&mods, "pipes", &[("pipe", r#"{"id":"pipe"}"#)]);
+        let definitions = BlockDefinitions::new();
+        let source = ModRepositorySource::default();
+        let mut blocks = ModBlocks::default();
+        let mut host = host(root.path());
+        blocks.sync(&host, &definitions, &source).unwrap();
+        assert!(blocks.sync(&host, &definitions, &source).is_none());
+        assert!(definitions.block_id("pipes:pipe").is_some());
+        host.set_turned_off("pipes", true).unwrap();
+        blocks.sync(&host, &definitions, &source).unwrap();
+        definitions.bind_block("pipes:pipe", 40_000).unwrap();
+        assert!(!definitions.is_block_available("pipes:pipe"));
+    }
+
+    #[test]
+    fn a_rejected_property_layout_change_asks_to_rejoin() {
+        let root = tempfile::tempdir().unwrap();
+        let mods = root.path().join("mods");
+        let two = r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y"]}]}"#;
+        let three = r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y","z"]}]}"#;
+        write_mod(&mods, "pipes", &[("pipe", two)]);
+        let definitions = BlockDefinitions::new();
+        let source = ModRepositorySource::default();
+        let mut blocks = ModBlocks::default();
+        blocks
+            .sync(&host(root.path()), &definitions, &source)
+            .unwrap();
+        write_mod(&mods, "pipes", &[("pipe", three)]);
+        blocks.revision = None;
+        let synced = blocks
+            .sync(&host(root.path()), &definitions, &source)
+            .unwrap();
+        assert!(synced.notice.is_some());
+    }
+}

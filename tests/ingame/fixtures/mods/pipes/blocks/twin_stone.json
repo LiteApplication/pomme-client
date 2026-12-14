@@ -1,0 +1,6 @@
+{
+  "id": "twin_stone",
+  "hardness": 1.5,
+  "model": "minecraft:block/stone",
+  "sounds": "stone"
+}
