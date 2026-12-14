@@ -14,6 +14,7 @@ members = [
     "pomme-item",
     "pomme-dirs",
     "pomme-mods",
+    "pomme-cargo",
     "pomme-sdk",
     "pomme-sdk-macros",
     "pomme-protocol",
