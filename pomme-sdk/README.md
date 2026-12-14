@@ -491,7 +491,7 @@ block does not declare. `#[block(<id>)]` marks the handler. It runs on the game 
 when the block is placed, its chunk loads, or a neighbour or the block entity changes, as
 `invalidate_on` says:
 
-```rust
+```rust,ignore
 #[block(pipe)]
 fn pipe(query: &BlockQuery) -> State {
     let above = query.neighbour(Face::Up);
