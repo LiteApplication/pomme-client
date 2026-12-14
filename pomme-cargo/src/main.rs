@@ -58,8 +58,8 @@ enum Command {
         #[arg(long, default_value = DEFAULT_KEY_FILE)]
         out: PathBuf,
     },
-    /// Runs the client on a dev profile with the mod, rebuilding and restarting
-    /// it when a source or asset is saved.
+    /// Runs the client on a dev profile with the mod, rebuilding the mod and
+    /// reloading it in the running client when a source or asset is saved.
     Run {
         #[arg(long, default_value = ".")]
         dir: PathBuf,

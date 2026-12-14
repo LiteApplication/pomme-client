@@ -30,6 +30,7 @@ const NEUTRAL_EFFECTS: [&str; 4] = ["glowing", "bad_omen", "trial_omen", "raid_o
 #[derive(Default)]
 pub struct ModSprites {
     ids: HashMap<String, Option<u32>>,
+    next_id: u32,
     pending: Vec<(u32, RgbaImage)>,
 }
 
@@ -48,12 +49,20 @@ impl ModSprites {
             tracing::warn!(texture, "A mod draws a texture that cannot be loaded");
         }
         let id = image.map(|image| {
-            let id = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
+            let id = self.next_id;
+            self.next_id += 1;
             self.pending.push((id, image));
             id
         });
         self.ids.insert(texture.to_owned(), id);
         id.map(SpriteId::Mod)
+    }
+
+    /// Forgets the images of a mod, so a reload that changed them draws the
+    /// new ones.
+    pub fn forget_mod(&mut self, mod_id: &str) {
+        let prefix = format!("{mod_id}:");
+        self.ids.retain(|texture, _| !texture.starts_with(&prefix));
     }
 
     pub fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
@@ -442,6 +451,26 @@ mod tests {
 
     use super::*;
     use crate::ui::hud::LayerSpan;
+
+    #[test]
+    fn forgetting_a_mod_drops_its_images_and_keeps_numbers_unique() {
+        let mut sprites = ModSprites::default();
+        sprites.ids.extend([
+            ("cam:icon.png".to_owned(), Some(0)),
+            ("cam:missing.png".to_owned(), None),
+            ("other:icon.png".to_owned(), Some(1)),
+            ("minecraft:textures/item/apple.png".to_owned(), Some(2)),
+        ]);
+        sprites.next_id = 3;
+        sprites.forget_mod("cam");
+        let mut left: Vec<_> = sprites.ids.keys().cloned().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["minecraft:textures/item/apple.png", "other:icon.png"]
+        );
+        assert_eq!(sprites.next_id, 3);
+    }
 
     fn layout() -> HudLayout {
         HudLayout {

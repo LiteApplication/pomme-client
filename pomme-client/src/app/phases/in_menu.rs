@@ -113,6 +113,7 @@ pub fn update_menu(
 
     let menu_input = core.build_menu_input(dt);
     sync_resource_packs(core);
+    mod_host::update_mods(core);
     mod_host::sync_mod_list(core);
 
     let result = core

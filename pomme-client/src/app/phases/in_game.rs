@@ -3655,6 +3655,7 @@ pub fn update_game(
     let disconnect_reason =
         core.drain_network_events(connection, None, &mut gfx.renderer, &gfx.window, game);
     crate::ui::menu::sync_resource_packs(core);
+    mod_host::update_mods(core);
     mod_host::sync_mod_list(core);
     if let Some(reason) = disconnect_reason {
         return GameUpdateResult::Disconnected { reason };

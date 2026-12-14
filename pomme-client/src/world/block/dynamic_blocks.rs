@@ -37,6 +37,35 @@ pub enum BlockRegistrationError {
 
 type Layout = Vec<(&'static str, Vec<&'static str>)>;
 
+pub struct BlockDefinition<'a> {
+    pub name: &'a str,
+    pub properties: &'a [(&'a str, &'a [&'a str])],
+    pub data: DynamicBlockData,
+}
+
+/// What reloading the blocks of a mod did. A block whose properties changed
+/// keeps the old layout, since the world's states were numbered with it, until
+/// the player rejoins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockReload {
+    pub reloaded: Vec<String>,
+    pub unloaded: Vec<String>,
+    pub rejoin: Vec<String>,
+    pub rejected: Vec<(String, BlockRegistrationError)>,
+}
+
+impl BlockReload {
+    #[must_use]
+    pub fn needs_rejoin(&self) -> Option<String> {
+        (!self.rejoin.is_empty()).then(|| {
+            format!(
+                "Rejoin the world to use the new properties of {}: they keep the old ones until then.",
+                self.rejoin.join(", ")
+            )
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     name: &'static str,
@@ -135,6 +164,28 @@ impl DynamicBlocks {
         };
         self.generation += 1;
         self.entries[id].data.take().is_some()
+    }
+
+    /// Swaps a mod's blocks for the ones its new version declares: a name it
+    /// still declares keeps its id, with the new data when its properties are
+    /// the same, a name it dropped is unloaded.
+    pub fn reload_blocks(&mut self, previous: &[&str], next: &[BlockDefinition]) -> BlockReload {
+        let mut reload = BlockReload::default();
+        for name in previous {
+            if !next.iter().any(|block| block.name == *name) && self.unload_block(name) {
+                reload.unloaded.push((*name).to_owned());
+            }
+        }
+        for block in next {
+            match self.add_block(block.name, block.properties, block.data) {
+                Ok(_) => reload.reloaded.push(block.name.to_owned()),
+                Err(BlockRegistrationError::LayoutChanged) => {
+                    reload.rejoin.push(block.name.to_owned());
+                }
+                Err(error) => reload.rejected.push((block.name.to_owned(), error)),
+            }
+        }
+        reload
     }
 
     pub fn clear_bindings(&mut self) {
@@ -382,6 +433,72 @@ mod tests {
         assert_eq!(props(103), ("south", "true"));
         assert!(states.data(state(104)).is_none());
         assert!(states.data(state(99)).is_none());
+    }
+
+    const WIDE: [&str; 3] = ["north", "south", "east"];
+
+    fn definition<'a>(
+        name: &'a str,
+        properties: &'a [(&'a str, &'a [&'a str])],
+    ) -> BlockDefinition<'a> {
+        BlockDefinition {
+            name,
+            properties,
+            data: DynamicBlockData::default(),
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_ids_of_blocks_with_the_same_properties_and_unloads_dropped_ones() {
+        let mut blocks = blocks_with_machine(100);
+        blocks
+            .add_block("mod:other", &[], DynamicBlockData::default())
+            .unwrap();
+        let machine_id = blocks.id_of("mod:machine").unwrap();
+        let before = blocks.generation();
+        let machine = machine();
+        let reload = blocks.reload_blocks(
+            &["mod:machine", "mod:other"],
+            &[definition("mod:machine", &machine)],
+        );
+        assert_eq!(reload.reloaded, ["mod:machine"]);
+        assert_eq!(reload.unloaded, ["mod:other"]);
+        assert!(reload.rejoin.is_empty() && reload.rejected.is_empty());
+        assert_eq!(reload.needs_rejoin(), None);
+        assert_eq!(blocks.id_of("mod:machine"), Some(machine_id));
+        assert!(blocks.is_available("mod:machine"));
+        assert!(!blocks.is_available("mod:other"));
+        assert!(blocks.generation() > before);
+    }
+
+    #[test]
+    fn a_reload_that_changes_properties_keeps_the_old_ones_and_asks_for_a_rejoin() {
+        let mut blocks = blocks_with_machine(100);
+        let wide: [(&str, &[&str]); 1] = [("facing", &WIDE)];
+        let reload = blocks.reload_blocks(&["mod:machine"], &[definition("mod:machine", &wide)]);
+        assert_eq!(reload.rejoin, ["mod:machine"]);
+        assert!(reload.reloaded.is_empty());
+        assert_eq!(
+            reload.needs_rejoin().as_deref(),
+            Some(
+                "Rejoin the world to use the new properties of mod:machine: they keep the old ones until then."
+            )
+        );
+        assert!(blocks.is_available("mod:machine"));
+        assert_eq!(
+            blocks.publish(100).data(state(103)).map(|s| s.id),
+            Some("mod:machine")
+        );
+    }
+
+    #[test]
+    fn a_reload_reports_a_block_that_cannot_be_registered() {
+        let mut blocks = DynamicBlocks::default();
+        let reload = blocks.reload_blocks(&[], &[definition("", &[])]);
+        assert_eq!(
+            reload.rejected,
+            [(String::new(), BlockRegistrationError::EmptyName)]
+        );
     }
 
     #[test]
