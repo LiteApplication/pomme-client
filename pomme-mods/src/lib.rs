@@ -4,6 +4,8 @@
 
 mod discovery;
 #[cfg(feature = "host")]
+mod events;
+#[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
 mod imports;
@@ -15,6 +17,8 @@ mod storage;
 mod wasi;
 
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
+#[cfg(feature = "host")]
+pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
 pub use host::{Lifecycle, LoadFailure, ModEntry, ModHost, ModInput, ModView};
 #[cfg(feature = "host")]

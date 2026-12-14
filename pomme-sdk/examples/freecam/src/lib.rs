@@ -2,7 +2,8 @@ mod smoothing;
 
 use std::cell::RefCell;
 
-use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
+use pomme_sdk::keys::{KeyMapping, KeyMappingHelper};
+use pomme_sdk::{InputFrame, RenderView, hook, info, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
@@ -69,6 +70,7 @@ impl Keys {
 struct State {
     speed: f64,
     smoothing: f64,
+    toggle: Option<KeyMapping>,
     last_view: Option<RenderView>,
     keys: Keys,
     /// Where the camera is going: moved by the keys and the look.
@@ -93,6 +95,9 @@ fn load_settings() {
 
 #[lifecycle(register)]
 fn register() {
+    STATE.with_borrow_mut(|state| {
+        state.toggle = Some(KeyMappingHelper::register_key_mapping(ids::KEY_TOGGLE));
+    });
     load_settings();
 }
 
@@ -136,8 +141,8 @@ fn freecam(view: &mut RenderView) {
 
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
-    let toggled = keys::take_clicks(ids::KEY_TOGGLE) % 2 == 1;
     STATE.with_borrow_mut(|state| {
+        let toggled = state.toggle.map_or(0, KeyMapping::take_clicks) % 2 == 1;
         if toggled {
             let start = match (&state.target, &state.last_view) {
                 (None, Some(view)) => Some(Camera::of(view)),
