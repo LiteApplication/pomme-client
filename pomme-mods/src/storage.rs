@@ -262,6 +262,7 @@ mod tests {
     use super::*;
     use crate::blocks::BlockSet;
     use crate::manifest::Manifest;
+    use crate::screens::ScreenSet;
 
     fn zip_package(root: &Path, entries: &[&str]) -> ModPackage {
         let path = root.join("pack.zip");
@@ -278,6 +279,7 @@ mod tests {
             .unwrap(),
             source: ModSource::Zip(path),
             blocks: BlockSet::default(),
+            screens: ScreenSet::default(),
         }
     }
 

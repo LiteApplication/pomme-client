@@ -458,9 +458,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::BlockSet;
     use crate::discovery::ModSource;
     use crate::manifest::Manifest;
+    use crate::{BlockSet, ScreenSet};
 
     fn pkg(id: &str, version: &str, extra: &str) -> ModPackage {
         let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{version}"{extra}}}"#);
@@ -468,6 +468,7 @@ mod tests {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(PathBuf::from(id)),
             blocks: BlockSet::default(),
+            screens: ScreenSet::default(),
         }
     }
 

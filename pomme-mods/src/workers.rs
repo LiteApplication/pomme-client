@@ -23,6 +23,7 @@ use crate::imports::ModKeys;
 use crate::manifest::MAIN_INSTANCE;
 use crate::payload::ModPayloads;
 use crate::registry::ModBindings;
+use crate::screen_ui::ScreenControl;
 use crate::segments::{Readable, Segments};
 use crate::settings::{ModSettings, SettingDecl};
 use crate::storage::Quota;
@@ -202,6 +203,7 @@ impl WorkerSeed {
             mounts,
             payloads: ModPayloads::default(),
             bindings: ModBindings::default(),
+            screens: ScreenControl::default(),
             segments: Arc::clone(&self.segments),
             readable: self.readable.clone(),
             worker: link,

@@ -233,7 +233,7 @@ pub(crate) const MAX_TEXT_BYTES: usize = 256;
 pub(crate) const MAX_TOOLTIP_LINES: usize = 32;
 pub(crate) const MAX_SPANS_PER_LINE: usize = 16;
 
-fn truncate_at_boundary(text: &mut String, max: usize) {
+pub(crate) fn truncate_at_boundary(text: &mut String, max: usize) {
     if text.len() > max {
         let end = (0..=max)
             .rev()
