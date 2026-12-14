@@ -82,6 +82,8 @@ interface events {
         player-experience(player-experience),
         game-mode-changed(u8),
         dimension-changed(string),
+        screen-opened(string),
+        screen-closed(string),
     }
 
     on-event: func(event: event);
@@ -281,6 +283,57 @@ interface tooltip {
     item-tooltip: func(stack: item-stack, advanced: bool) -> list<line>;
 }
 
+interface screens {
+    use draw.{op};
+
+    /// The screen is named `minecraft:pause`, the menu of a content mod
+    /// (`<mod id>:<name>`), `minecraft:container` for the vanilla ones, or
+    /// `<mod id>:<name>` of a screen its mod opened. The rectangle is the
+    /// panel every returned coordinate is relative to; for the pause menu and
+    /// a plain mod screen it is the whole gui area.
+    record screen-frame {
+        screen: string,
+        width: s32,
+        height: s32,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        mouse-x: s32,
+        mouse-y: s32,
+        ticks: u64,
+    }
+
+    record button {
+        id: string,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        label: string,
+        enabled: bool,
+    }
+
+    record screen-ui {
+        ops: list<op>,
+        buttons: list<button>,
+    }
+
+    draw-screen: func(frame: screen-frame) -> screen-ui;
+    clicked: func(screen: string, button: string);
+}
+
+interface screen-control {
+    enum screen-error {
+        not-yours,
+        unknown,
+        full,
+    }
+
+    open: func(screen: string) -> result<_, screen-error>;
+    close: func();
+}
+
 interface block-handler {
     record neighbour {
         block: string,
@@ -409,6 +462,11 @@ interface registry {
     /// the order its states are numbered. The client refuses the binding
     /// when they differ from the mod's block file.
     bind-block: func(block: string, first-state: u32, properties: list<tuple<string, list<string>>>) -> result<_, bind-error>;
+
+    /// Tells the client the registry id the server gives the menu type of a
+    /// content mod, as its open-screen packet carries it. The menu is the
+    /// `<mod id>:<name>` of one of the mod's screen layouts.
+    bind-menu: func(menu: string, id: u32) -> result<_, bind-error>;
 }
 
 interface state {
@@ -450,6 +508,7 @@ world mod-world {
     import log;
     import payload;
     import registry;
+    import screen-control;
     import state;
     import worker;
     import keybinds;
@@ -466,6 +525,7 @@ world mod-world {
     export input;
     export hud;
     export tooltip;
+    export screens;
     export block-handler;
     export payload-handler;
     export worker-handler;

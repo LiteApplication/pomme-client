@@ -22,6 +22,15 @@ pub struct BlockBinding {
     pub properties: Vec<(String, Vec<String>)>,
 }
 
+/// A menu type of a content mod and the registry id the server gives it,
+/// as its open-screen packet carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuBinding {
+    /// `<mod id>:<menu name>`.
+    pub menu: String,
+    pub id: u32,
+}
+
 #[derive(ComponentType, Lift, Lower, Debug, Clone, Copy, PartialEq, Eq)]
 #[component(enum)]
 #[repr(u8)]
@@ -32,11 +41,12 @@ pub(crate) enum BindError {
     Full,
 }
 
-/// The bindings a bridge made since the client last took them.
+/// The block and menu bindings a bridge made since the client last took them.
 #[derive(Default)]
 pub(crate) struct ModBindings {
     bridge: bool,
     queued: Vec<BlockBinding>,
+    menus: Vec<MenuBinding>,
 }
 
 impl ModBindings {
@@ -44,22 +54,38 @@ impl ModBindings {
         Self {
             bridge,
             queued: Vec::new(),
+            menus: Vec::new(),
         }
     }
 
-    fn bind(&mut self, binding: BlockBinding) -> Result<(), BindError> {
+    fn check_room(&self, queued: usize) -> Result<(), BindError> {
         if !self.bridge {
             return Err(BindError::NotABridge);
         }
-        if self.queued.len() >= MAX_QUEUED_BINDINGS {
+        if queued >= MAX_QUEUED_BINDINGS {
             return Err(BindError::Full);
         }
+        Ok(())
+    }
+
+    fn bind(&mut self, binding: BlockBinding) -> Result<(), BindError> {
+        self.check_room(self.queued.len())?;
         self.queued.push(binding);
+        Ok(())
+    }
+
+    fn bind_menu(&mut self, binding: MenuBinding) -> Result<(), BindError> {
+        self.check_room(self.menus.len())?;
+        self.menus.push(binding);
         Ok(())
     }
 
     pub(crate) fn take(&mut self) -> Vec<BlockBinding> {
         std::mem::take(&mut self.queued)
+    }
+
+    pub(crate) fn take_menus(&mut self) -> Vec<MenuBinding> {
+        std::mem::take(&mut self.menus)
     }
 }
 
@@ -115,6 +141,13 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
                 properties,
             };
             Ok((store.data_mut().bindings.bind(binding),))
+        },
+    )?;
+    registry.func_wrap(
+        "bind-menu",
+        |mut store: StoreContextMut<'_, ModState>, (menu, id): (String, u32)| {
+            let binding = MenuBinding { menu, id };
+            Ok((store.data_mut().bindings.bind_menu(binding),))
         },
     )?;
     Ok(())
@@ -184,5 +217,29 @@ mod tests {
         assert_eq!(bridge.bind(binding(0)), Err(BindError::Full));
         assert_eq!(bridge.take().len(), MAX_QUEUED_BINDINGS);
         assert!(bridge.take().is_empty());
+    }
+
+    #[test]
+    fn menu_bindings_are_for_bridges_and_bounded_apart_from_the_blocks() {
+        let menu = |n: u32| MenuBinding {
+            menu: "vault:vault".into(),
+            id: n,
+        };
+        let mut plain = ModBindings::new(false);
+        assert_eq!(plain.bind_menu(menu(1)), Err(BindError::NotABridge));
+        let mut bridge = ModBindings::new(true);
+        for n in 0..MAX_QUEUED_BINDINGS {
+            assert_eq!(bridge.bind_menu(menu(n as u32)), Ok(()));
+        }
+        assert_eq!(bridge.bind_menu(menu(0)), Err(BindError::Full));
+        let block = BlockBinding {
+            block: "vault:vault".into(),
+            first_state: 1,
+            properties: Vec::new(),
+        };
+        assert_eq!(bridge.bind(block), Ok(()));
+        assert_eq!(bridge.take_menus().len(), MAX_QUEUED_BINDINGS);
+        assert!(bridge.take_menus().is_empty());
+        assert_eq!(bridge.take().len(), 1);
     }
 }

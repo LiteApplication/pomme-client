@@ -454,7 +454,7 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
 }
 
-fn is_name(text: &str) -> bool {
+pub(crate) fn is_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(is_name_byte)
 }
 
@@ -466,7 +466,7 @@ fn is_path(text: &str) -> bool {
             .all(|part| !part.is_empty() && part != ".." && part.bytes().all(allowed))
 }
 
-fn is_resource_id(text: &str) -> bool {
+pub(crate) fn is_resource_id(text: &str) -> bool {
     match text.split_once(':') {
         Some((namespace, path)) => is_name(namespace) && is_path(path),
         None => is_path(text),

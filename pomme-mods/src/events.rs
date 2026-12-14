@@ -63,4 +63,8 @@ pub enum ModEvent {
     GameModeChanged(u8),
     #[component(name = "dimension-changed")]
     DimensionChanged(String),
+    #[component(name = "screen-opened")]
+    ScreenOpened(String),
+    #[component(name = "screen-closed")]
+    ScreenClosed(String),
 }
