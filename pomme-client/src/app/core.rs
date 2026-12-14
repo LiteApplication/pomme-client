@@ -65,6 +65,7 @@ use crate::ui::server_list::{JoinedServer, ServerPackStatus};
 use crate::ui::text::InlineObject;
 use crate::user::UserData;
 use crate::world::block::block_registry::BlockDefinitions;
+use crate::world::block::render_assets::BlockCacheMode;
 use crate::world::block_entity::PotWobble;
 use crate::world::chunk::ChunkStore;
 use crate::world::environment::EnvironmentProbe;
@@ -2649,8 +2650,17 @@ impl AppCore {
         self.complete_resource_selection();
     }
 
-    pub(crate) fn use_vanilla_block_cache(&self) -> bool {
-        self.active_custom_resource_ids.is_empty()
+    /// What the block caches may hold: the stock assets alone, or those with
+    /// the mods' packs added to them, but not a pack of the player's.
+    pub(crate) fn block_cache_mode(&self) -> BlockCacheMode {
+        let ids = &self.active_custom_resource_ids;
+        if ids.is_empty() {
+            BlockCacheMode::Vanilla
+        } else if ids.iter().all(|id| self.mod_resources.is_mod_pack(id)) {
+            BlockCacheMode::VanillaWithMods
+        } else {
+            BlockCacheMode::Off
+        }
     }
 
     fn reload_pack_assets(
