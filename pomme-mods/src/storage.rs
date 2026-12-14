@@ -66,20 +66,28 @@ impl WorldKey {
 
 /// Where mods keep files. `<root>/<id>/` is a mod's `/data` and
 /// `<root>/<id>/worlds/<key>/` its `/world`; `<root>/.package-cache/<id>/`
-/// holds a zip mod's contents, extracted for its read-only `/mod`.
+/// holds a zip mod's contents, extracted for its read-only `/mod`. A mod's
+/// settings are `<config_dir>/<id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModStorage {
     pub root: PathBuf,
+    pub config_dir: PathBuf,
     pub quota_bytes: u64,
 }
 
 impl ModStorage {
     #[must_use]
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, config_dir: PathBuf) -> Self {
         Self {
             root,
+            config_dir,
             quota_bytes: DEFAULT_QUOTA_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn config_file(&self, id: &str) -> PathBuf {
+        self.config_dir.join(format!("{id}.json"))
     }
 
     #[must_use]
@@ -317,7 +325,7 @@ mod tests {
     #[test]
     fn size_and_clear_cover_nested_files() {
         let root = TempDir::new().unwrap();
-        let storage = ModStorage::new(root.path().to_owned());
+        let storage = ModStorage::new(root.path().to_owned(), root.path().join("config"));
         let nested = storage.world_dir("m", &WorldKey::singleplayer("w"));
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("a"), [0; 10]).unwrap();
@@ -332,7 +340,7 @@ mod tests {
     #[test]
     fn zip_packages_extract_without_escaping() {
         let root = TempDir::new().unwrap();
-        let storage = ModStorage::new(root.path().join("mod-data"));
+        let storage = ModStorage::new(root.path().join("mod-data"), root.path().join("config"));
         let package = zip_package(root.path(), &["mod.wasm", "sub/x.txt", "../evil.txt"]);
         let dir = storage.package_dir(&package).unwrap();
         assert!(dir.join("mod.wasm").is_file());

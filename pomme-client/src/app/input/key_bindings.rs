@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use super::action::{
-    ActionCategory, ActionRegistry, DynamicActionDef, DynamicActionHandle, RegisterError,
+    ActionRegistry, DynamicActionDef, DynamicActionHandle, KeybindCategory, RegisterError,
 };
 use super::{Action, InputKey, ModActionId};
 
@@ -62,7 +62,7 @@ impl KeybindTarget {
 #[derive(Clone)]
 pub struct KeybindRow {
     pub target: KeybindTarget,
-    pub category: ActionCategory,
+    pub category: KeybindCategory,
     pub display: Cow<'static, str>,
     pub bound: Option<InputKey>,
     pub is_default: bool,
@@ -96,8 +96,8 @@ impl KeybindRow {
     /// `KeyMapping.compareTo`: category, action priority, localized name.
     fn compare_ui(&self, other: &Self) -> std::cmp::Ordering {
         self.category
-            .ui_order()
-            .cmp(&other.category.ui_order())
+            .sort_key()
+            .cmp(&other.category.sort_key())
             .then_with(|| self.ui_order.cmp(&other.ui_order))
             .then_with(|| self.display.cmp(&other.display))
     }
@@ -432,7 +432,7 @@ impl KeyBindings {
             .filter(|binding| binding.action.listed())
             .map(|binding| KeybindRow {
                 target: KeybindTarget::Static(binding.action),
-                category: binding.action.category(),
+                category: binding.action.category().into(),
                 display: binding.action.display_name(),
                 bound: binding.inputs.first().copied(),
                 is_default: self.is_default(binding.action),
@@ -443,7 +443,7 @@ impl KeyBindings {
                     .filter(|entry| entry.def.listed)
                     .map(|entry| KeybindRow {
                         target: KeybindTarget::Dynamic(entry.id.clone()),
-                        category: entry.def.category,
+                        category: entry.def.category.clone(),
                         display: entry.def.display.clone().resolve(),
                         bound: entry.inputs.first().copied(),
                         is_default: self.is_default_dynamic(entry.id),
@@ -517,6 +517,7 @@ mod tests {
 
     use winit::keyboard::KeyCode;
 
+    use super::super::action::ActionCategory;
     use super::*;
 
     fn load(json: &str) -> KeyBindings {
@@ -854,6 +855,29 @@ mod tests {
     }
 
     #[test]
+    fn mod_categories_follow_the_catalog_and_sort_by_name() {
+        let mut bindings = KeyBindings::default();
+        for (id, category) in [("zed:a", "Zed"), ("alpha:a", "Alpha"), ("alpha:b", "Alpha")] {
+            let mut def = DynamicActionDef::for_test(id, vec![]);
+            def.category = KeybindCategory::Mod(category.to_owned());
+            bindings.register(def).unwrap();
+        }
+        let rows = bindings.rows();
+        let tail: Vec<_> = rows
+            .iter()
+            .rev()
+            .take(3)
+            .map(|row| row.category.display_name().into_owned())
+            .collect();
+        assert_eq!(tail, ["Zed", "Alpha", "Alpha"]);
+        let last_catalog = rows
+            .iter()
+            .rposition(|row| matches!(row.category, KeybindCategory::Catalog(_)))
+            .unwrap();
+        assert_eq!(last_catalog, rows.len() - 4);
+    }
+
+    #[test]
     fn rows_list_a_mod_action_under_its_category_and_target_edits_it() {
         let mut bindings = KeyBindings::default();
         let wave = live(
@@ -864,7 +888,7 @@ mod tests {
         let target = KeybindTarget::Dynamic(wave.clone());
         let rows = bindings.rows();
         let row = rows.iter().find(|row| row.target == target).unwrap();
-        assert_eq!(row.category, ActionCategory::Miscellaneous);
+        assert_eq!(row.category, ActionCategory::Miscellaneous.into());
         assert!(row.is_default);
         assert_eq!(
             rows.iter()
@@ -873,16 +897,16 @@ mod tests {
             Action::ALL.iter().filter(|action| action.listed()).count()
         );
         let position = rows.iter().position(|row| row.target == target).unwrap();
-        let order = row.category.ui_order();
+        let order = row.category.sort_key();
         assert!(
             rows[..position]
                 .iter()
-                .all(|row| row.category.ui_order() <= order)
+                .all(|row| row.category.sort_key() <= order)
         );
         assert!(
             rows[position..]
                 .iter()
-                .all(|row| row.category.ui_order() >= order)
+                .all(|row| row.category.sort_key() >= order)
         );
 
         target.set(&mut bindings, vec![InputKey::Keyboard(KeyCode::KeyH)]);

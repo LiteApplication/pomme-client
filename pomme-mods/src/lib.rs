@@ -5,7 +5,10 @@
 mod discovery;
 #[cfg(feature = "host")]
 mod host;
+#[cfg(feature = "host")]
+mod imports;
 mod manifest;
+mod settings;
 #[cfg(feature = "host")]
 mod storage;
 #[cfg(feature = "host")]
@@ -13,9 +16,12 @@ mod wasi;
 
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
 #[cfg(feature = "host")]
-pub use host::{Lifecycle, ModHost, ModInput, ModView};
+pub use host::{Lifecycle, LoadFailure, ModEntry, ModHost, ModInput, ModView};
+#[cfg(feature = "host")]
+pub use imports::KeyState;
 pub use manifest::{
     Capability, Hook, KeybindDecl, Manifest, ManifestError, ServerRequirement, VersionRange,
 };
+pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
 #[cfg(feature = "host")]
 pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};

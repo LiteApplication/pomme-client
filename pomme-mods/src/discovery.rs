@@ -19,7 +19,7 @@ pub enum ModSource {
     Zip(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModPackage {
     pub manifest: Manifest,
     pub source: ModSource,

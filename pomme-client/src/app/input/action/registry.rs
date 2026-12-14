@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::{ActionCategory, DisplayText};
+use super::{DisplayText, KeybindCategory};
 use crate::app::input::{InputKey, ModActionId};
 
 /// Display metadata and default inputs a mod registers for one action.
@@ -17,7 +17,7 @@ pub struct DynamicActionDef {
     pub id: ModActionId,
     /// Shown on the Key Binds screen under the action's category.
     pub display: DisplayText<'static>,
-    pub category: ActionCategory,
+    pub category: KeybindCategory,
     pub listed: bool,
     /// Priority within the category; equal priorities sort by localized name.
     pub ui_order: i32,
@@ -31,13 +31,15 @@ pub struct DynamicActionDef {
 #[cfg(test)]
 impl DynamicActionDef {
     pub(crate) fn for_test(id: &str, defaults: Vec<InputKey>) -> Self {
+        use super::ActionCategory;
+
         Self {
             id: ModActionId::parse(id).unwrap(),
             display: DisplayText {
                 translation_id: None,
                 fallback: std::borrow::Cow::Borrowed("Mod Action"),
             },
-            category: ActionCategory::Miscellaneous,
+            category: ActionCategory::Miscellaneous.into(),
             listed: true,
             ui_order: 0,
             defaults,
@@ -183,6 +185,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::app::input::action::ActionCategory;
     use crate::app::input::{Action, ActionId};
 
     fn id(namespace: &str, path: &str) -> ModActionId {
@@ -196,7 +199,7 @@ mod tests {
                 translation_id: None,
                 fallback: Cow::Borrowed("Test Action"),
             },
-            category: ActionCategory::Miscellaneous,
+            category: ActionCategory::Miscellaneous.into(),
             listed: true,
             ui_order: 0,
             defaults: vec![],

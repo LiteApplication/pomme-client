@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
-use pomme_dirs::{MOD_DATA_DIR, MODS_DIR};
+use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
 use pomme_mods::{Lifecycle, ModHost, ModStorage, WorldKey, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
@@ -22,7 +22,7 @@ use crate::app::input::{
 use crate::app::level_load::ReadyInputs;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
+use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::chat_component::ComponentText;
@@ -63,14 +63,12 @@ use crate::world::environment::EnvironmentProbe;
 
 /// A server pack's status, as `ServerboundResourcePackPacket`.
 fn load_mods(game_dir: &Path) -> ModHost {
+    let storage = ModStorage::new(game_dir.join(MOD_DATA_DIR), game_dir.join(CONFIG_DIR));
     let discovery = discover(&game_dir.join(MODS_DIR));
     for failure in &discovery.failures {
         tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
     }
-    ModHost::new(
-        discovery.mods,
-        &ModStorage::new(game_dir.join(MOD_DATA_DIR)),
-    )
+    ModHost::new(discovery.mods, &storage)
 }
 
 fn send_pack_status(connection: &ConnectionHandle, id: uuid::Uuid, action: ResourcePackAction) {
@@ -1280,6 +1278,7 @@ impl AppCore {
         let resources = ReloadableResourceManager::new(pack_type);
 
         let mut input = InputState::new();
+        mod_host::register_keybinds(&mut input.key_bindings, &mods);
         let menu = MainMenu::new(
             &data_dirs.game_dir,
             data_dirs.bedrock_assets_dir.clone(),

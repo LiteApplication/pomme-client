@@ -1,32 +1,13 @@
 mod smoothing;
 
 use std::cell::RefCell;
-use std::fs;
-use std::path::PathBuf;
 
-use pomme_sdk::{InputFrame, RenderView, hook, lifecycle, mod_main, paths};
-use serde::{Deserialize, Serialize};
+use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
 const MAX_PITCH: f64 = 90.0;
 const TICKS_PER_SECOND: f64 = 20.0;
-
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-struct Config {
-    speed: f64,
-    smoothing: f64,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            speed: 0.5,
-            smoothing: 0.15,
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Camera {
@@ -86,40 +67,38 @@ impl Keys {
 
 #[derive(Default)]
 struct State {
-    config: Config,
+    speed: f64,
+    smoothing: f64,
     last_view: Option<RenderView>,
     keys: Keys,
     /// Where the camera is going: moved by the keys and the look.
     target: Option<Camera>,
     /// Where the camera is drawn: eased towards the target.
     shown: Option<Camera>,
-    chord_held: bool,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-fn config_path() -> PathBuf {
-    PathBuf::from(paths::DATA).join("config.json")
+fn load_settings() {
+    let speed = ids::SETTING_SPEED.get();
+    let smoothing = ids::SETTING_SMOOTHING.get();
+    info(&format!("freecam speed {speed}, smoothing {smoothing}"));
+    STATE.with_borrow_mut(|state| {
+        state.speed = speed;
+        state.smoothing = smoothing;
+    });
 }
 
 #[lifecycle(register)]
-fn load_config() {
-    let config = fs::read_to_string(config_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    let config = config.unwrap_or_else(|| {
-        let config = Config::default();
-        if let Ok(text) = serde_json::to_string_pretty(&config)
-            && let Err(error) = fs::write(config_path(), text)
-        {
-            eprintln!("freecam: cannot save the config: {error}");
-        }
-        config
-    });
-    println!("freecam ready, speed {}", config.speed);
-    STATE.with_borrow_mut(|state| state.config = config);
+fn register() {
+    load_settings();
+}
+
+#[lifecycle(config_changed)]
+fn config_changed() {
+    load_settings();
 }
 
 fn step(state: &mut State, seconds: f64) {
@@ -130,7 +109,7 @@ fn step(state: &mut State, seconds: f64) {
     let yaw = target.yaw.to_radians();
     let forward = f64::from(i8::from(keys.forward) - i8::from(keys.backward));
     let strafe = f64::from(i8::from(keys.left) - i8::from(keys.right));
-    let distance = state.config.speed * TICKS_PER_SECOND * seconds;
+    let distance = state.speed * TICKS_PER_SECOND * seconds;
     target.x += (-yaw.sin() * forward + yaw.cos() * strafe) * distance;
     target.z += (yaw.cos() * forward + yaw.sin() * strafe) * distance;
     target.y += f64::from(i8::from(keys.up) - i8::from(keys.down)) * distance;
@@ -145,7 +124,7 @@ fn freecam(view: &mut RenderView) {
             state.last_view = Some(*view);
             return;
         };
-        let shown = shown.eased_to(target, smoothing::blend(state.config.smoothing, seconds));
+        let shown = shown.eased_to(target, smoothing::blend(state.smoothing, seconds));
         state.shown = Some(shown);
         view.x = shown.x;
         view.y = shown.y;
@@ -155,13 +134,11 @@ fn freecam(view: &mut RenderView) {
     });
 }
 
-// TODO: toggle through the `ids::KEY_TOGGLE` keybind once the host has a
-// keybind import.
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
+    let toggled = keys::take_clicks(ids::KEY_TOGGLE) % 2 == 1;
     STATE.with_borrow_mut(|state| {
-        let chord = frame.jump && frame.sneak;
-        if chord && !state.chord_held {
+        if toggled {
             let start = match (&state.target, &state.last_view) {
                 (None, Some(view)) => Some(Camera::of(view)),
                 _ => None,
@@ -170,7 +147,6 @@ fn hold_player(frame: &mut InputFrame) {
             state.shown = start;
             state.keys = Keys::default();
         }
-        state.chord_held = chord;
         let Some(target) = &mut state.target else {
             return;
         };
