@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
 use crate::app::core::DisplayMode;
-use crate::app::input::{Action, ControlOptions, KeyBindings};
+use crate::app::input::{Action, ControlOptions, KeyBindings, KeybindTarget};
 use crate::audio::SoundCategory;
 use crate::renderer::CloudMode;
 use crate::renderer::pipelines::menu_overlay::{
@@ -876,7 +876,7 @@ impl Default for SkinOptions {
 }
 
 pub struct MainMenu {
-    action_binding: Option<Action>,
+    action_binding: Option<KeybindTarget>,
     username: String,
     version: String,
     screen: Screen,
@@ -1087,7 +1087,7 @@ impl MainMenu {
         // boot.
         let ping_results: PingResults = Default::default();
         let settings = load_settings(game_dir);
-        *key_bindings = settings.key_bindings;
+        key_bindings.apply_saved(settings.key_bindings);
         let mut menu = Self {
             action_binding: None,
             username,

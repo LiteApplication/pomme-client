@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 
 /// A language-table lookup key, not an action or physical-input identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,6 +26,113 @@ impl ActionId {
 
     pub const fn as_str(self) -> &'static str {
         self.0
+    }
+}
+
+/// Stable identity of an action registered by a mod: a non-empty namespace and
+/// path joined by one colon. Unlike [`ActionId`] it owns its text because mods
+/// register and unregister at runtime.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModActionId {
+    namespace: String,
+    path: String,
+}
+
+/// Why a saved string is not a namespaced mod action id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModActionIdError {
+    id: String,
+}
+
+impl fmt::Display for ModActionIdError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "invalid namespaced action id: {}", self.id)
+    }
+}
+
+impl std::error::Error for ModActionIdError {}
+
+impl ModActionId {
+    /// `namespace:path`, both non-empty and drawn from `[a-z0-9_.-]`, like a
+    /// resource location and vanilla's own `key.*` ids.
+    pub fn new(namespace: &str, path: &str) -> Result<Self, ModActionIdError> {
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
+        };
+        if valid(namespace) && valid(path) {
+            Ok(Self {
+                namespace: namespace.to_owned(),
+                path: path.to_owned(),
+            })
+        } else {
+            Err(ModActionIdError {
+                id: format!("{namespace}:{path}"),
+            })
+        }
+    }
+
+    pub fn parse(id: &str) -> Result<Self, ModActionIdError> {
+        let Some((namespace, path)) = id.split_once(':') else {
+            return Err(ModActionIdError { id: id.to_owned() });
+        };
+        Self::new(namespace, path)
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    #[allow(dead_code)]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The serialized form, `namespace:path`.
+    pub fn as_str(&self) -> String {
+        format!("{}:{}", self.namespace, self.path)
+    }
+}
+
+impl fmt::Display for ModActionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.namespace, self.path)
+    }
+}
+
+impl std::str::FromStr for ModActionId {
+    type Err = ModActionIdError;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        Self::parse(id)
+    }
+}
+
+impl serde::Serialize for ModActionId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ModActionId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ModActionId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a namespaced action id like \"modid:action\"")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                ModActionId::parse(value).map_err(|error| E::custom(error.to_string()))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
     }
 }
 
