@@ -189,8 +189,7 @@ impl ModBlocks {
 
     fn cache(&mut self, cache: &BlockCache) -> &'static BlockCache {
         let key = format!("{cache:?}");
-        *self
-            .caches
+        self.caches
             .entry(key)
             .or_insert_with(|| Box::leak(Box::new(cache.clone())))
     }
