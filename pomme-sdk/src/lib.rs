@@ -18,6 +18,7 @@ pub mod capabilities;
 pub mod events;
 pub mod hud;
 pub mod network;
+pub mod registry;
 pub mod state;
 pub mod tooltip;
 pub mod worker;

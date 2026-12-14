@@ -11,6 +11,7 @@ use pomme_mods::{
 };
 
 use crate::app::core::AppCore;
+use crate::app::phases::in_game::GameState;
 use crate::physics::block_shape::LocalBox;
 use crate::resources::packs::{ModAssets, ModRepositorySource};
 use crate::world::block::dynamic_blocks::{
@@ -135,6 +136,29 @@ pub fn sync_mod_blocks(core: &mut AppCore) {
         tracing::warn!("{notice}");
         core.menu.set_mod_notice(Some(notice));
     }
+}
+
+/// Binds the blocks a bridge mod learned the server's state ids of, and has
+/// the world take them up.
+pub fn apply_block_bindings(
+    mods: &mut ModHost,
+    definitions: &BlockDefinitions,
+    game: &mut GameState,
+) {
+    let bindings = mods.take_block_bindings();
+    if bindings.is_empty() {
+        return;
+    }
+    for binding in bindings {
+        if let Err(error) = definitions.bind_block(&binding.block, binding.first_state) {
+            tracing::warn!(
+                "Cannot bind {} at state {}: {error:?}",
+                binding.block,
+                binding.first_state
+            );
+        }
+    }
+    game.sync_dynamic_blocks();
 }
 
 impl ModBlocks {

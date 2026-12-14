@@ -29,6 +29,8 @@ mod order;
 #[cfg(feature = "host")]
 mod payload;
 #[cfg(feature = "host")]
+mod registry;
+#[cfg(feature = "host")]
 mod segments;
 mod settings;
 mod signature;
@@ -93,6 +95,8 @@ pub use payload::{
     MAX_CLIENTBOUND_BYTES, MAX_SERVERBOUND_BYTES, OutgoingPayload, REGISTER_CHANNEL,
     UNREGISTER_CHANNEL, decode_channels, encode_channels,
 };
+#[cfg(feature = "host")]
+pub use registry::{BlockBinding, layout_difference};
 #[cfg(feature = "host")]
 pub use segments::SegmentChange;
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};

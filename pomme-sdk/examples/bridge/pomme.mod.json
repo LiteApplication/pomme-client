@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "bridge",
+  "version": "1.0.0",
+  "name": "Bridge",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "bridge": true,
+  "server": { "requires": false, "namespace": "bridge", "channels": ["sync"] }
+}
