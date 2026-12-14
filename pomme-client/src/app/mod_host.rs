@@ -50,9 +50,59 @@ fn action_def(mod_id: &str, keybind: &KeybindDecl) -> Result<DynamicActionDef, S
     })
 }
 
+/// A key that the default of keybinds of more than one mod falls on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedDefault {
+    pub key: InputKey,
+    /// The mod id and keybind id of each keybind that defaults to `key`.
+    pub binds: Vec<(String, String)>,
+}
+
+/// The default keys that more than one mod claims, in the order the first
+/// claim was made. A key shared inside one mod is not reported.
+pub fn shared_defaults<'a>(
+    keybinds: impl Iterator<Item = (&'a str, &'a KeybindDecl)>,
+) -> Vec<SharedDefault> {
+    let mut claims: Vec<SharedDefault> = Vec::new();
+    for (mod_id, keybind) in keybinds {
+        let Some(key) = keybind.default.as_deref().and_then(parse_default) else {
+            continue;
+        };
+        let bind = (mod_id.to_owned(), keybind.id.clone());
+        match claims.iter_mut().find(|claim| claim.key == key) {
+            Some(claim) => claim.binds.push(bind),
+            None => claims.push(SharedDefault {
+                key,
+                binds: vec![bind],
+            }),
+        }
+    }
+    claims.retain(|claim| {
+        claim
+            .binds
+            .iter()
+            .any(|(mod_id, _)| *mod_id != claim.binds[0].0)
+    });
+    claims
+}
+
 /// Registers every keybind the loaded mods declare, under the mod's id as
 /// namespace, so they show on the Key Binds screen and save with the rest.
+/// Mods that default to the same key are logged: both fire until the player
+/// rebinds one.
 pub fn register_keybinds(bindings: &mut KeyBindings, mods: &ModHost) {
+    for claim in &shared_defaults(mods.keybinds()) {
+        let binds: Vec<String> = claim
+            .binds
+            .iter()
+            .map(|(mod_id, keybind)| format!("{mod_id}:{keybind}"))
+            .collect();
+        tracing::warn!(
+            "Mod keybinds {} share the default key {:?}",
+            binds.join(", "),
+            claim.key
+        );
+    }
     for (mod_id, keybind) in mods.keybinds() {
         let registered = action_def(mod_id, keybind).and_then(|def| {
             bindings
@@ -67,6 +117,16 @@ pub fn register_keybinds(bindings: &mut KeyBindings, mods: &ModHost) {
             );
         }
     }
+}
+
+/// Unloads a mod and the mods that require it, and removes their keybinds and
+/// everything they had pressed or queued. Returns the unloaded ids in order.
+pub fn unload_mod(input: &mut InputState, mods: &mut ModHost, mod_id: &str) -> Vec<String> {
+    let unloaded = mods.unload(mod_id);
+    for id in &unloaded {
+        input.unregister_dynamic_namespace(id);
+    }
+    unloaded
 }
 
 /// Hands the mods this frame's keybind state and takes the presses queued for
@@ -167,6 +227,7 @@ pub fn mod_event(
 
 #[cfg(test)]
 mod tests {
+    use pomme_mods::ModStorage;
     use pomme_registry::builtin::EntityKind;
     use winit::keyboard::KeyCode;
 
@@ -378,5 +439,78 @@ mod tests {
         assert!(input.dynamic_action_held(&id));
         assert_eq!(input.unregister_dynamic_namespace("freecam"), 1);
         assert!(!input.dynamic_action_held(&id));
+    }
+
+    fn shared(entries: &[(&str, &str)]) -> Vec<SharedDefault> {
+        let decls: Vec<(String, KeybindDecl)> = entries
+            .iter()
+            .map(|(mod_id, key)| {
+                let json = format!(r#"{{"id":"go","default":"{key}","category":"c"}}"#);
+                ((*mod_id).to_owned(), decl(&json))
+            })
+            .collect();
+        shared_defaults(decls.iter().map(|(mod_id, decl)| (mod_id.as_str(), decl)))
+    }
+
+    #[test]
+    fn defaults_on_the_same_key_are_reported_per_key_across_mods() {
+        assert!(shared(&[("a_mod", "F6"), ("b_mod", "F7")]).is_empty());
+        let report = shared(&[
+            ("a_mod", "F6"),
+            ("b_mod", "key.keyboard.f6"),
+            ("c_mod", "F7"),
+            ("d_mod", "F6"),
+        ]);
+        assert_eq!(
+            report,
+            [SharedDefault {
+                key: InputKey::Keyboard(KeyCode::F6),
+                binds: ["a_mod", "b_mod", "d_mod"]
+                    .map(|mod_id| (mod_id.to_owned(), "go".to_owned()))
+                    .to_vec(),
+            }]
+        );
+        assert!(shared(&[("a_mod", "F6"), ("a_mod", "F6")]).is_empty());
+    }
+
+    const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+    fn mod_with_key(mods_dir: &std::path::Path, id: &str, key: &str, requires: &str) {
+        let dir = mods_dir.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.wasm"), EMPTY_COMPONENT).unwrap();
+        let manifest = format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm",{requires}
+                "keybinds":[{{"id":"go","default":"{key}","category":"c"}}]}}"#
+        );
+        std::fs::write(dir.join("pomme.mod.json"), manifest).unwrap();
+    }
+
+    #[test]
+    fn unloading_a_mod_removes_the_keybinds_of_it_and_its_dependents_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        mod_with_key(&mods_dir, "base_mod", "F6", "");
+        mod_with_key(&mods_dir, "addon", "F7", r#""depends":{"base_mod":"*"},"#);
+        mod_with_key(&mods_dir, "alone", "F8", "");
+        let storage = ModStorage::new(dir.path().join("data"), dir.path().join("config"));
+        let mut mods = ModHost::new(pomme_mods::discover(&mods_dir).mods, &storage);
+        let mut input = InputState::released();
+        register_keybinds(&mut input.key_bindings, &mods);
+        let held = |input: &mut InputState, id: &str| {
+            let id = ModActionId::new(id, "go").unwrap();
+            input.tap_dynamic_action(&id);
+            input.dynamic_action_held(&id)
+        };
+        assert!(
+            held(&mut input, "base_mod") && held(&mut input, "addon") && held(&mut input, "alone")
+        );
+        assert_eq!(
+            unload_mod(&mut input, &mut mods, "base_mod"),
+            ["addon", "base_mod"]
+        );
+        assert!(!held(&mut input, "base_mod") && !held(&mut input, "addon"));
+        assert!(held(&mut input, "alone"));
+        assert!(unload_mod(&mut input, &mut mods, "base_mod").is_empty());
     }
 }
