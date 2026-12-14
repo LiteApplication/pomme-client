@@ -9,13 +9,16 @@ mod events;
 mod host;
 #[cfg(feature = "host")]
 mod imports;
+mod keys;
 mod manifest;
 mod order;
 mod settings;
+mod signature;
 #[cfg(feature = "host")]
 mod storage;
 #[cfg(feature = "host")]
 mod timing;
+mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
 
@@ -26,13 +29,19 @@ pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperien
 pub use host::{Lifecycle, ModEntry, ModHost, ModInput, ModView};
 #[cfg(feature = "host")]
 pub use imports::KeyState;
+pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
 pub use manifest::{
     Capability, Hook, KeybindDecl, Manifest, ManifestError, Priority, ServerRequirement,
     VersionRange,
 };
 pub use order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve};
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
+pub use signature::{
+    FileHashes, InvalidSignature, PackageError, SIGNATURE_FILE, Verification, folder_files,
+    hash_package, sign_package, verify, write_zip,
+};
 #[cfg(feature = "host")]
 pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};
 #[cfg(feature = "host")]
 pub use timing::{CallKind, CallStats, ModTiming};
+pub use trusted::{TRUSTED_KEYS_FILE, TrustedKey, TrustedKeys, TrustedKeysError};
