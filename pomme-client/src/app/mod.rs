@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pomme_mods::WorldKey;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -177,6 +178,8 @@ fn leave_world(
 ) -> AppPhase {
     drop(connection);
     core.audio.stop_all_sounds();
+    core.mods.disconnect();
+    core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;
 
@@ -200,6 +203,19 @@ pub enum QuickPlay {
     Multiplayer(String),
     /// A save folder name.
     Singleplayer(String),
+}
+
+/// Names the world a mod's `/world` folder belongs to: the save folder, or
+/// the server address.
+fn mod_world_key(world: Option<&World>, transport: &Transport) -> Option<WorldKey> {
+    match (world, transport) {
+        (Some(world), _) => world
+            .dir()
+            .file_name()
+            .map(|name| WorldKey::singleplayer(&name.to_string_lossy())),
+        (None, Transport::Remote { server, .. }) => Some(WorldKey::server(server)),
+        (None, Transport::Memory { .. }) => None,
+    }
 }
 
 /// Connects with `connect_args`; `world` is the integrated server for a
@@ -232,6 +248,7 @@ fn start_connecting(
         ),
         (None, Transport::Memory { .. }) => None,
     };
+    core.mod_world = mod_world_key(world.as_ref(), &connect_args.transport);
     let connection = spawn_connection(&core.tokio_rt, connect_args);
     // An options save from before the session is no reason to tell this
     // server: the configuration phase sends the options as they stand.
@@ -1429,6 +1446,9 @@ impl ApplicationHandler for App {
                                 // have left set.
                                 gfx.window.set_cursor(winit::window::CursorIcon::Default);
                                 core.apply_cursor_grab(&gfx.window, Some(&mut game));
+                                if let Some(key) = &core.mod_world {
+                                    core.mods.join(key);
+                                }
 
                                 AppPhase::InGame {
                                     gfx,

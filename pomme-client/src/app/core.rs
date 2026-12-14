@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
-use pomme_dirs::MODS_DIR;
-use pomme_mods::{ModHost, discover};
+use pomme_dirs::{MOD_DATA_DIR, MODS_DIR};
+use pomme_mods::{Lifecycle, ModHost, ModStorage, WorldKey, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -67,7 +67,10 @@ fn load_mods(game_dir: &Path) -> ModHost {
     for failure in &discovery.failures {
         tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
     }
-    ModHost::new(discovery.mods)
+    ModHost::new(
+        discovery.mods,
+        &ModStorage::new(game_dir.join(MOD_DATA_DIR)),
+    )
 }
 
 fn send_pack_status(connection: &ConnectionHandle, id: uuid::Uuid, action: ResourcePackAction) {
@@ -1129,6 +1132,7 @@ pub struct AppCore {
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
     pub(crate) mods: ModHost,
+    pub(crate) mod_world: Option<WorldKey>,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
     /// Vanilla `ClientCommonPacketListenerImpl.serverData`; `None` in a world.
@@ -1318,6 +1322,7 @@ impl AppCore {
             resources,
             block_definitions: Rc::new(BlockDefinitions::new()),
             mods,
+            mod_world: None,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
             joined_server: None,
@@ -1451,6 +1456,7 @@ impl AppCore {
                 menu.load_splashes(resources);
                 audio.reload_assets(resources);
             })?;
+        self.mods.notify(Lifecycle::ResourcesReloaded);
         self.asset_head_skins.clear();
         self.asset_head_skins_stale = true;
         self.head_skins_dirty = true;
