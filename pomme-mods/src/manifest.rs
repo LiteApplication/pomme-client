@@ -7,6 +7,13 @@ use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 use crate::settings::{MAX_SETTINGS, SettingDecl};
+use crate::state::{MAX_FIELDS, MAX_SEGMENT_BYTES, MAX_SEGMENTS, StateDecl};
+
+pub const MAX_CHANNELS: usize = 32;
+pub const MAX_WORKERS: usize = 8;
+/// The name of the instance that runs on the game thread, for the messages
+/// between a mod's instances.
+pub const MAIN_INSTANCE: &str = "main";
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -210,9 +217,21 @@ pub struct KeybindDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerRequirement {
     pub requires: bool,
     pub namespace: String,
+    /// The custom payload channels the mod uses, by path under `namespace`.
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+impl ServerRequirement {
+    /// The full id of one of the channels, `copperworks:pipes`.
+    #[must_use]
+    pub fn channel_id(&self, path: &str) -> String {
+        format!("{}:{path}", self.namespace)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -241,6 +260,11 @@ pub struct Manifest {
     pub settings: Vec<SettingDecl>,
     #[serde(default)]
     pub priority: Priority,
+    #[serde(default)]
+    pub state: Vec<StateDecl>,
+    /// Extra instances of the mod, each on a thread of its own.
+    #[serde(default)]
+    pub workers: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -271,6 +295,24 @@ pub enum ManifestError {
     TooManySettings,
     #[error("setting {id:?} {reason}")]
     InvalidSetting { id: String, reason: String },
+    #[error("duplicate server channel {0:?}")]
+    DuplicateChannel(String),
+    #[error("more than {MAX_CHANNELS} server channels")]
+    TooManyChannels,
+    #[error("duplicate worker {0:?}")]
+    DuplicateWorker(String),
+    #[error("more than {MAX_WORKERS} workers")]
+    TooManyWorkers,
+    #[error("workers need a wasm entry")]
+    WorkersWithoutWasm,
+    #[error("duplicate state segment {0:?}")]
+    DuplicateState(String),
+    #[error("more than {MAX_SEGMENTS} state segments")]
+    TooManySegments,
+    #[error("state segment {segment:?} {reason}")]
+    InvalidState { segment: String, reason: String },
+    #[error("state segments need a wasm entry")]
+    StateWithoutWasm,
 }
 
 #[derive(Deserialize)]
@@ -354,6 +396,73 @@ impl Manifest {
         }
         if let Some(server) = &self.server {
             check_id(&server.namespace, false)?;
+            if server.channels.len() > MAX_CHANNELS {
+                return Err(ManifestError::TooManyChannels);
+            }
+            let mut channels = HashSet::new();
+            for channel in &server.channels {
+                check_id(channel, false)?;
+                if !channels.insert(channel.as_str()) {
+                    return Err(ManifestError::DuplicateChannel(channel.clone()));
+                }
+            }
+        }
+        self.validate_instances()
+    }
+
+    fn validate_instances(&self) -> Result<(), ManifestError> {
+        if self.wasm.is_none() {
+            if !self.workers.is_empty() {
+                return Err(ManifestError::WorkersWithoutWasm);
+            }
+            if !self.state.is_empty() {
+                return Err(ManifestError::StateWithoutWasm);
+            }
+        }
+        if self.workers.len() > MAX_WORKERS {
+            return Err(ManifestError::TooManyWorkers);
+        }
+        let mut workers = HashSet::new();
+        for worker in &self.workers {
+            check_id(worker, false)?;
+            if worker == MAIN_INSTANCE || !workers.insert(worker.as_str()) {
+                return Err(ManifestError::DuplicateWorker(worker.clone()));
+            }
+        }
+        if self.state.len() > MAX_SEGMENTS {
+            return Err(ManifestError::TooManySegments);
+        }
+        let mut segments = HashSet::new();
+        for segment in &self.state {
+            check_id(&segment.name, false)?;
+            if !segments.insert(segment.name.as_str()) {
+                return Err(ManifestError::DuplicateState(segment.name.clone()));
+            }
+            let invalid = |reason: &str| ManifestError::InvalidState {
+                segment: segment.name.clone(),
+                reason: reason.to_owned(),
+            };
+            if segment.layout.is_empty() {
+                return Err(invalid("has no fields"));
+            }
+            if segment.layout.len() > MAX_FIELDS {
+                return Err(invalid("has too many fields"));
+            }
+            let mut fields = HashSet::new();
+            for field in &segment.layout {
+                if !is_field_name(&field.name) {
+                    return Err(invalid(&format!(
+                        "has the invalid field name {:?}",
+                        field.name
+                    )));
+                }
+                if !fields.insert(field.name.as_str()) {
+                    return Err(invalid(&format!("has the field {:?} twice", field.name)));
+                }
+            }
+            if segment.max_size() > MAX_SEGMENT_BYTES {
+                return Err(invalid("can hold more than 256 KiB"));
+            }
         }
         Ok(())
     }
@@ -371,6 +480,13 @@ fn check_id(id: &str, allow_hyphen: bool) -> Result<(), ManifestError> {
     } else {
         Err(ManifestError::InvalidId(id.to_owned()))
     }
+}
+
+fn is_field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn is_relative_path(path: &str) -> bool {
@@ -626,5 +742,76 @@ mod tests {
         let extreme =
             format!(r#"{hooks} "priority": {{"default": -2147483648, "build_view": 2147483647}},"#);
         assert!(with(FREECAM, hooks, &extreme).is_ok());
+    }
+
+    fn with_extra(extra: &str) -> Result<Manifest, ManifestError> {
+        Manifest::parse(&format!(
+            r#"{{"schemaVersion":1,"id":"mm","version":"1.0.0","wasm":"mod.wasm"{extra}}}"#
+        ))
+    }
+
+    #[test]
+    fn server_channels_are_paths_under_the_namespace() {
+        let manifest = with_extra(
+            r#","server":{"requires":true,"namespace":"copperworks","channels":["pipes","ping"]}"#,
+        )
+        .unwrap();
+        let server = manifest.server.unwrap();
+        assert_eq!(server.channel_id("pipes"), "copperworks:pipes");
+        let dup =
+            with_extra(r#","server":{"requires":false,"namespace":"cw","channels":["a_b","a_b"]}"#);
+        assert!(matches!(dup, Err(ManifestError::DuplicateChannel(_))));
+        let bad = with_extra(r#","server":{"requires":false,"namespace":"cw","channels":["A"]}"#);
+        assert!(matches!(bad, Err(ManifestError::InvalidId(_))));
+        let many: Vec<String> = (0..=MAX_CHANNELS).map(|n| format!("\"c{n}\"")).collect();
+        let too_many = with_extra(&format!(
+            r#","server":{{"requires":false,"namespace":"cw","channels":[{}]}}"#,
+            many.join(",")
+        ));
+        assert!(matches!(too_many, Err(ManifestError::TooManyChannels)));
+        assert!(
+            with_extra(r#","server":{"requires":true,"namespace":"cw","channel":[]}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn workers_and_state_need_valid_unique_names() {
+        let ok = with_extra(
+            r#","workers":["voice"],"state":[{"name":"camera","persist":true,"layout":[["x","f64"],["on","bool"]]}]"#,
+        )
+        .unwrap();
+        assert_eq!(ok.workers, ["voice"]);
+        assert!(ok.state[0].persist);
+        for (extra, check) in [
+            (r#","workers":["voice","voice"]"#, "duplicate worker"),
+            (r#","workers":["main"]"#, "duplicate worker"),
+            (r#","workers":["Bad"]"#, "invalid id"),
+            (r#","state":[{"name":"seg","layout":[]}]"#, "has no fields"),
+            (
+                r#","state":[{"name":"seg","layout":[["x","u8"],["x","u8"]]}]"#,
+                "twice",
+            ),
+            (
+                r#","state":[{"name":"seg","layout":[["X","u8"]]}]"#,
+                "invalid field name",
+            ),
+            (
+                r#","state":[{"name":"seg","layout":[["x","u8"]]},{"name":"seg","layout":[["x","u8"]]}]"#,
+                "duplicate state",
+            ),
+            (
+                r#","state":[{"name":"seg","layout":[["a","bytes"],["b","bytes"],["c","bytes"],["d","bytes"],["e","bytes"]]}]"#,
+                "256 KiB",
+            ),
+        ] {
+            let error = with_extra(extra).unwrap_err().to_string();
+            assert!(error.contains(check), "{extra}: {error}");
+        }
+        let without_wasm =
+            Manifest::parse(r#"{"schemaVersion":1,"id":"mm","version":"1.0.0","workers":["w"]}"#);
+        assert!(matches!(
+            without_wasm,
+            Err(ManifestError::WorkersWithoutWasm)
+        ));
     }
 }

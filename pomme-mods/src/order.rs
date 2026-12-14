@@ -90,6 +90,7 @@ pub fn resolve(packages: Vec<ModPackage>) -> Resolution {
             )),
         }
     }
+    reject_shared_namespaces(&mut by_id, &mut failures);
     loop {
         let failing = by_id
             .values()
@@ -110,6 +111,40 @@ pub fn resolve(packages: Vec<ModPackage>) -> Resolution {
     }
     let packages = load_order(by_id);
     Resolution { packages, failures }
+}
+
+/// Two mods cannot answer on one server namespace: the first by id keeps it.
+fn reject_shared_namespaces(
+    by_id: &mut BTreeMap<String, ModPackage>,
+    failures: &mut Vec<LoadFailure>,
+) {
+    let mut owners: HashMap<String, String> = HashMap::new();
+    let ids: Vec<String> = by_id.keys().cloned().collect();
+    for id in ids {
+        let Some(namespace) = by_id[&id]
+            .manifest
+            .server
+            .as_ref()
+            .map(|server| server.namespace.clone())
+        else {
+            continue;
+        };
+        match owners.entry(namespace) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(owner) => {
+                let error = format!(
+                    "server namespace {:?} is already used by mod {:?}",
+                    owner.key(),
+                    owner.get()
+                );
+                if let Some(package) = by_id.remove(&id) {
+                    failures.push(LoadFailure::of(&package, error));
+                }
+            }
+        }
+    }
 }
 
 fn required(package: &ModPackage) -> impl Iterator<Item = &String> {
@@ -570,6 +605,14 @@ mod tests {
         assert!(failure(&resolution, "future_minor").contains("provides pomme-api 1.0.0"));
         assert!(failure(&resolution, "prerelease").contains("0.2"));
         assert!(failure(&resolution, "silent").contains("does not declare"));
+    }
+
+    #[test]
+    fn two_mods_cannot_share_a_server_namespace() {
+        let server = r#","server":{"requires":false,"namespace":"shared"}"#;
+        let resolution = resolve(vec![pkg("bb", "1.0.0", server), pkg("aa", "1.0.0", server)]);
+        assert_eq!(ids(&resolution.packages), ["aa"]);
+        assert!(failure(&resolution, "bb").contains("already used by mod \"aa\""));
     }
 
     #[test]

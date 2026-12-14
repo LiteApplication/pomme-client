@@ -8,6 +8,8 @@ use crate::manifest::Hook;
 pub enum CallKind {
     Hook(Hook),
     Lifecycle(Lifecycle),
+    /// A custom payload from the server.
+    Payload,
 }
 
 /// The calls of one kind, as the mod list reports their cost.

@@ -16,6 +16,7 @@ pub mod bindings {
 pub mod capabilities;
 pub mod events;
 pub mod hud;
+pub mod network;
 pub mod tooltip;
 
 pub use bindings::exports::pomme::mods::input::InputFrame;

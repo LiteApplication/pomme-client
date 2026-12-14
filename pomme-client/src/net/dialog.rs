@@ -1,8 +1,9 @@
-//! Decoding of the common dialog packets (vanilla
-//! `ClientCommonPacketListenerImpl`), read from native-layout frames in
-//! either phase.
+//! Decoding of the common packets pomme reads itself (vanilla
+//! `ClientCommonPacketListenerImpl`): dialogs, server links and the custom
+//! payloads mods use, read from native-layout frames in either phase.
 
 use crossbeam_channel::Sender;
+use pomme_mods::{MAX_CLIENTBOUND_BYTES, REGISTER_CHANNEL, UNREGISTER_CHANNEL};
 use pomme_protocol::wire::read_varint;
 use pomme_protocol::{Direction, PacketTable, Phase};
 use simdnbt::owned::NbtTag;
@@ -14,6 +15,8 @@ use super::chat::{
 use super::handler::send_ordered;
 use crate::chat_component::Component;
 use crate::ui::server_dialog::{DialogReference, ServerLink};
+
+const VANILLA_NAMESPACE: &str = "minecraft:";
 
 /// `ServerLinks.KnownLinkType` names, by id.
 const KNOWN_LINK_TYPES: [&str; 10] = [
@@ -41,6 +44,10 @@ pub fn handle_raw_dialog_packet(phase: Phase, raw: &[u8], event_tx: &Sender<Netw
     };
     let configuration = phase == Phase::Configuration;
     let event = match name {
+        "custom_payload" => {
+            forward_custom_payload(raw, pos, event_tx);
+            return true;
+        }
         "server_links" => {
             parse_server_links(raw, &mut pos).map(|links| NetworkEvent::ServerLinks { links })
         }
@@ -62,6 +69,38 @@ pub fn handle_raw_dialog_packet(phase: Phase, raw: &[u8], event_tx: &Sender<Netw
         Err(error) => tracing::warn!("Skipping malformed {name} packet: {error}"),
     }
     true
+}
+
+/// `DiscardedPayload`: a channel id and the rest of the frame. Only the
+/// channel lists and the payloads outside the `minecraft` namespace can be a
+/// mod's, so the others are consumed here without a copy.
+fn forward_custom_payload(raw: &[u8], mut pos: usize, event_tx: &Sender<NetworkEvent>) {
+    let id = match read_string(raw, &mut pos, 32_767, "payload channel") {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!("Skipping malformed custom_payload packet: {error}");
+            return;
+        }
+    };
+    let data = raw.get(pos..).unwrap_or_default();
+    if data.len() > MAX_CLIENTBOUND_BYTES {
+        tracing::warn!(
+            "Skipping the {id} payload: {} bytes is too large",
+            data.len()
+        );
+        return;
+    }
+    let channel_list = id == REGISTER_CHANNEL || id == UNREGISTER_CHANNEL;
+    if id.starts_with(VANILLA_NAMESPACE) && !channel_list {
+        return;
+    }
+    send_ordered(
+        event_tx,
+        NetworkEvent::ModPayload {
+            id,
+            data: data.to_vec(),
+        },
+    );
 }
 
 /// `ClientboundServerLinksPacket` (`ServerLinks.UNTRUSTED_LINKS_STREAM_CODEC`),
@@ -164,6 +203,44 @@ mod tests {
         write_varint(&mut raw, 0);
         write_string(&mut raw, "javascript:alert(1)");
         raw
+    }
+
+    #[test]
+    fn custom_payloads_reach_the_mods_unless_they_are_vanilla_s() {
+        for phase in [Phase::Configuration, Phase::Game] {
+            let payload = |id: &str, data: &[u8]| {
+                let mut raw = frame(phase, "custom_payload");
+                write_string(&mut raw, id);
+                raw.extend_from_slice(data);
+                decode(phase, &raw)
+            };
+            let events = payload("copperworks:pipes", &[1, 2, 3]);
+            let [NetworkEvent::ModPayload { id, data }] = events.as_slice() else {
+                panic!("expected one payload event");
+            };
+            assert_eq!(
+                (id.as_str(), data.as_slice()),
+                ("copperworks:pipes", &[1, 2, 3][..])
+            );
+            assert!(matches!(
+                payload("minecraft:register", b"a:b").as_slice(),
+                [NetworkEvent::ModPayload { .. }]
+            ));
+            assert!(matches!(
+                payload("minecraft:unregister", b"a:b").as_slice(),
+                [NetworkEvent::ModPayload { .. }]
+            ));
+            assert!(payload("minecraft:brand", b"\x07vanilla").is_empty());
+            assert!(payload("copperworks:big", &vec![0; MAX_CLIENTBOUND_BYTES + 1]).is_empty());
+            assert_eq!(payload("copperworks:empty", &[]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_malformed_custom_payload_is_consumed() {
+        let mut raw = frame(Phase::Game, "custom_payload");
+        raw.push(0xff);
+        assert!(decode(Phase::Game, &raw).is_empty());
     }
 
     #[test]

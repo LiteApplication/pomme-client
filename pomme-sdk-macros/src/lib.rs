@@ -203,6 +203,13 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             quote! { if PommeMod::#has { ::pomme_sdk::events::note_handler(#name); } }
         })
         .collect::<Vec<_>>();
+    let channels = manifest.server.iter().flat_map(|server| {
+        server.channels.iter().map(move |path| {
+            let name = const_name("CHANNEL_", path);
+            let namespace = &server.namespace;
+            quote! { pub const #name: ::pomme_sdk::Identifier = ::pomme_sdk::Identifier::new(#namespace, #path); }
+        })
+    });
     let hook_names = manifest.hooks.iter().map(|hook| hook.name());
     let key_ids = manifest.keybinds.iter().map(|key| &key.id);
     let lifecycle = LIFECYCLE.iter().map(|event| {
@@ -245,6 +252,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             pub const KEYBINDS: &[&str] = &[#(#key_ids),*];
             #(#keys)*
             #(#settings)*
+            #(#channels)*
         }
 
         #(#declarations)*
@@ -252,7 +260,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                events, hud, input, lifecycle, tooltip, view,
+                events, hud, input, lifecycle, payload_handler, tooltip, view,
             };
             use ::pomme_sdk::hooks::Defaults as _;
             use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
@@ -286,6 +294,12 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     advanced: bool,
                 ) -> ::std::vec::Vec<tooltip::Line> {
                     #item_tooltip
+                }
+            }
+
+            impl payload_handler::Guest for PommeMod {
+                fn on_payload(channel: ::std::string::String, data: ::std::vec::Vec<u8>) {
+                    ::pomme_sdk::network::dispatch(&channel, &data);
                 }
             }
 

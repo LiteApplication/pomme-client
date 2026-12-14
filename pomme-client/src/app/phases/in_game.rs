@@ -3559,6 +3559,8 @@ fn run_ticks(
             state.tick(&c.slots);
         }
         core.mods.notify(Lifecycle::TickEnd);
+        core.tick_companion_check();
+        mod_host::send_payloads(&mut core.mods, &connection.packet_tx);
         mod_host::apply_playback(&core.audio, &mut core.mods);
         AppCore::send_client_tick_end(connection);
     }
