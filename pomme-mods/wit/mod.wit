@@ -357,8 +357,25 @@ interface files-pick {
     poll: func() -> status;
 }
 
+interface payload {
+    enum send-error {
+        not-connected,
+        not-declared,
+        too-large,
+        rate-limited,
+    }
+
+    send: func(channel: string, data: list<u8>) -> result<_, send-error>;
+    is-registered: func(channel: string) -> bool;
+}
+
+interface payload-handler {
+    on-payload: func(channel: string, data: list<u8>);
+}
+
 world mod-world {
     import log;
+    import payload;
     import keybinds;
     import settings;
     import player;
@@ -373,4 +390,5 @@ world mod-world {
     export input;
     export hud;
     export tooltip;
+    export payload-handler;
 }

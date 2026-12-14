@@ -362,6 +362,28 @@ interface gives a mod the account token or session.
 Using an interface the manifest does not declare fails the load. The `capabilities` example
 tries every interface once per tick and writes the outcome to `/data/result.txt`.
 
+## Custom payloads
+
+A mod with a companion server mod declares the server's namespace and the channel paths it
+listens on, and the `ids::CHANNEL_*` constants are generated from them:
+
+```json
+"server": { "requires": true, "namespace": "copperworks", "channels": ["pipes", "ping"] }
+```
+
+```rust
+ClientPlayNetworking::register_global_receiver(ids::CHANNEL_PIPES, |data| { /* bytes */ });
+ClientPlayNetworking::send(ids::CHANNEL_PING, b"hello")?;
+```
+
+The client announces the declared channels with `minecraft:register`, in configuration and
+in play, and `can_send` tells whether the server announced a channel too. Payloads sent
+during a tick go out at the end of it, at most 64 per call and 32767 bytes each; a payload
+from the server is at most 1 MiB. With `"requires": true` the mod is refused on a
+connection where the server announced no channel under the namespace, or lacks one the mod
+declares, and in singleplayer; the Mods screen names the check and the mod loads again after
+the connection. A namespace belongs to one mod. The `payloads` example echoes a payload back reversed.
+
 ## Tests
 
 ```sh
@@ -369,7 +391,7 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, and the `run` loop against a fake client.
 

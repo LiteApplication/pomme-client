@@ -23,8 +23,11 @@ mod imports;
 mod keys;
 mod manifest;
 mod order;
+#[cfg(feature = "host")]
+mod payload;
 mod settings;
 mod signature;
+mod state;
 #[cfg(feature = "host")]
 mod storage;
 #[cfg(feature = "host")]
@@ -61,17 +64,23 @@ pub use host::{
 pub use imports::KeyState;
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
 pub use manifest::{
-    Capability, Hook, KeybindDecl, Manifest, ManifestError, Priority, ServerRequirement,
-    VersionRange,
+    Capability, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError, Priority,
+    ServerRequirement, VersionRange,
 };
 pub use order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
+};
+#[cfg(feature = "host")]
+pub use payload::{
+    MAX_CLIENTBOUND_BYTES, MAX_SERVERBOUND_BYTES, OutgoingPayload, REGISTER_CHANNEL,
+    UNREGISTER_CHANNEL, decode_channels, encode_channels,
 };
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
 pub use signature::{
     FileHashes, InvalidSignature, PackageError, SIGNATURE_FILE, Verification, folder_files,
     hash_package, sign_package, verify, write_zip,
 };
+pub use state::{BadData, Field, FieldType, MAX_BYTES_FIELD, MAX_SEGMENT_BYTES, StateDecl};
 #[cfg(feature = "host")]
 pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};
 #[cfg(feature = "host")]

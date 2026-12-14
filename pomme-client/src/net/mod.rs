@@ -794,6 +794,11 @@ pub enum NetworkEvent {
     /// The server re-entered the configuration phase (a proxy transfer);
     /// world-scoped state resets like vanilla's `clearClientLevel`.
     Reconfiguring,
+    /// A custom payload for the mods, or one of the channel lists.
+    ModPayload {
+        id: String,
+        data: Vec<u8>,
+    },
     Disconnected {
         reason: String,
     },

@@ -36,6 +36,7 @@ pub(crate) enum ModStatus {
     Stopped(String),
     TurnedOff,
     Waiting(String),
+    Refused(String),
     Failed(String),
 }
 
@@ -321,6 +322,7 @@ fn status_label(status: &ModStatus) -> (String, [f32; 4]) {
         ModStatus::Stopped(reason) => (format!("Stopped: {reason}"), RED),
         ModStatus::TurnedOff => ("Turned off".to_owned(), COL_DIM),
         ModStatus::Waiting(dependency) => (format!("Waiting for {dependency}"), YELLOW),
+        ModStatus::Refused(check) => (format!("Refused for this connection: {check}"), RED),
         ModStatus::Failed(error) => (format!("Failed to load: {error}"), RED),
     }
 }

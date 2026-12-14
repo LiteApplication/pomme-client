@@ -27,6 +27,7 @@ use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
+use crate::payload::{self, ModPayloads, OutgoingPayload};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
@@ -262,6 +263,7 @@ pub(crate) struct ModState {
     pub(crate) player: Option<PlayerView>,
     pub(crate) caps: ModCaps,
     pub(crate) mounts: Mounts,
+    pub(crate) payloads: ModPayloads,
 }
 
 impl ModState {
@@ -302,6 +304,7 @@ impl ModState {
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
 type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
+type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
 
 struct LifecycleFuncs {
     register: RegisterFunc,
@@ -318,6 +321,7 @@ struct LoadedMod {
     events: Option<TypedFunc<(ModEvent,), ()>>,
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
+    payload: Option<PayloadFunc>,
     disabled: Option<String>,
     timings: Timings,
     verification: Verification,
@@ -407,6 +411,7 @@ impl LoadedMod {
                     package.manifest.display_name(),
                 ),
                 mounts,
+                payloads: ModPayloads::new(package.manifest.server.clone()),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -460,6 +465,17 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "item-tooltip")
             })
             .transpose()?;
+        let payload = package
+            .manifest
+            .server
+            .as_ref()
+            .is_some_and(|server| !server.channels.is_empty())
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "payload-handler")
+                    .ok_or_else(|| wasmtime::format_err!("missing export payload-handler"))?;
+                typed_export(&instance, &mut store, &iface, "on-payload")
+            })
+            .transpose()?;
         Ok(Self {
             package,
             storage: storage.clone(),
@@ -470,6 +486,7 @@ impl LoadedMod {
             events,
             hud,
             tooltip,
+            payload,
             disabled: None,
             timings: Timings::default(),
             verification,
@@ -513,6 +530,7 @@ impl LoadedMod {
         call: impl FnOnce(&mut Store<ModState>) -> wasmtime::Result<R>,
     ) -> Option<R> {
         self.store.data_mut().reset_log_budget();
+        self.store.data_mut().payloads.reset_call();
         let started = Instant::now();
         let result = self
             .store
@@ -602,6 +620,15 @@ impl LoadedMod {
         });
     }
 
+    fn receive(&mut self, path: &str, data: &[u8]) {
+        let Some(func) = self.payload else {
+            return;
+        };
+        self.call(CallKind::Payload, |store| {
+            func.call(store, (path.to_owned(), data.to_vec()))
+        });
+    }
+
     fn notify(&mut self, event: Lifecycle) {
         let Some(funcs) = &self.lifecycle else {
             return;
@@ -646,6 +673,7 @@ impl Runtime {
         let mut linker = Linker::<ModState>::new(&self.engine);
         wasi::add_to_linker(&mut linker)?;
         imports::add_to_linker(&mut linker)?;
+        payload::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
         Ok(linker)
     }
@@ -675,6 +703,8 @@ pub struct InactiveEntry<'a> {
     pub verification: &'a Verification,
     /// Whether the player turned the mod off.
     pub turned_off: bool,
+    /// Why the connection's server turned the mod away, until it ends.
+    pub refused: Option<&'a str>,
     /// A required mod that is not running, when that keeps this one off.
     pub blocked_by: Option<&'a str>,
 }
@@ -721,6 +751,8 @@ pub struct ModHost {
     grants: Grants,
     devices: SharedDevices,
     playback: Playback,
+    server_channels: HashSet<String>,
+    refused: HashMap<String, String>,
 }
 
 impl ModHost {
@@ -762,6 +794,8 @@ impl ModHost {
             ),
             devices: SharedDevices::default(),
             playback: Playback::default(),
+            server_channels: HashSet::new(),
+            refused: HashMap::new(),
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -848,7 +882,13 @@ impl ModHost {
                 continue;
             }
             let runtime = match &self.runtime {
-                Some(runtime) if !self.disabled.contains(&id) && blocking.is_none() => runtime,
+                Some(runtime)
+                    if !self.disabled.contains(&id)
+                        && !self.refused.contains_key(&id)
+                        && blocking.is_none() =>
+                {
+                    runtime
+                }
                 Some(_) => {
                     let verification = verify(&package.source, &self.trusted);
                     self.inactive.push(InactiveMod {
@@ -1283,6 +1323,10 @@ impl ModHost {
             source: &inactive.package.source,
             verification: &inactive.verification,
             turned_off: self.disabled.contains(&inactive.package.manifest.id),
+            refused: self
+                .refused
+                .get(&inactive.package.manifest.id)
+                .map(String::as_str),
             blocked_by: self
                 .blocking_dependency(&inactive.package)
                 .and_then(|id| self.start_order.iter().find(|known| **known == id))
@@ -1414,6 +1458,153 @@ impl ModHost {
         self.replace_order(order)
     }
 
+    /// The ids of the payload channels the running mods use, for the client to
+    /// announce to a server.
+    #[must_use]
+    pub fn payload_channels(&self) -> Vec<String> {
+        self.mods
+            .iter()
+            .filter(|loaded| !loaded.is_disabled())
+            .flat_map(|loaded| loaded.store.data().payloads.channel_ids())
+            .collect()
+    }
+
+    fn set_server_channels(&mut self, change: impl FnOnce(&mut HashSet<String>)) {
+        change(&mut self.server_channels);
+        for loaded in &mut self.mods {
+            loaded
+                .store
+                .data_mut()
+                .payloads
+                .set_registered(&self.server_channels);
+        }
+    }
+
+    /// The server announced channels with `minecraft:register`.
+    pub fn server_registered(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.set_server_channels(|channels| channels.extend(ids));
+    }
+
+    /// The server withdrew channels with `minecraft:unregister`.
+    pub fn server_unregistered(&mut self, ids: &[String]) {
+        self.set_server_channels(|channels| channels.retain(|id| !ids.contains(id)));
+    }
+
+    /// Hands a payload from the server to the mod whose namespace and declared
+    /// channels it matches; any other payload is not a mod's and is dropped.
+    pub fn receive_payload(&mut self, id: &str, data: &[u8]) {
+        let target = self.mods.iter().position(|loaded| {
+            !loaded.is_disabled() && loaded.store.data().payloads.path_of(id).is_some()
+        });
+        if let Some(loaded) = target.map(|index| &mut self.mods[index]) {
+            let path = loaded.store.data().payloads.path_of(id).map(str::to_owned);
+            if let Some(path) = path {
+                loaded.receive(&path, data);
+            }
+        }
+    }
+
+    /// The payloads the mods sent since the last call, in the order the mods
+    /// run, for the client to write to the connection.
+    pub fn take_payloads(&mut self) -> Vec<OutgoingPayload> {
+        let mut out = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            out.extend(loaded.store.data_mut().payloads.take());
+        });
+        out
+    }
+
+    /// Why a running mod that needs a companion server cannot work on this
+    /// connection, if it cannot.
+    fn server_refusal(&self, loaded: &LoadedMod, integrated: bool) -> Option<String> {
+        let server = loaded
+            .package
+            .manifest
+            .server
+            .as_ref()
+            .filter(|s| s.requires)?;
+        let namespace = server.namespace.as_str();
+        if integrated {
+            return Some(format!(
+                "needs the companion server mod {namespace:?}, which singleplayer does not have"
+            ));
+        }
+        let prefix = format!("{namespace}:");
+        if !self
+            .server_channels
+            .iter()
+            .any(|id| id.starts_with(&prefix))
+        {
+            return Some(format!(
+                "the server has no companion for the namespace {namespace:?}: it registered no channel there"
+            ));
+        }
+        server
+            .channels
+            .iter()
+            .map(|path| server.channel_id(path))
+            .find(|id| !self.server_channels.contains(id))
+            .map(|id| format!("the server did not register the channel {id:?}"))
+    }
+
+    /// Checks every running mod that needs a companion server against the one
+    /// this connection reached (`integrated` for singleplayer) and turns the
+    /// ones that fail away until the connection ends, with their dependents.
+    /// Returns every mod unloaded, in unload order, for the client to remove
+    /// their keybinds.
+    pub fn refuse_for_server(&mut self, integrated: bool) -> Vec<String> {
+        let refusals: Vec<(String, String)> = self
+            .lifecycle_chain
+            .iter()
+            .map(|&index| &self.mods[index])
+            .filter(|loaded| !loaded.is_disabled())
+            .filter_map(|loaded| {
+                self.server_refusal(loaded, integrated)
+                    .map(|check| (loaded.id().to_owned(), check))
+            })
+            .collect();
+        let mut unloaded = Vec::new();
+        for (id, check) in refusals {
+            tracing::warn!("Mod {id} refused for this connection: {check}");
+            self.refused.insert(id.clone(), check);
+            unloaded.extend(self.unload(&id));
+        }
+        unloaded
+    }
+
+    /// The mods turned away from the current connection and why.
+    pub fn refusals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.refused
+            .iter()
+            .map(|(id, reason)| (id.as_str(), reason.as_str()))
+    }
+
+    /// A connection reached its login: payloads can be sent.
+    pub fn connection_started(&mut self) {
+        for loaded in &mut self.mods {
+            loaded.store.data_mut().payloads.set_connected(true);
+        }
+    }
+
+    /// Forgets the channels the server announced, as a new configuration
+    /// phase starts over.
+    pub fn forget_server_channels(&mut self) {
+        self.set_server_channels(HashSet::clear);
+    }
+
+    /// Forgets what the server announced and what it turned away;
+    /// `load_enabled` brings the refused mods back. Returns whether any were
+    /// refused.
+    pub fn end_connection(&mut self) -> bool {
+        let refused = !self.refused.is_empty();
+        self.refused.clear();
+        self.forget_server_channels();
+        for loaded in &mut self.mods {
+            loaded.store.data_mut().payloads.set_connected(false);
+        }
+        refused
+    }
+
     /// Mounts every mod's `/world` at `world`, then tells the mods.
     pub fn join(&mut self, world: &WorldKey) {
         for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
@@ -1431,6 +1622,7 @@ impl ModHost {
         self.notify(Lifecycle::Disconnect);
         for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.mount_world(None);
+            loaded.store.data_mut().payloads.set_connected(false);
         }
     }
 }
@@ -3405,5 +3597,113 @@ mod tests {
         assert_eq!(host.data_size("mm"), Some(0));
         assert_eq!(host.data_size("other"), None);
         assert!(host.clear_data("other").is_err());
+    }
+
+    const COMPANION: &str = r#","server":{"requires":true,"namespace":"copperworks"}"#;
+
+    fn companion_mod(dir: &Path, id: &str, extra: &str) -> ModPackage {
+        view_mod(dir, id, &format!("{COMPANION}{extra}"), &add_x(1.0))
+    }
+
+    fn running(host: &ModHost) -> Vec<&str> {
+        host.entries()
+            .map(|entry| entry.manifest.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn singleplayer_refuses_a_mod_that_needs_a_companion_until_the_connection_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                companion_mod(dir.path(), "copperworks", ""),
+                view_mod(dir.path(), "qol", "", &add_x(1.0)),
+                view_mod(
+                    dir.path(),
+                    "optional",
+                    r#","server":{"requires":false,"namespace":"opt"}"#,
+                    &add_x(1.0),
+                ),
+            ],
+        );
+        assert_eq!(host.refuse_for_server(true), ["copperworks"]);
+        assert_eq!(running(&host), ["optional", "qol"]);
+        let (id, reason) = host.refusals().next().unwrap();
+        assert_eq!(id, "copperworks");
+        assert!(
+            reason.contains("copperworks") && reason.contains("singleplayer"),
+            "{reason}"
+        );
+        let inactive: Vec<_> = host
+            .inactive()
+            .map(|entry| entry.refused.is_some())
+            .collect();
+        assert_eq!(inactive, [true]);
+        assert!(host.load_enabled().is_empty());
+        host.end_connection();
+        assert_eq!(host.load_enabled(), ["copperworks"]);
+        assert_eq!(running(&host).len(), 3);
+        assert_eq!(host.refusals().count(), 0);
+    }
+
+    #[test]
+    fn a_server_without_the_namespace_refuses_the_mod_and_one_with_it_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                companion_mod(dir.path(), "copperworks", ""),
+                view_mod(
+                    dir.path(),
+                    "addon",
+                    r#","depends":{"copperworks":"*"}"#,
+                    &add_x(1.0),
+                ),
+            ],
+        );
+        host.server_registered(["other:thing".to_owned()]);
+        assert_eq!(host.refuse_for_server(false), ["addon", "copperworks"]);
+        let reason = host.refusals().next().unwrap().1;
+        assert!(reason.contains("registered no channel"), "{reason}");
+        let blocked: Vec<_> = host
+            .inactive()
+            .map(|entry| (entry.manifest.id.as_str(), entry.blocked_by))
+            .collect();
+        assert_eq!(
+            blocked,
+            [("copperworks", None), ("addon", Some("copperworks"))]
+        );
+        host.end_connection();
+        host.load_enabled();
+        host.server_registered(["copperworks:anything".to_owned()]);
+        assert!(host.refuse_for_server(false).is_empty());
+        assert_eq!(running(&host), ["copperworks", "addon"]);
+    }
+
+    #[test]
+    fn announced_channels_follow_register_and_unregister() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![companion_mod(dir.path(), "copperworks", "")],
+        );
+        host.server_registered(["copperworks:pipes".to_owned(), "x:y".to_owned()]);
+        host.server_unregistered(&["copperworks:pipes".to_owned()]);
+        assert_eq!(host.refuse_for_server(false), ["copperworks"]);
+    }
+
+    #[test]
+    fn a_mod_that_needs_no_companion_is_never_refused_and_announces_no_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "qol", "", &add_x(1.0))],
+        );
+        assert!(host.refuse_for_server(true).is_empty());
+        assert!(host.payload_channels().is_empty());
+        host.receive_payload("qol:anything", b"x");
+        assert!(host.take_payloads().is_empty());
+        assert!(!host.mods[0].is_disabled());
     }
 }
