@@ -12,6 +12,7 @@ use wasmtime::component::{
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
+use crate::blocks::BlockProblem;
 use crate::capabilities::{self, ModCaps, PickPoll};
 use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
 use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
@@ -448,6 +449,7 @@ pub struct ModEntry<'a> {
     /// Why the last reload was refused; the version that runs is the one
     /// before it. Cleared by the next reload that works.
     pub reload_error: Option<&'a str>,
+    pub block_problems: &'a [BlockProblem],
 }
 
 impl LoadedMod {
@@ -934,6 +936,16 @@ struct InactiveMod {
     verification: Verification,
 }
 
+/// One installed mod that brings data and no code, as the mod list shows it.
+pub struct DataEntry<'a> {
+    pub manifest: &'a Manifest,
+    pub source: &'a ModSource,
+    pub verification: &'a Verification,
+    pub reload_error: Option<&'a str>,
+    pub turned_off: bool,
+    pub block_problems: &'a [BlockProblem],
+}
+
 /// One installed mod that is not running, as the mod list shows it.
 pub struct InactiveEntry<'a> {
     pub manifest: &'a Manifest,
@@ -947,6 +959,7 @@ pub struct InactiveEntry<'a> {
     pub refused: Option<&'a str>,
     /// A required mod that is not running, when that keeps this one off.
     pub blocked_by: Option<&'a str>,
+    pub block_problems: &'a [BlockProblem],
 }
 
 #[derive(Debug, Error)]
@@ -998,6 +1011,8 @@ pub struct ModHost {
     ticks_since_flush: u32,
     connected: bool,
     reload_errors: HashMap<String, String>,
+    data_only: Vec<InactiveMod>,
+    packages_revision: u64,
 }
 
 impl ModHost {
@@ -1013,9 +1028,19 @@ impl ModHost {
         for failure in &failures {
             tracing::warn!("Mod {} not loaded: {}", failure.id, failure.error);
         }
-        let packages: Vec<ModPackage> = packages
+        let (packages, data_only): (Vec<ModPackage>, Vec<ModPackage>) = packages
             .into_iter()
-            .filter(|package| package.manifest.wasm.is_some())
+            .partition(|package| package.manifest.wasm.is_some());
+        let trusted = read_config(storage, TRUSTED_KEYS_FILE, TrustedKeys::load);
+        let data_only: Vec<InactiveMod> = data_only
+            .into_iter()
+            .filter(|package| {
+                !package.blocks.blocks.is_empty() || !package.blocks.problems.is_empty()
+            })
+            .map(|package| InactiveMod {
+                verification: verify(&package.source, &trusted),
+                package,
+            })
             .collect();
         let mut host = Self {
             mods: Vec::new(),
@@ -1026,7 +1051,7 @@ impl ModHost {
                 .map(|package| package.manifest.id.clone())
                 .collect(),
             order: read_config(storage, ORDER_FILE, ModOrder::load),
-            trusted: read_config(storage, TRUSTED_KEYS_FILE, TrustedKeys::load),
+            trusted,
             disabled: read_config(storage, DISABLED_FILE, DisabledMods::load),
             storage: Some(storage.clone()),
             runtime: None,
@@ -1046,6 +1071,8 @@ impl ModHost {
             ticks_since_flush: 0,
             connected: false,
             reload_errors: HashMap::new(),
+            data_only,
+            packages_revision: 0,
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -1256,6 +1283,7 @@ impl ModHost {
     }
 
     fn rebuild_chains(&mut self) {
+        self.packages_revision += 1;
         self.chains = Hook::ALL
             .into_iter()
             .filter(|hook| self.mods.iter().any(|m| m.package.manifest.declares(*hook)))
@@ -1484,7 +1512,45 @@ impl ModHost {
             settings: &loaded.store.data().settings,
             verification: &loaded.verification,
             reload_error: self.reload_error(loaded.id()),
+            block_problems: &loaded.package.blocks.problems,
         })
+    }
+
+    /// The packages of every mod that is on: the running mods and the ones
+    /// that only bring data, in the order the mods started.
+    pub fn enabled_packages(&self) -> impl Iterator<Item = &ModPackage> {
+        let running = self
+            .mods
+            .iter()
+            .filter(|loaded| !loaded.is_disabled())
+            .map(|loaded| &loaded.package);
+        let data_only = self
+            .data_only
+            .iter()
+            .map(|data| &data.package)
+            .filter(|package| {
+                !self.disabled.contains(&package.manifest.id)
+                    && !self.refused.contains_key(&package.manifest.id)
+            });
+        running.chain(data_only)
+    }
+
+    /// The mods that only bring data, as the mod list shows them.
+    pub fn data_only_entries(&self) -> impl Iterator<Item = DataEntry<'_>> {
+        self.data_only.iter().map(|data| DataEntry {
+            manifest: &data.package.manifest,
+            source: &data.package.source,
+            verification: &data.verification,
+            reload_error: self.reload_error(&data.package.manifest.id),
+            turned_off: self.disabled.contains(&data.package.manifest.id),
+            block_problems: &data.package.blocks.problems,
+        })
+    }
+
+    /// Changes whenever the mods that are on, or what they bring, may have.
+    #[must_use]
+    pub fn packages_revision(&self) -> u64 {
+        self.packages_revision
     }
 
     /// The mods that were found but did not load.
@@ -1632,6 +1698,7 @@ impl ModHost {
     /// stops a running mod and `load_enabled` starts one that is no longer off.
     pub fn set_turned_off(&mut self, mod_id: &str, off: bool) -> io::Result<()> {
         let changed = self.disabled.set(mod_id, off);
+        self.packages_revision += 1;
         let saved = self
             .storage()
             .and_then(|storage| self.disabled.save(&storage.config_dir));
@@ -1690,6 +1757,7 @@ impl ModHost {
                 .blocking_dependency(&inactive.package)
                 .and_then(|id| self.start_order.iter().find(|known| **known == id))
                 .map(String::as_str),
+            block_problems: &inactive.package.blocks.problems,
         })
     }
 
@@ -2000,6 +2068,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::blocks::BlockSet;
     use crate::discovery::ModSource;
     use crate::keys::SecretKey;
     use crate::manifest::Manifest;
@@ -2142,6 +2211,7 @@ mod tests {
         ModPackage {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(root),
+            blocks: BlockSet::default(),
         }
     }
 
@@ -4067,6 +4137,26 @@ mod tests {
         host.server_registered(["copperworks:anything".to_owned()]);
         assert!(host.refuse_for_server(false).is_empty());
         assert_eq!(running(&host), ["copperworks", "addon"]);
+    }
+
+    #[test]
+    fn a_mod_with_blocks_and_no_code_is_listed_and_bumps_the_revision_when_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pipes");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut package = folder_package(
+            root,
+            r#"{"schemaVersion":1,"id":"pipes","version":"1.0.0"}"#,
+        );
+        package.blocks = BlockSet::from_files([("pipe.json", Ok(r#"{"id":"pipe"}"#.to_owned()))]);
+        let mut host = new_host(dir.path(), vec![package]);
+        assert_eq!(host.enabled_packages().count(), 1);
+        assert_eq!(host.data_only_entries().count(), 1);
+        assert_eq!(running(&host), Vec::<&str>::new());
+        let revision = host.packages_revision();
+        host.set_turned_off("pipes", true).unwrap();
+        assert_eq!(host.enabled_packages().count(), 0);
+        assert_ne!(host.packages_revision(), revision);
     }
 
     #[test]

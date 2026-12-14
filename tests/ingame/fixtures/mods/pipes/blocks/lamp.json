@@ -1,0 +1,7 @@
+{
+  "id": "lamp",
+  "hardness": 0.3,
+  "light": 12,
+  "model": "pipes:block/lamp",
+  "sounds": "glass"
+}

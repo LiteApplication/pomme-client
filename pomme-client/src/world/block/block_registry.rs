@@ -182,6 +182,7 @@ impl BlockRegistry {
             })
             .collect();
         self.dynamic_generation = dynamic.generation();
+        published.attach_render(|data| self.render_assets.build_state_render(data));
         self.block_state_table = base.with_dynamic(published);
     }
 
@@ -232,6 +233,7 @@ impl BlockRegistry {
 
     pub(crate) fn replace_render_assets(&mut self, render_assets: Arc<BlockRenderAssets>) {
         self.render_assets = render_assets;
+        self.publish_dynamic_blocks();
     }
 
     pub(crate) fn placeable_block_for_item(&self, item_name: &str) -> Option<BlockState> {

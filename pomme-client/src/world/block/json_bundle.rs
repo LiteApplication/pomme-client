@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{ModelInputs, read_model_json};
 use super::render_assets::{LoadProgress, LoadStage, load_cache, save_cache};
+use crate::assets::AssetId;
 use crate::resources::ResourceContent;
 
 const BUNDLE_FILE: &str = "asset_json_v1.json";
@@ -58,13 +59,18 @@ impl JsonBundle {
             .blockstates
             .iter()
             .filter_map(|(id, stack)| {
-                let name = id
+                let path = id
                     .path()
                     .strip_prefix("blockstates/")?
                     .strip_suffix(".json")?;
+                let name = AssetId {
+                    namespace: id.namespace(),
+                    path,
+                }
+                .canonical();
                 Some((name, stack))
             })
-            .flat_map(|(name, stack)| stack.iter().map(move |content| (name.to_owned(), content)))
+            .flat_map(|(name, stack)| stack.iter().map(move |content| (name.clone(), content)))
             .collect();
         let items = inputs
             .items

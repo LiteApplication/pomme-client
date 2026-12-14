@@ -2272,6 +2272,7 @@ mod tests {
                 requires_correct_tool_for_drops: true,
             },
             light_emission: 7,
+            ..Default::default()
         };
         definitions
             .add_block("mod:machine", &[("lit", &["false", "true"])], data)

@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::protocol::{self, Command, CreativeSetSlot};
-use crate::app::core::AppCore;
+use crate::app::core::{AppCore, set_block_and_remesh};
 use crate::app::input::{Action, InputKey};
 use crate::app::phases::AppPhase;
+use crate::app::phases::in_game::GameState;
+use crate::position::BlockPos;
 
 /// How long a requested screenshot may take to be written.
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -98,6 +100,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             }
             Ok(Value::Null)
         }
+        Command::ModBlock(block) => set_mod_block(core, game, block),
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Scroll { y } => {
             if game.gui_open() || game.options_from_game {
@@ -270,6 +273,40 @@ fn keyboard_key(
         },
         _ => Err("a key takes one of action or key".into()),
     }
+}
+
+/// State ids a mod block gets in the harness, past the vanilla ones.
+const HARNESS_STATE_STRIDE: u32 = 256;
+
+fn set_mod_block(
+    core: &mut AppCore,
+    game: &mut GameState,
+    block: &protocol::ModBlock,
+) -> Result<Value, String> {
+    let id = core
+        .block_definitions
+        .block_id(&block.name)
+        .ok_or_else(|| format!("{} is not a registered mod block", block.name))?;
+    if !core.block_definitions.is_block_available(&block.name) {
+        let first = game.block_registry.block_state_table().state_count() as u32
+            + id.index() as u32 * HARNESS_STATE_STRIDE;
+        core.block_definitions
+            .bind_block(&block.name, first)
+            .map_err(|error| format!("{}: {error:?}", block.name))?;
+    }
+    game.sync_dynamic_blocks();
+    let table = game.block_registry.block_state_table();
+    let mut state = table
+        .first_state_of(&block.name)
+        .ok_or_else(|| format!("{} has no states", block.name))?;
+    for (key, value) in &block.properties {
+        state = table
+            .with_property(state, key, value)
+            .ok_or_else(|| format!("{} has no {key}={value}", block.name))?;
+    }
+    let [x, y, z] = block.at;
+    set_block_and_remesh(game, BlockPos::new(x, y, z), state);
+    Ok(Value::Null)
 }
 
 fn bind_keys(core: &mut AppCore, bind: &protocol::Bind) -> Result<Value, String> {

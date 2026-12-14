@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -7,6 +8,7 @@ use thiserror::Error;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+use crate::blocks::{BLOCKS_DIR, BlockError, BlockSet, MAX_BLOCK_FILE_BYTES};
 use crate::manifest::{Manifest, ManifestError};
 
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
@@ -14,6 +16,7 @@ const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_WASM_BYTES: u64 = 64 << 20;
 const MAX_ASSET_BYTES: u64 = 8 << 20;
 const ASSETS_DIR: &str = "assets";
+const MAX_PACKAGE_ASSET_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModSource {
@@ -25,6 +28,7 @@ pub enum ModSource {
 pub struct ModPackage {
     pub manifest: Manifest,
     pub source: ModSource,
+    pub blocks: BlockSet,
 }
 
 impl ModPackage {
@@ -76,6 +80,79 @@ impl ModPackage {
         }
         Ok(bytes)
     }
+}
+
+impl ModPackage {
+    /// Every file under `assets/<mod id>/`, by its path inside that folder,
+    /// in path order. A file over `MAX_ASSET_BYTES` or past
+    /// `MAX_PACKAGE_ASSET_BYTES` in all is left out.
+    #[must_use]
+    pub fn read_namespace_assets(&self) -> Vec<(String, Vec<u8>)> {
+        let prefix = format!("{ASSETS_DIR}/{}/", self.manifest.id);
+        let mut files = match &self.source {
+            ModSource::Folder(dir) => {
+                let mut found = Vec::new();
+                collect_files(&dir.join(&prefix), "", &mut found);
+                found
+            }
+            ModSource::Zip(path) => read_zip_assets(path, &prefix),
+        };
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut total = 0u64;
+        files.retain(|(_, bytes)| {
+            total += bytes.len() as u64;
+            total <= MAX_PACKAGE_ASSET_BYTES
+        });
+        files
+    }
+}
+
+fn collect_files(dir: &Path, relative: &str, found: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{relative}{name}");
+        if kind.is_dir() {
+            collect_files(&entry.path(), &format!("{path}/"), found);
+        } else if kind.is_file() {
+            let mut bytes = Vec::new();
+            let read = File::open(entry.path())
+                .and_then(|file| file.take(MAX_ASSET_BYTES + 1).read_to_end(&mut bytes));
+            if read.is_ok_and(|read| read as u64 <= MAX_ASSET_BYTES) {
+                found.push((path, bytes));
+            }
+        }
+    }
+}
+
+fn read_zip_assets(path: &Path, prefix: &str) -> Vec<(String, Vec<u8>)> {
+    let Some(mut archive) = File::open(path).ok().and_then(|f| ZipArchive::new(f).ok()) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .filter(|name| name.starts_with(prefix) && !name.ends_with('/'))
+        .map(Cow::into_owned)
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let mut bytes = Vec::new();
+            let read = archive
+                .by_name(&name)
+                .ok()?
+                .take(MAX_ASSET_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (read as u64 <= MAX_ASSET_BYTES).then(|| (name[prefix.len()..].to_owned(), bytes))
+        })
+        .collect()
 }
 
 #[derive(Debug, Error)]
@@ -172,7 +249,76 @@ fn load(source: ModSource) -> Result<ModPackage, LoadError> {
         ModSource::Folder(dir) => load_folder(dir)?,
         ModSource::Zip(path) => load_zip(path)?,
     };
-    Ok(ModPackage { manifest, source })
+    let blocks = read_blocks(&source);
+    Ok(ModPackage {
+        manifest,
+        source,
+        blocks,
+    })
+}
+
+fn read_limited(reader: impl Read, name: &str) -> Result<String, BlockError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_BLOCK_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| BlockError::Json(error.to_string()))?;
+    if bytes.len() as u64 > MAX_BLOCK_FILE_BYTES {
+        return Err(BlockError::TooLarge(name.to_owned()));
+    }
+    String::from_utf8(bytes).map_err(|_| BlockError::Json("not valid UTF-8".to_owned()))
+}
+
+/// The `blocks/*.json` files of a package, in name order.
+fn read_blocks(source: &ModSource) -> BlockSet {
+    let mut files: Vec<(String, Result<String, BlockError>)> = match source {
+        ModSource::Folder(dir) => fs::read_dir(dir.join(BLOCKS_DIR))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?.to_owned();
+                (name.ends_with(".json") && path.is_file()).then(|| {
+                    let text = File::open(&path)
+                        .map_err(|error| BlockError::Json(error.to_string()))
+                        .and_then(|file| read_limited(file, &name));
+                    (name, text)
+                })
+            })
+            .collect(),
+        ModSource::Zip(path) => File::open(path)
+            .ok()
+            .and_then(|file| ZipArchive::new(file).ok())
+            .map(|mut archive| {
+                let names: Vec<String> = archive
+                    .file_names()
+                    .filter_map(Result::ok)
+                    .filter(|name| {
+                        name.strip_prefix(BLOCKS_DIR)
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .is_some_and(|rest| rest.ends_with(".json") && !rest.contains('/'))
+                    })
+                    .map(Cow::into_owned)
+                    .collect();
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let text = archive
+                            .by_name(&name)
+                            .map_err(|error| BlockError::Json(error.to_string()))
+                            .and_then(|file| read_limited(file, &name));
+                        (name[BLOCKS_DIR.len() + 1..].to_owned(), text)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    BlockSet::from_files(
+        files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.clone())),
+    )
 }
 
 fn load_folder(dir: &Path) -> Result<Manifest, LoadError> {

@@ -24,6 +24,10 @@ pub enum ReloadError {
     Package(#[from] LoadError),
     #[error("the package now holds the mod {0:?}")]
     IdChanged(String),
+    #[error("the new version has no wasm entry any more")]
+    LostWasm,
+    #[error("the new version gained a wasm entry")]
+    GainedWasm,
     #[error("the new version does not compile: {0}")]
     Compile(String),
     #[error("the new version {0}")]
@@ -49,7 +53,7 @@ pub struct ReloadReport {
 pub struct ReloadJob {
     id: String,
     source: ModSource,
-    engine: Engine,
+    engine: Option<Engine>,
 }
 
 impl ReloadJob {
@@ -66,8 +70,14 @@ impl ReloadJob {
                 if package.manifest.id != self.id {
                     return Err(ReloadError::IdChanged(package.manifest.id));
                 }
-                let component = compile(&self.engine, &package)
-                    .map_err(|error| ReloadError::Compile(format!("{error:#}")))?;
+                let component = match (&self.engine, package.manifest.wasm.is_some()) {
+                    (Some(engine), true) => Some(
+                        compile(engine, &package)
+                            .map_err(|error| ReloadError::Compile(format!("{error:#}")))?,
+                    ),
+                    (None, true) => return Err(ReloadError::NoRuntime),
+                    (_, false) => None,
+                };
                 Ok((package, component))
             });
         StagedReload {
@@ -81,7 +91,7 @@ impl ReloadJob {
 /// `ModHost::finish_reload`.
 pub struct StagedReload {
     id: String,
-    staged: Result<(ModPackage, Component), ReloadError>,
+    staged: Result<(ModPackage, Option<Component>), ReloadError>,
 }
 
 impl StagedReload {
@@ -107,18 +117,19 @@ impl ModHost {
                     .map(|inactive| &inactive.package.source)
             })
             .or_else(|| {
+                self.data_only
+                    .iter()
+                    .find(|data| data.package.manifest.id == mod_id)
+                    .map(|data| &data.package.source)
+            })
+            .or_else(|| {
                 self.failures
                     .iter()
                     .find(|failure| failure.id == mod_id)
                     .and_then(|failure| failure.source.as_ref())
             })
             .ok_or_else(|| ReloadError::Unknown(mod_id.to_owned()))?;
-        let engine = self
-            .runtime
-            .as_ref()
-            .ok_or(ReloadError::NoRuntime)?
-            .engine
-            .clone();
+        let engine = self.runtime.as_ref().map(|runtime| runtime.engine.clone());
         Ok(ReloadJob {
             id: mod_id.to_owned(),
             source: source.clone(),
@@ -177,6 +188,11 @@ impl ModHost {
                 )
             }))
             .chain(
+                self.data_only
+                    .iter()
+                    .map(|data| (data.package.manifest.id.as_str(), &data.package.source)),
+            )
+            .chain(
                 self.failures
                     .iter()
                     .filter_map(|failure| Some((failure.id.as_str(), failure.source.as_ref()?))),
@@ -198,6 +214,7 @@ impl ModHost {
             .iter()
             .map(|loaded| &loaded.package)
             .chain(self.inactive.iter().map(|inactive| &inactive.package))
+            .chain(self.data_only.iter().map(|data| &data.package))
             .map(|package| (package.manifest.id.clone(), package.clone()))
             .collect()
     }
@@ -228,9 +245,16 @@ impl ModHost {
     fn apply_reload(
         &mut self,
         package: ModPackage,
-        component: Component,
+        component: Option<Component>,
     ) -> Result<ReloadReport, ReloadError> {
         self.check_reload(&package)?;
+        let wasm_before = self.has_wasm(&package.manifest.id);
+        let Some(component) = component else {
+            return self.apply_data_reload(package, wasm_before);
+        };
+        if wasm_before == Some(false) {
+            return Err(ReloadError::GainedWasm);
+        }
         let id = package.manifest.id.clone();
         let version = package.manifest.version.to_string();
         let report = |running, segments| ReloadReport {
@@ -271,6 +295,48 @@ impl ModHost {
             .find(|failure| failure.id == id)
             .map_or_else(String::new, |failure| failure.error.clone());
         Err(ReloadError::Start(error))
+    }
+
+    fn has_wasm(&self, id: &str) -> Option<bool> {
+        if self
+            .data_only
+            .iter()
+            .any(|data| data.package.manifest.id == id)
+        {
+            return Some(false);
+        }
+        self.known_packages().contains_key(id).then_some(true)
+    }
+
+    fn apply_data_reload(
+        &mut self,
+        package: ModPackage,
+        wasm_before: Option<bool>,
+    ) -> Result<ReloadReport, ReloadError> {
+        if wasm_before == Some(true) {
+            return Err(ReloadError::LostWasm);
+        }
+        let report = ReloadReport {
+            id: package.manifest.id.clone(),
+            version: package.manifest.version.to_string(),
+            running: !self.disabled.contains(&package.manifest.id),
+            segments: Vec::new(),
+        };
+        let verification = verify(&package.source, &self.trusted);
+        let data = InactiveMod {
+            package,
+            verification,
+        };
+        match self
+            .data_only
+            .iter_mut()
+            .find(|known| known.package.manifest.id == data.package.manifest.id)
+        {
+            Some(known) => *known = data,
+            None => self.data_only.push(data),
+        }
+        self.packages_revision += 1;
+        Ok(report)
     }
 
     /// Starts `package` beside the running mod at `index`, and swaps it in

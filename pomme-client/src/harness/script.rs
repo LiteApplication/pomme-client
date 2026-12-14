@@ -54,6 +54,10 @@ struct ScriptFile {
     /// in.
     #[serde(default, rename = "save")]
     _save: Option<String>,
+    /// The `fixtures/mods` folders the script loads; `tools/ingame-test`
+    /// copies them in.
+    #[serde(default, rename = "mods")]
+    _mods: Option<Vec<String>>,
 }
 
 /// One `[[step]]` table: exactly one action, plus an optional timeout.
@@ -78,6 +82,7 @@ struct StepFile {
     deterministic: Option<bool>,
     hold_packets: Option<bool>,
     chunk_arenas: Option<protocol::ChunkArenas>,
+    mod_block: Option<protocol::ModBlock>,
     hover: Option<protocol::Hover>,
     cursor: Option<[f32; 2]>,
     cursor_to_button: Option<String>,
@@ -466,6 +471,9 @@ impl StepFile {
         }
         if let Some(hold) = self.hold_packets {
             steps.push(Step::Run(Command::HoldPackets { hold }));
+        }
+        if let Some(block) = self.mod_block {
+            steps.push(Step::Run(Command::ModBlock(block)));
         }
         if let Some(arenas) = self.chunk_arenas {
             steps.push(Step::Run(Command::ChunkArenas(arenas)));

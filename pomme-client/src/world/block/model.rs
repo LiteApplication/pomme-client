@@ -32,18 +32,17 @@ pub(crate) struct ModelInputs {
 
 impl ModelInputs {
     pub(crate) fn prepare(resources: &dyn ResourceManager) -> io::Result<Self> {
-        // COMPAT: retain the existing shallow Minecraft blockstate scope;
-        // item definitions and models may use any namespace and folder.
-        let shallow_minecraft_json = |id: &ResourceId| {
-            id.namespace() == "minecraft"
-                && id.path().ends_with(".json")
+        // COMPAT: retain the existing shallow blockstate scope; item
+        // definitions and models may use any folder.
+        let shallow_json = |id: &ResourceId| {
+            id.path().ends_with(".json")
                 && id
                     .path()
                     .split_once('/')
                     .is_some_and(|(_, path)| !path.contains('/'))
         };
         let blockstates = resources
-            .list_resource_stacks("blockstates", &shallow_minecraft_json)?
+            .list_resource_stacks("blockstates", &shallow_json)?
             .into_iter()
             .map(|(id, stack)| (id, stack.into_iter().map(|r| r.content().clone()).collect()))
             .collect();
