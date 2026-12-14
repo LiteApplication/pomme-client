@@ -1693,6 +1693,12 @@ fn build_rumble_effect(
         .ok()
 }
 
+impl Default for InputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod binding_capture_tests {
     use super::*;

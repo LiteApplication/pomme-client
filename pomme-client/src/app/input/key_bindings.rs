@@ -704,7 +704,7 @@ mod tests {
             &id,
             vec![
                 InputKey::Keyboard(KeyCode::KeyJ),
-                escape.clone(),
+                escape,
                 InputKey::Keyboard(KeyCode::KeyK),
             ],
         );
