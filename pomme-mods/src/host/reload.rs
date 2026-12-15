@@ -376,6 +376,11 @@ impl ModHost {
                 return Err(ReloadError::Start(format!("{error:#}")));
             }
         };
+        fresh
+            .store
+            .data()
+            .bindings
+            .inherit(&self.mods[index].store.data().bindings);
         fresh.sync_connection(&self.server_channels, self.connected);
         fresh.notify(Lifecycle::Register);
         if let Some(world) = self.world.clone() {
