@@ -192,7 +192,10 @@ interface player {
         absorption: f32,
         food-level: u32,
         saturation: f32,
-        exhaustion: option<f32>,
+        /// The client's estimate of the food exhaustion, 0 to 40: the server
+        /// never sends it, so the client replays vanilla's rules (movement,
+        /// jumping, attacks, breaking blocks, damage, regeneration).
+        exhaustion-estimate: f32,
         armor: u32,
         game-mode: u8,
         hardcore: bool,
@@ -857,6 +860,16 @@ interface frames {
     /// A game-phase packet as it goes to the server, in the server's wire
     /// version.
     on-frame-out: func(frame: list<u8>) -> frame-verdict;
+
+    /// A configuration-phase packet as the server sent it, in the server's
+    /// wire version (also the first configuration frames of a mid-session
+    /// reconfiguration). A server older than 1.20.2 has no configuration
+    /// phase, so these are never called for it.
+    on-config-frame-in: func(frame: list<u8>) -> frame-verdict;
+
+    /// A configuration-phase packet as it goes to the server, in the
+    /// server's wire version.
+    on-config-frame-out: func(frame: list<u8>) -> frame-verdict;
 }
 
 interface sound {

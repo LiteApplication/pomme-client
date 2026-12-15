@@ -101,7 +101,7 @@ pub use draw::{
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
-pub use frames::{FrameFilter, FrameOutcome};
+pub use frames::{FrameFilter, FrameOutcome, FramePhase};
 #[cfg(feature = "host")]
 pub use gate::ServerEndpoint;
 pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};

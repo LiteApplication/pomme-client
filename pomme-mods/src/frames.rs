@@ -1,7 +1,8 @@
 //! The frames hooks: a mod with `frames_in` or `frames_out` is shown every
-//! game-phase packet frame as the connection reads or writes it, and may drop
-//! or replace it. The connection runs on its own thread, so the call goes to
-//! the mod's `frames` instance, a worker instance the host starts for it.
+//! configuration and game phase packet frame as the connection reads or writes
+//! it, and may drop or replace it. The connection runs on its own thread, so
+//! the call goes to the mod's `frames` instance, a worker instance the host
+//! starts for it.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -13,9 +14,6 @@ use wasmtime::component::{ComponentType, Lift, Lower};
 use crate::manifest::Hook;
 use crate::workers::Command;
 
-/// How long the connection waits for one mod's verdict before it lets the
-/// frame through.
-const VERDICT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How many verdicts in a row a mod may miss before the connection stops
 /// waiting for it, and for how long it is left out.
 const MISSES_BEFORE_SKIP: u32 = 3;
@@ -80,6 +78,13 @@ pub enum FrameOutcome {
     Replace(Vec<Vec<u8>>),
 }
 
+/// The connection phase a frame belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePhase {
+    Configuration,
+    Game,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     In,
@@ -96,35 +101,53 @@ impl Direction {
 }
 
 pub(crate) struct FrameCall {
+    pub(crate) phase: FramePhase,
     pub(crate) direction: Direction,
     pub(crate) frame: Vec<u8>,
     pub(crate) reply: SyncSender<FrameVerdict>,
+}
+
+impl FrameCall {
+    /// Which of the instance's four frame functions answers this call.
+    pub(crate) const fn function_index(&self) -> usize {
+        let direction = match self.direction {
+            Direction::In => 0,
+            Direction::Out => 1,
+        };
+        match self.phase {
+            FramePhase::Game => direction,
+            FramePhase::Configuration => 2 + direction,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct FrameTarget {
     pub(crate) mod_id: String,
     pub(crate) commands: SyncSender<Command>,
+    timeout: Duration,
     answers: Arc<Answers>,
 }
 
 impl FrameTarget {
-    pub(crate) fn new(mod_id: String, commands: SyncSender<Command>) -> Self {
+    pub(crate) fn new(mod_id: String, commands: SyncSender<Command>, timeout: Duration) -> Self {
         Self {
             mod_id,
             commands,
+            timeout,
             answers: Arc::default(),
         }
     }
 
     /// The mod's verdict; a mod that is gone, stuck or failed lets the frame
     /// through, and one that keeps missing is not waited for a while.
-    fn verdict(&self, direction: Direction, frame: Vec<u8>) -> FrameVerdict {
+    fn verdict(&self, phase: FramePhase, direction: Direction, frame: Vec<u8>) -> FrameVerdict {
         if self.answers.skipping() {
             return FrameVerdict::Pass;
         }
         let (reply, wait) = sync_channel(1);
         let call = Command::Frame(FrameCall {
+            phase,
             direction,
             frame,
             reply,
@@ -132,7 +155,7 @@ impl FrameTarget {
         if self.commands.try_send(call).is_err() {
             return FrameVerdict::Pass;
         }
-        match wait.recv_timeout(VERDICT_TIMEOUT) {
+        match wait.recv_timeout(self.timeout) {
             Ok(verdict) => {
                 self.answers.answered();
                 verdict
@@ -174,21 +197,26 @@ impl FrameFilter {
         }
     }
 
-    /// What the `frames_in` mods make of a clientbound frame, each getting
-    /// what the one before it left.
+    /// What the `frames_in` mods make of a clientbound frame of `phase`, each
+    /// getting what the one before it left.
     #[must_use]
-    pub fn inbound(&self, frame: &[u8]) -> FrameOutcome {
-        run(&self.targets(Direction::In), Direction::In, frame)
+    pub fn inbound(&self, phase: FramePhase, frame: &[u8]) -> FrameOutcome {
+        run(&self.targets(Direction::In), phase, Direction::In, frame)
     }
 
     /// What the `frames_out` mods make of a serverbound frame.
     #[must_use]
-    pub fn outbound(&self, frame: &[u8]) -> FrameOutcome {
-        run(&self.targets(Direction::Out), Direction::Out, frame)
+    pub fn outbound(&self, phase: FramePhase, frame: &[u8]) -> FrameOutcome {
+        run(&self.targets(Direction::Out), phase, Direction::Out, frame)
     }
 }
 
-fn run(targets: &[FrameTarget], direction: Direction, frame: &[u8]) -> FrameOutcome {
+fn run(
+    targets: &[FrameTarget],
+    phase: FramePhase,
+    direction: Direction,
+    frame: &[u8],
+) -> FrameOutcome {
     if targets.is_empty() {
         return FrameOutcome::Pass;
     }
@@ -197,7 +225,7 @@ fn run(targets: &[FrameTarget], direction: Direction, frame: &[u8]) -> FrameOutc
     for target in targets {
         let mut next = Vec::with_capacity(frames.len());
         for frame in frames {
-            match target.verdict(direction, frame.clone()) {
+            match target.verdict(phase, direction, frame.clone()) {
                 FrameVerdict::Pass => next.push(frame),
                 FrameVerdict::Drop => changed = true,
                 FrameVerdict::Replace(replacements) => {
@@ -242,7 +270,9 @@ mod tests {
     #[test]
     fn a_filter_without_mods_passes_every_frame() {
         let filter = FrameFilter::default();
-        assert_eq!(filter.inbound(&[1, 2]), FrameOutcome::Pass);
-        assert_eq!(filter.outbound(&[1, 2]), FrameOutcome::Pass);
+        for phase in [FramePhase::Configuration, FramePhase::Game] {
+            assert_eq!(filter.inbound(phase, &[1, 2]), FrameOutcome::Pass);
+            assert_eq!(filter.outbound(phase, &[1, 2]), FrameOutcome::Pass);
+        }
     }
 }

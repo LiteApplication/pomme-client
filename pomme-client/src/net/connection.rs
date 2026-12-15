@@ -1,7 +1,7 @@
 use crossbeam_channel::Sender;
 #[cfg(test)]
 use pomme_mods::decode_channels;
-use pomme_mods::{FrameFilter, FrameOutcome, REGISTER_CHANNEL, encode_channels};
+use pomme_mods::{FrameFilter, FrameOutcome, FramePhase, REGISTER_CHANNEL, encode_channels};
 use pomme_protocol::configuration::{ConfigPacket, ServerboundConfig};
 use pomme_protocol::lifecycle::LifecyclePacket;
 use pomme_protocol::login::{self, LoginPacket, ServerboundLogin};
@@ -191,6 +191,7 @@ pub async fn connect_to_server(
 
     conn.translation =
         super::translate::TranslationSession::for_protocol(wire).map(std::sync::Arc::new);
+    conn.writer.frames.clone_from(&frames);
 
     let frame = ServerboundLogin::Hello {
         name: username.clone(),
@@ -548,9 +549,20 @@ async fn config_sequence(
                 raw = conn.reader.read() => {
                     let raw = raw?;
                     super::capture::record(Phase::Configuration, &raw);
+                    let raws = match conn
+                        .writer
+                        .frames
+                        .as_ref()
+                        .map(|filter| filter.inbound(FramePhase::Configuration, &raw))
+                    {
+                        Some(FrameOutcome::Replace(rewritten)) => {
+                            rewritten.into_iter().map(Vec::into_boxed_slice).collect()
+                        }
+                        _ => vec![raw],
+                    };
                     let frames = match conn.translation.as_deref() {
-                        Some(t) => t.translate_config_frame(raw),
-                        None => vec![raw],
+                        Some(t) => raws.into_iter().flat_map(|raw| t.translate_config_frame(raw)).collect(),
+                        None => raws,
                     };
                     for frame in frames {
                         if super::dialog::handle_raw_dialog_packet(
@@ -884,7 +896,6 @@ async fn game_loop(
         mut chat,
         mut key_pair_rx,
     } = args;
-    conn.writer.frames.clone_from(&frames);
     let Joined {
         mut configured,
         mut deferred_login,
@@ -964,7 +975,7 @@ async fn game_loop(
         if from_server {
             super::capture::record(Phase::Game, &raw);
             if let Some(filter) = &frames
-                && let FrameOutcome::Replace(rewritten) = filter.inbound(&raw)
+                && let FrameOutcome::Replace(rewritten) = filter.inbound(FramePhase::Game, &raw)
             {
                 replaced_frames.extend(rewritten.into_iter().map(Vec::into_boxed_slice));
                 continue;
@@ -1101,7 +1112,7 @@ async fn write_outbound(
     if let Outbound::UseSwing(hand) = out {
         // Already the wire version's frame: the native one has no such packet.
         if let Some(frame) = translation.and_then(|t| t.use_swing_frame(hand)) {
-            writer.write_game(&frame).await?;
+            writer.write_filtered(FramePhase::Game, &frame).await?;
         }
         return Ok(());
     }
@@ -1185,7 +1196,7 @@ async fn write_game_frame(
         _ => vec![frame],
     };
     for frame in frames {
-        writer.write_game(&frame).await?;
+        writer.write_filtered(FramePhase::Game, &frame).await?;
     }
     Ok(())
 }
@@ -1213,7 +1224,10 @@ async fn write_config_frame(conn: &mut Conn, frame: Vec<u8>) -> Result<(), Conne
         },
         None => frame,
     };
-    Ok(conn.writer.write(&frame).await?)
+    Ok(conn
+        .writer
+        .write_filtered(FramePhase::Configuration, &frame)
+        .await?)
 }
 
 fn friendly_error_reason(err: &ConnectionError) -> String {
@@ -1410,21 +1424,41 @@ mod tests {
 
     #[tokio::test]
     async fn joins_an_integrated_server_over_the_pipe() {
-        joins_over_the_pipe(false).await;
+        joins_over_the_pipe(false, None, None).await;
     }
 
     /// The server asks for encryption without authentication: everything
     /// after the client's key is encrypted both ways.
     #[tokio::test]
     async fn joins_a_server_that_turns_encryption_on() {
-        joins_over_the_pipe(true).await;
+        joins_over_the_pipe(true, None, None).await;
+    }
+
+    /// A `frames_in` mod unwraps the finish of configuration, which the
+    /// server sent inside a frame of the mod's own.
+    #[tokio::test]
+    #[ignore = "builds the examples for wasm32-wasip2"]
+    async fn a_frames_mod_rewrites_configuration_frames() {
+        const WRAPPER: u8 = 0x7c;
+        let (_dir, mods) = crate::app::mod_examples::loaded("translator", &[]);
+        let filter = mods.frame_filter();
+        let started = std::time::Instant::now();
+        while filter.inbound(FramePhase::Configuration, &[WRAPPER, 9]) == FrameOutcome::Pass {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        joins_over_the_pipe(false, Some(filter), Some(WRAPPER)).await;
     }
 
     /// The whole join over an in-memory pipe, against a peer that sends only
     /// the frames the client actually requires: the hello when `encrypted`,
     /// login finished, then finish configuration. No registry data and no
     /// compression.
-    async fn joins_over_the_pipe(encrypted: bool) {
+    async fn joins_over_the_pipe(
+        encrypted: bool,
+        frames: Option<FrameFilter>,
+        wrapper: Option<u8>,
+    ) {
         use pomme_protocol::codec::Reader;
         use pomme_protocol::wire::{write_utf, write_varint};
         use uuid::Uuid;
@@ -1477,7 +1511,7 @@ mod tests {
                     "copperworks:pipes".to_owned(),
                     "copperworks:ping".to_owned(),
                 ],
-                frames: None,
+                frames,
             },
             event_tx,
             packet_tx,
@@ -1530,7 +1564,16 @@ mod tests {
             ["copperworks:pipes", "copperworks:ping"]
         );
 
-        send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await;
+        match wrapper {
+            Some(wrapper) => {
+                let finish = frame(Phase::Configuration, "finish_configuration", &[]);
+                peer.writer
+                    .write(&[&[wrapper][..], &finish].concat())
+                    .await
+                    .unwrap();
+            }
+            None => send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await,
+        }
         sent(&mut peer, Phase::Configuration, "finish_configuration").await;
 
         // Protocol selection and the end of login precede configuration; the
