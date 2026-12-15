@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use pomme_block::BlockState;
 use pomme_mods::BlockCache;
 
+use crate::app::mod_host::namespaced;
+
 use super::dynamic_blocks::{DynamicStates, EntityModelBlock, SoundOverrides};
 use super::render_assets::StateRender;
 use super::{
@@ -130,6 +132,15 @@ impl BlockStateTable {
     /// `Block.BLOCK_STATE_REGISTRY.size()`).
     pub(crate) fn state_count(self) -> usize {
         self.table.len()
+    }
+
+    /// How many states each vanilla block has, in registry order, for the loaders' registry sync
+    /// (a block's first state is the number of states before it).
+    pub(crate) fn vanilla_state_counts(self) -> Vec<(String, u32)> {
+        self.table
+            .chunk_by(|a, b| a.id == b.id)
+            .map(|states| (namespaced(states[0].id), states.len() as u32))
+            .collect()
     }
 
     /// Vanilla `setValue`: `state` with property `key` set to `value`, searched
