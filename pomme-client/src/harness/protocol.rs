@@ -375,9 +375,10 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
         match game.open_menu_id() {
             Some(0) => "inventory".into(),
             Some(id) => id.to_string(),
-            None if game.mod_screen.is_some() => {
-                game.mod_screen.as_ref().map_or_else(String::new, |s| s.screen.clone())
-            }
+            None if game.mod_screen.is_some() => game
+                .mod_screen
+                .as_ref()
+                .map_or_else(String::new, |s| s.screen.clone()),
             None if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) => {
                 "pause".into()
             }
