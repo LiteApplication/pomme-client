@@ -576,8 +576,8 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             }
 
             impl events::Guest for PommeMod {
-                fn on_event(event: events::Event) {
-                    ::pomme_sdk::events::dispatch(event);
+                fn on_event(call: events::EventCall) -> ::pomme_sdk::ActionResult {
+                    ::pomme_sdk::events::dispatch(call)
                 }
             }
 
