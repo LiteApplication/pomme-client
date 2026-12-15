@@ -6419,7 +6419,7 @@ pub fn update_game(
             eye,
             (game.sky_state.game_time as f64 + f64::from(partial_tick))
                 * f64::from(crate::app::TICK_RATE),
-            &block_entity_shown,
+            block_entity_shown,
             |p| block_lighter::light_coords(&world_light, [p.x, p.y, p.z]),
         )
     };
