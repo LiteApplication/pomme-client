@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wasmtime::component::{ComponentType, InstancePre, Lift, Linker, Lower};
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimitsBuilder};
@@ -38,6 +38,8 @@ use crate::wasi::{ModWasi, Mounts};
 /// The most a message may carry.
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 const QUEUE_MESSAGES: usize = 256;
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAIN_INBOX_BYTES: usize = 4 << 20;
 
 #[derive(ComponentType, Lift, Lower, Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,22 +386,40 @@ struct Job {
 }
 
 impl Job {
+    /// Serves the queue, and starts the instance again after a failure: the
+    /// message it died on is lost, the mod is only given up on when the worker
+    /// keeps failing.
     fn run(self, commands: &Receiver<Command>) {
-        if let Err(error) = self.serve(commands) {
+        let mut failures: Vec<Instant> = Vec::new();
+        while let Err(error) = self.serve(commands) {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let now = Instant::now();
+            failures.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
+            failures.push(now);
+            if failures.len() > MAX_RESTARTS {
+                tracing::warn!(
+                    "Worker {} of mod {} stopped: {error}",
+                    self.name,
+                    self.seed.id
+                );
+                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(format!("worker {:?}: {error}", self.name));
+                return;
+            }
             tracing::warn!(
-                "Worker {} of mod {} stopped: {error}",
+                "Worker {} of mod {} failed and starts again: {error}",
                 self.name,
                 self.seed.id
             );
-            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(format!("worker {:?}: {error}", self.name));
         }
     }
 
     fn serve(&self, commands: &Receiver<Command>) -> wasmtime::Result<()> {
         let mut store = Store::new(&self.engine, self.seed.build(self.link.clone())?);
         store.limiter(|state| &mut state.limits);
-        Budgets::current(&self.budgets).arm(&mut store)?;
+        Budgets::current(&self.budgets, CallKind::Worker).arm(&mut store)?;
         let instance = self.pre.instantiate(&mut store)?;
         let handler = interface_export(&instance, &mut store, "worker-handler")
             .ok_or_else(|| wasmtime::format_err!("missing export worker-handler"))?;
@@ -453,18 +473,19 @@ impl Job {
                         Direction::In => &funcs[0],
                         Direction::Out => &funcs[1],
                     };
-                    Budgets::current(&self.budgets).arm(&mut store)?;
+                    let kind = CallKind::Hook(call.direction.hook());
+                    Budgets::current(&self.budgets, kind).arm(&mut store)?;
                     store.data_mut().reset_log_budget();
                     let started = Instant::now();
                     let (verdict,) = func.call(&mut store, (call.frame,))?;
                     self.timings
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .record(CallKind::Hook(call.direction.hook()), started.elapsed());
+                        .record(kind, started.elapsed());
                     let _ = call.reply.send(verdict);
                 }
                 Command::Message(message) => {
-                    Budgets::current(&self.budgets).arm(&mut store)?;
+                    Budgets::current(&self.budgets, CallKind::Worker).arm(&mut store)?;
                     store.data_mut().reset_log_budget();
                     let started = Instant::now();
                     on_message.call(&mut store, (message.from, message.data))?;

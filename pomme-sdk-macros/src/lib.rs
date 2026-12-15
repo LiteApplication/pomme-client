@@ -1026,6 +1026,18 @@ pub fn state(args: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// The `state` entry of the manifest that matches a struct, as the macro's
+/// `name:type,...` layout string describes it.
+fn manifest_entry(segment: &str, layout: &str) -> String {
+    let fields = layout
+        .split(',')
+        .filter_map(|field| field.split_once(':'))
+        .map(|(name, ty)| format!("[\"{name}\",\"{ty}\"]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"name\":\"{segment}\",\"layout\":[{fields}]}}")
+}
+
 fn expand_state(args: &StateArgs, item: &ItemStruct) -> syn::Result<TokenStream2> {
     let Fields::Named(fields) = &item.fields else {
         return Err(syn::Error::new_spanned(
@@ -1061,15 +1073,19 @@ fn expand_state(args: &StateArgs, item: &ItemStruct) -> syn::Result<TokenStream2
                 .ok_or_else(|| {
                     syn::Error::new(
                         ident.span(),
-                        format!("the manifest has no state segment {segment:?}, {STATE_HINT}"),
+                        format!(
+                            "the manifest has no state segment {segment:?}, {STATE_HINT}: {}",
+                            manifest_entry(&segment, &layout)
+                        ),
                     )
                 })?;
             if decl.fingerprint() != layout {
                 return Err(syn::Error::new(
                     ident.span(),
                     format!(
-                        "the struct holds {layout:?} but the manifest declares {:?} for {segment:?}",
-                        decl.fingerprint()
+                        "the struct holds {layout:?} but the manifest declares {:?} for {segment:?}, the struct's entry is {}",
+                        decl.fingerprint(),
+                        manifest_entry(&segment, &layout)
                     ),
                 ));
             }

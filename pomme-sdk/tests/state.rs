@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use pomme_mods::{Budgets, Lifecycle, ModHost};
+use pomme_mods::{Budgets, CallKind, Lifecycle, ModHost};
 
 mod common;
 
@@ -97,7 +97,7 @@ fn persisted_state_survives_a_restart() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn a_spinning_worker_is_stopped_and_disables_its_mod_by_wall_clock() {
+fn a_spinning_worker_is_stopped_and_started_again_while_the_mod_keeps_running() {
     let Installed {
         dir: _dir,
         mut host,
@@ -109,9 +109,35 @@ fn a_spinning_worker_is_stopped_and_disables_its_mod_by_wall_clock() {
     for _ in 0..5 {
         host.notify(Lifecycle::TickEnd);
     }
+    let before_the_spin = totals(&host).sum;
+    let started = Instant::now();
+    while totals(&host).sum <= before_the_spin + 6 {
+        assert!(started.elapsed() < WAIT, "the worker did not serve again");
+        host.notify(Lifecycle::TickEnd);
+        host.notify(Lifecycle::TickStart);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(disabled(&host, COUNTER), None);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn a_worker_that_keeps_failing_disables_its_mod_without_touching_the_main_instance() {
+    let Installed {
+        dir: _dir,
+        mut host,
+    } = install(COUNTER, counter_wasm());
+    host.set_kind_budgets(
+        CallKind::Worker,
+        Budgets {
+            fuel: 1,
+            wall_clock: Duration::from_millis(100),
+        },
+    );
+    host.notify(Lifecycle::TickEnd);
     let started = Instant::now();
     while disabled(&host, COUNTER).is_none() {
-        assert!(started.elapsed() < WAIT, "the worker was not stopped");
+        assert!(started.elapsed() < WAIT, "the worker was not given up on");
         host.notify(Lifecycle::TickStart);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -135,4 +161,26 @@ fn a_suggesting_mod_in_range_reads_and_writes_the_segment_and_one_out_of_range_c
     host.notify(Lifecycle::TickEnd);
     wait_for(&mut host, |host| totals(host).ticks >= 2);
     assert!(totals(&host).sum < before + 1000);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn a_segment_shared_read_only_is_not_written_by_a_mod_that_reads_it() {
+    let Installed { dir, host } = install(COUNTER, counter_wasm());
+    drop(host);
+    let manifest = dir.path().join("mods").join(COUNTER).join("pomme.mod.json");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    std::fs::write(
+        &manifest,
+        text.replace(
+            r#""persist": true"#,
+            r#""persist": true, "shared": "read-only""#,
+        ),
+    )
+    .expect("manifest written");
+    let mut host = add_reader(&dir, "1.*");
+    host.notify(Lifecycle::TickEnd);
+    wait_for(&mut host, |host| totals(host).ticks >= 1);
+    assert!(totals(&host).sum < 1000);
+    assert_eq!(disabled(&host, READER), None);
 }
