@@ -27,10 +27,9 @@ use crate::app::level_load::ReadyInputs;
 use crate::app::mod_blocks::{ModBlocks, apply_block_bindings};
 use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
-use crate::app::mod_screens;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host};
+use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host, mod_screens};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::chat_component::ComponentText;
@@ -3126,9 +3125,10 @@ impl AppCore {
                         game.inventory_open = false;
                         game.inv_drag = None;
                         game.inv_last_click = None;
-                        let kind = mod_menu
-                            .as_ref()
-                            .map_or_else(|| screen.click_kind(), crate::ui::mod_screen::ModMenu::kind);
+                        let kind = mod_menu.as_ref().map_or_else(
+                            || screen.click_kind(),
+                            crate::ui::mod_screen::ModMenu::kind,
+                        );
                         let slots = vec![ItemStack::Empty; kind.slot_count()];
                         game.open_container = Some(crate::app::phases::in_game::OpenContainer {
                             id: container_id,

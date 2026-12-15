@@ -11,9 +11,9 @@ use pomme_protocol::{ClientRegistry, item};
 use pomme_registry::Registry;
 use pomme_registry::builtin::MenuKind;
 
-use super::{MenuId, NetworkEvent};
 use super::handler::send_ordered;
 use super::translate::native_id;
+use super::{MenuId, NetworkEvent};
 use crate::chat_component::ComponentText;
 
 /// Decodes a container packet; `None` for any other packet.

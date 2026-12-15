@@ -1041,7 +1041,10 @@ fn build_example(name: &str) -> Result<PathBuf, String> {
     let status = Command::new(env!("CARGO"))
         .args(["build", "--release", "--target", "wasm32-wasip2"])
         .current_dir(Path::new(MOD_EXAMPLES).join(name))
-        .env("CARGO_TARGET_DIR", std::path::absolute(&target).map_err(|e| e.to_string())?)
+        .env(
+            "CARGO_TARGET_DIR",
+            std::path::absolute(&target).map_err(|e| e.to_string())?,
+        )
         .status()
         .map_err(|e| e.to_string())?;
     if status.success() {

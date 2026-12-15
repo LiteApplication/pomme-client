@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pomme_item::ItemStack;
+use pomme_registry::builtin::ItemKind;
 use serde_json::{Value, json};
 
 use super::protocol::{self, Command, CreativeSetSlot};
@@ -14,8 +16,6 @@ use crate::app::phases::in_game::GameState;
 use crate::net::connection::ConnectionHandle;
 use crate::net::{MenuId, NetworkEvent};
 use crate::position::BlockPos;
-use pomme_item::ItemStack;
-use pomme_registry::builtin::ItemKind;
 
 /// How long a requested screenshot may take to be written.
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);

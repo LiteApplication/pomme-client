@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::app::core::{AppCore, credits_key_mask};
 use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, PlayerInputState};
 use crate::app::level_load::LevelLoadTracker;
-use crate::app::phases::{Gfx, spawner};
 use crate::app::mod_screens::{self, Beneath, ModScreen};
+use crate::app::phases::{Gfx, spawner};
 use crate::app::{TICK_RATE, input, mod_host, mod_hud};
 use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
@@ -115,7 +115,9 @@ impl MeshGate {
 pub enum ContainerScreen {
     CraftingTable,
     Furnace(crate::ui::furnace::FurnaceVariant),
-    Chest { rows: u8 },
+    Chest {
+        rows: u8,
+    },
     ShulkerBox,
     Anvil,
     Enchantment,
@@ -218,7 +220,9 @@ pub struct OpenContainer {
 
 impl OpenContainer {
     fn mod_kind(&self) -> Option<ContainerKind<'_>> {
-        self.mod_menu.as_ref().map(crate::ui::mod_screen::ModMenu::kind)
+        self.mod_menu
+            .as_ref()
+            .map(crate::ui::mod_screen::ModMenu::kind)
     }
 
     /// The container slots backed by the player inventory; container slot `i`
@@ -5200,10 +5204,11 @@ pub fn update_game(
                     frame.container
                 }
                 ContainerScreen::Mod => {
-                    let (menu, (panel, background, widgets)) =
-                        container.mod_menu.as_ref().zip(mod_screen_frame.take()).expect(
-                            "a mod container has its layout",
-                        );
+                    let (menu, (panel, background, widgets)) = container
+                        .mod_menu
+                        .as_ref()
+                        .zip(mod_screen_frame.take())
+                        .expect("a mod container has its layout");
                     let view = crate::ui::mod_screen::ModContainerView {
                         screen: (sw, sh),
                         cursor: core.input.cursor_pos(),

@@ -158,12 +158,13 @@ pub fn background(
             let (mods, sprites, resources) = core.mod_draw();
             let [u, v, w, h] = texture.uv.map(|side| side as f32);
             let [width, height] = texture.texture_size.map(|side| side as f32);
-            sprites
-                .resolve(&texture.texture, mods, resources)
-                .map_or(PanelBackground::Vanilla, |sprite| PanelBackground::Texture {
+            sprites.resolve(&texture.texture, mods, resources).map_or(
+                PanelBackground::Vanilla,
+                |sprite| PanelBackground::Texture {
                     sprite,
                     src_rect: [u / width, v / height, (u + w) / width, (v + h) / height],
-                })
+                },
+            )
         }
     };
     upload_sprites(core, renderer);
@@ -209,10 +210,9 @@ pub enum Effect {
 /// container or its own earlier screen, and closes only its own screen.
 pub fn effect(beneath: &Beneath, request: &ScreenRequest) -> Effect {
     match (request, beneath) {
-        (
-            ScreenRequest::Open { .. },
-            Beneath::Nothing | Beneath::Pause | Beneath::Container,
-        ) => Effect::Open,
+        (ScreenRequest::Open { .. }, Beneath::Nothing | Beneath::Pause | Beneath::Container) => {
+            Effect::Open
+        }
         (ScreenRequest::Open { mod_id, .. }, Beneath::ModScreen(open)) if mod_id == open => {
             Effect::Open
         }
@@ -296,9 +296,15 @@ mod tests {
 
     #[test]
     fn a_mod_does_not_open_over_another_screen() {
-        assert_eq!(effect(&Beneath::Other, &open("vault", "vault:help")), Effect::Ignore);
+        assert_eq!(
+            effect(&Beneath::Other, &open("vault", "vault:help")),
+            Effect::Ignore
+        );
         let theirs = Beneath::ModScreen("pipes");
-        assert_eq!(effect(&theirs, &open("vault", "vault:help")), Effect::Ignore);
+        assert_eq!(
+            effect(&theirs, &open("vault", "vault:help")),
+            Effect::Ignore
+        );
     }
 
     #[test]
@@ -307,7 +313,12 @@ mod tests {
         assert_eq!(effect(&ours, &open("vault", "vault:other")), Effect::Open);
         assert_eq!(effect(&ours, &close("vault")), Effect::Close);
         assert_eq!(effect(&ours, &close("pipes")), Effect::Ignore);
-        for beneath in [Beneath::Nothing, Beneath::Pause, Beneath::Container, Beneath::Other] {
+        for beneath in [
+            Beneath::Nothing,
+            Beneath::Pause,
+            Beneath::Container,
+            Beneath::Other,
+        ] {
             assert_eq!(effect(&beneath, &close("vault")), Effect::Ignore);
         }
     }

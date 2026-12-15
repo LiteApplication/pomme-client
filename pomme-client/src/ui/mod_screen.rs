@@ -36,7 +36,11 @@ pub struct ModMenu {
 impl ModMenu {
     pub fn new(name: String, layout: Arc<ScreenLayout>) -> Self {
         let rules = layout.slot_rules().into();
-        Self { name, layout, rules }
+        Self {
+            name,
+            layout,
+            rules,
+        }
     }
 
     pub fn kind(&self) -> ContainerKind<'_> {
@@ -160,7 +164,12 @@ pub fn build_mod_container(
 }
 
 /// A solid `[x, y, w, h]` in panel units.
-fn panel_rect(elements: &mut Vec<MenuElement>, panel: &Panel, [x, y, w, h]: [i32; 4], color: impl Into<Fill>) {
+fn panel_rect(
+    elements: &mut Vec<MenuElement>,
+    panel: &Panel,
+    [x, y, w, h]: [i32; 4],
+    color: impl Into<Fill>,
+) {
     let [x, y, w, h] = panel.rect([x as f32, y as f32, w as f32, h as f32]);
     elements.push(MenuElement::Rect {
         x,
@@ -189,11 +198,7 @@ impl From<[f32; 4]> for Fill {
 /// The edge of the game's container panels: black outside, white above and to
 /// the left, grey below and to the right, the corners cut.
 fn push_vanilla_panel(elements: &mut Vec<MenuElement>, panel: &Panel, [w, h]: [i32; 2]) {
-    for rect in [
-        [0, 2, w, h - 4],
-        [2, 0, w - 4, h],
-        [1, 1, w - 2, h - 2],
-    ] {
+    for rect in [[0, 2, w, h - 4], [2, 0, w - 4, h], [1, 1, w - 2, h - 2]] {
         panel_rect(elements, panel, rect, PANEL_BLACK);
     }
     panel_rect(elements, panel, [1, 1, w - 2, h - 2], PANEL_SHADE);
@@ -212,7 +217,12 @@ fn push_slot_frames<'a>(
         let (x, y) = (x - 1, y - 1);
         panel_rect(elements, panel, [x, y, side, side], PANEL_WHITE);
         panel_rect(elements, panel, [x, y, side - 1, side - 1], SLOT_DARK);
-        panel_rect(elements, panel, [x + 1, y + 1, side - 2, side - 2], SLOT_FILL);
+        panel_rect(
+            elements,
+            panel,
+            [x + 1, y + 1, side - 2, side - 2],
+            SLOT_FILL,
+        );
         panel_rect(elements, panel, [x + side - 1, y, 1, 1], SLOT_FILL);
         panel_rect(elements, panel, [x, y + side - 1, 1, 1], SLOT_FILL);
     }
@@ -256,7 +266,11 @@ mod tests {
         assert_eq!(menu.layout.contents()[18], [80, 54]);
     }
 
-    fn frame(background: PanelBackground, cursor: (f32, f32), input: &ContainerInput) -> ContainerResult {
+    fn frame(
+        background: PanelBackground,
+        cursor: (f32, f32),
+        input: &ContainerInput,
+    ) -> ContainerResult {
         let menu = ModMenu::new("vault:vault".into(), Arc::new(vault()));
         let slots = vec![ItemStack::Empty; menu.kind().slot_count()];
         let view = ModContainerView {
@@ -269,7 +283,15 @@ mod tests {
             cursor_item: &ItemStack::Empty,
         };
         let panel = panel(640.0, 480.0, 2.0, &menu.layout);
-        build_mod_container(&mut Vec::new(), &panel, &view, input, Vec::new(), &mut None, &mut None)
+        build_mod_container(
+            &mut Vec::new(),
+            &panel,
+            &view,
+            input,
+            Vec::new(),
+            &mut None,
+            &mut None,
+        )
     }
 
     fn pressed() -> ContainerInput {
@@ -299,14 +321,20 @@ mod tests {
         assert_eq!(result.ops.len(), 1);
         // The first row of the inventory follows the contents.
         let at = (144.0 + 16.0 * 2.0, 74.0 + 92.0 * 2.0);
-        assert_eq!(frame(PanelBackground::Vanilla, at, &pressed()).hovered, Some(19));
+        assert_eq!(
+            frame(PanelBackground::Vanilla, at, &pressed()).hovered,
+            Some(19)
+        );
     }
 
     #[test]
     fn a_click_outside_the_panel_closes_and_between_slots_does_nothing() {
         let result = frame(PanelBackground::Vanilla, (2.0, 2.0), &pressed());
         assert!(result.clicked_outside && result.ops.is_empty());
-        let between = (144.0 + 8.0 * 2.0 + 17.0 * 2.0, 74.0 + 18.0 * 2.0 + 17.0 * 2.0);
+        let between = (
+            144.0 + 8.0 * 2.0 + 17.0 * 2.0,
+            74.0 + 18.0 * 2.0 + 17.0 * 2.0,
+        );
         let result = frame(PanelBackground::Vanilla, between, &pressed());
         assert!(!result.clicked_outside);
     }

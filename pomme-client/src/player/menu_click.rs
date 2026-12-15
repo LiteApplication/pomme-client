@@ -1690,7 +1690,11 @@ mod quick_move_tests {
         let menu = shift_clicked(kind, &full, 3);
         assert_eq!(
             filled(&menu),
-            [(0, ItemKind::Stone, 64), (1, ItemKind::Stone, 16), (3, ItemKind::Stone, 24)]
+            [
+                (0, ItemKind::Stone, 64),
+                (1, ItemKind::Stone, 16),
+                (3, ItemKind::Stone, 24)
+            ]
         );
 
         // A take-only slot gives its stack and takes none back.
