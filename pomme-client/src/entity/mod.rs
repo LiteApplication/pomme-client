@@ -3592,9 +3592,6 @@ impl EntityStore {
                 entity.tick_party(chunks, block_state_table);
             }
             entity.tick_kind_anims();
-            if is_nautilus(entity.entity_type) {
-                entity.tick_dash();
-            }
             if entity.entity_type == EntityKind::Creaking {
                 entity.creaking.tick(entity.age_in_ticks, entity.death_time);
             }
@@ -5338,41 +5335,6 @@ mod tests {
         assert!(!store.living[&1].dashing);
         assert_eq!(store.living[&1].dash_cooldown, 0);
         assert_eq!(store.living[&1].camel.jump_cooldown(), 0);
-    }
-
-    #[test]
-    fn nautilus_dash_runs_a_cooldown_and_ends_after_the_minimum_duration() {
-        let mut store = EntityStore::new();
-        spawn(
-            &mut store,
-            1,
-            EntityKind::Nautilus,
-            Position::new(0.0, 64.0, 0.0),
-        );
-        if let Some(nautilus) = store.living.get_mut(&1) {
-            nautilus.set_dashing(true);
-        }
-        assert_eq!(
-            store.living[&1].dash_cooldown, 0,
-            "data applied before the first tick starts no cooldown"
-        );
-
-        tick(&mut store);
-        if let Some(nautilus) = store.living.get_mut(&1) {
-            nautilus.set_dashing(true);
-        }
-        assert_eq!(store.living[&1].dash_cooldown, NAUTILUS_DASH_COOLDOWN_TICKS);
-
-        for _ in 0..NAUTILUS_DASH_MINIMUM_DURATION_TICKS + 1 {
-            tick(&mut store);
-        }
-        assert!(store.living[&1].dashing);
-        tick(&mut store);
-        assert!(!store.living[&1].dashing);
-        for _ in 0..NAUTILUS_DASH_COOLDOWN_TICKS {
-            tick(&mut store);
-        }
-        assert_eq!(store.living[&1].dash_cooldown, 0);
     }
 
     #[test]
