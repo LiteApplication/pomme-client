@@ -88,7 +88,12 @@ button from Create New World into the world list.
 A script that needs mods names folders of `fixtures/mods` in `mods = ["<name>"]`.
 The runner copies them into the client's `mods` folder for that script alone. The
 `mod_block` step binds a mod block to states past the vanilla ones, as a server's
-binding would, and sets it on the client only.
+binding would, and sets it on the client only. A name with no `fixtures/mods` folder is
+an SDK example (`pomme-sdk/examples/<name>`): the runner copies its package and builds its
+wasm for wasip2 (`INGAME_TEST_NOBUILD=1` reuses a wasm already built). The `mod_menu` step
+(`menu`, `id`, `title`, `slots` as `{ slot, item, count }`) binds a mod's container
+to a menu id and delivers the open-menu and container-content events as a server would;
+`expect = { menu = "<mod>:<menu>" }` then names it, and a plain mod screen is named by its id.
 
 A script that needs a server resource pack names one of `fixtures/resourcepacks`
 in `server_resource_pack = "<name>"`. The runner zips and serves that pack over
@@ -328,4 +333,4 @@ echo '{"cmd":"inventory"}' | nc 127.0.0.1 25599
 The commands are `status`, `chat` (`text`), `open_inventory`, `close_menu`,
 `click` (`slot`, `op`), `creative_set_slot` (`slot`, `from`), `inventory`,
 `entities`, `advancements`, `player`, `hud`, `sounds`, `block` (`at`), `look_at` (`at`),
-`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them; `key_down` takes an optional `repeat`), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; `skin_parts`: a table of `PlayerModelPart` ids to shown or not; `gui_scale`, 0 for Auto; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or on the inventory tab a `slot` 5-45 or `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).
+`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them; `key_down` takes an optional `repeat`), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; `skin_parts`: a table of `PlayerModelPart` ids to shown or not; `gui_scale`, 0 for Auto; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `mod_menu` (`menu`, `id`, optional `title`, `slots`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or on the inventory tab a `slot` 5-45 or `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).
