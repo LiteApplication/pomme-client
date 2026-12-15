@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use pomme_mods::{
-    BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction,
+    BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction, SoundEvents,
     StateShape as ModStateShape,
 };
 
@@ -15,7 +15,7 @@ use crate::app::phases::in_game::GameState;
 use crate::physics::block_shape::LocalBox;
 use crate::resources::packs::{ModAssets, ModRepositorySource};
 use crate::world::block::dynamic_blocks::{
-    BlockDefinition, BlockReload, DynamicBlockData, StateShape,
+    BlockDefinition, BlockReload, DynamicBlockData, SoundOverrides, StateShape,
 };
 use crate::world::block::model::BLOCK_TINTS_FILE;
 use crate::world::block::{BlockData, BlockDefinitions, PushReaction};
@@ -30,6 +30,8 @@ pub struct ModBlocks {
     assets: Option<u64>,
     shapes: HashMap<String, &'static [LocalBox]>,
     sounds: HashMap<String, &'static str>,
+    sound_events: HashMap<String, &'static SoundOverrides>,
+    tag_lists: HashMap<String, &'static [&'static str]>,
     state_shapes: HashMap<String, &'static [StateShape]>,
     caches: HashMap<String, &'static BlockCache>,
 }
@@ -188,6 +190,37 @@ impl ModBlocks {
         leaked
     }
 
+    fn sound_events(&mut self, events: &SoundEvents) -> &'static SoundOverrides {
+        let key = format!("{events:?}");
+        if let Some(known) = self.sound_events.get(&key) {
+            return known;
+        }
+        let mut event = |name: &Option<String>| name.as_deref().map(|name| self.sound_source(name));
+        let overrides = SoundOverrides {
+            volume: events.volume,
+            pitch: events.pitch,
+            break_event: event(&events.break_event),
+            step_event: event(&events.step_event),
+            place_event: event(&events.place_event),
+            hit_event: event(&events.hit_event),
+            fall_event: event(&events.fall_event),
+        };
+        let leaked: &'static SoundOverrides = Box::leak(Box::new(overrides));
+        self.sound_events.insert(key, leaked);
+        leaked
+    }
+
+    fn tags(&mut self, tags: &[String]) -> &'static [&'static str] {
+        let key = tags.join(",");
+        if let Some(known) = self.tag_lists.get(&key) {
+            return known;
+        }
+        let interned: Vec<&'static str> = tags.iter().map(|tag| self.sound_source(tag)).collect();
+        let leaked: &'static [&'static str] = Box::leak(interned.into_boxed_slice());
+        self.tag_lists.insert(key, leaked);
+        leaked
+    }
+
     fn state_shapes(&mut self, shapes: &[ModStateShape]) -> &'static [StateShape] {
         let key = format!("{shapes:?}");
         if let Some(known) = self.state_shapes.get(&key) {
@@ -238,6 +271,11 @@ impl ModBlocks {
             outline: block.outline.as_deref().map(|boxes| self.shape(boxes)),
             push_reaction: push_reaction(block.push_reaction),
             sounds: block.sounds.as_deref().map(|name| self.sound_source(name)),
+            sound_events: block
+                .sound_events
+                .as_ref()
+                .map(|events| self.sound_events(events)),
+            tags: self.tags(&block.tags),
             state_shapes: self.state_shapes(&block.shapes),
             cache: block.cache.as_ref().map(|cache| self.cache(cache)),
         }
@@ -368,10 +406,16 @@ impl ModBlocks {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
 
     use pomme_mods::{ModStorage, discover};
+    use pomme_protocol::version::NATIVE;
 
     use super::*;
+    use crate::world::block::block_registry::BlockRegistry;
+    use crate::world::block::render_assets::BlockRenderAssets;
+    use crate::world::block::sound::block_sounds_for_id;
 
     fn write_mod(root: &Path, id: &str, blocks: &[(&str, &str)]) {
         let dir = root.join(id);
@@ -413,6 +457,50 @@ mod tests {
         assert!(!definitions.is_block_available("pipes:pipe"));
         definitions.bind_block("pipes:pipe", 40_000).unwrap();
         assert!(definitions.is_block_available("pipes:pipe"));
+    }
+
+    #[test]
+    fn a_block_file_gives_its_block_sound_events_and_tags() {
+        let root = tempfile::tempdir().unwrap();
+        write_mod(
+            &root.path().join("mods"),
+            "pipes",
+            &[(
+                "pipe",
+                r#"{"id":"pipe","sounds":"copper_block","sound_events":{"step":"pipes:block.pipe.step","hit":"","volume":0.5},"tags":["minecraft:climbable"]}"#,
+            )],
+        );
+        let definitions = Rc::new(BlockDefinitions::new());
+        ModBlocks::default()
+            .sync(
+                &host(root.path()),
+                &definitions,
+                &ModRepositorySource::default(),
+            )
+            .unwrap();
+        definitions.bind_block("pipes:pipe", 40_000).unwrap();
+        let registry = BlockRegistry::new(
+            Rc::clone(&definitions),
+            Arc::new(BlockRenderAssets::default()),
+            NATIVE.protocol,
+        );
+        let table = registry.block_state_table();
+        let sounds = block_sounds_for_id(table, "pipes:pipe");
+        let copper = block_sounds_for_id(table, "copper_block");
+        assert_eq!(sounds.step_event, "pipes:block.pipe.step");
+        assert_eq!(sounds.hit_event, "");
+        assert_eq!(sounds.break_event, copper.break_event);
+        assert_eq!((sounds.volume, sounds.pitch), (0.5, copper.pitch));
+        assert!(
+            registry
+                .tags()
+                .contains("minecraft:climbable", "pipes:pipe")
+        );
+        assert!(
+            !registry
+                .tags()
+                .contains("minecraft:climbable", "pipes:other")
+        );
     }
 
     #[test]

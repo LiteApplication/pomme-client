@@ -764,6 +764,8 @@ static FIRST_STATES: [OnceLock<HashMap<&'static str, BlockState>>; BLOCK_DATA.le
 #[derive(Clone, Debug, Default)]
 pub struct BlockTags {
     tags: HashMap<String, HashSet<&'static str>>,
+    /// The tags the mods' block files give their own blocks.
+    local: HashMap<&'static str, HashSet<&'static str>>,
 }
 
 impl BlockTags {
@@ -778,6 +780,25 @@ impl BlockTags {
         self.tags
             .get(tag)
             .is_some_and(|blocks| blocks.contains(block))
+            || self
+                .local
+                .get(tag)
+                .is_some_and(|blocks| blocks.contains(block))
+    }
+
+    /// These tags with the mods' own block tags replaced by `local`.
+    pub(crate) fn with_local(
+        &self,
+        local: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
+        let mut tags = Self {
+            tags: self.tags.clone(),
+            local: HashMap::new(),
+        };
+        for (tag, block) in local {
+            tags.local.entry(tag).or_default().insert(block);
+        }
+        tags
     }
 }
 
@@ -1141,7 +1162,10 @@ fn resolve_block_tags(
         }
         tags.insert(name, blocks);
     }
-    BlockTags { tags }
+    BlockTags {
+        tags,
+        local: HashMap::new(),
+    }
 }
 
 #[cfg(test)]
