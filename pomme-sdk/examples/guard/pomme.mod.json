@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "guard",
+  "version": "1.0.0",
+  "name": "Guard",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "raw_input",
+    "interaction",
+    "chat",
+    "sound"
+  ],
+  "settings": [
+    {
+      "id": "protected_block",
+      "type": "string",
+      "label": "Protected block",
+      "category": "Guard",
+      "default": "minecraft:tnt",
+      "max_length": 64
+    }
+  ]
+}
