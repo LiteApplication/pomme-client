@@ -19,6 +19,31 @@ pub enum Face {
     East,
 }
 
+/// The offsets of the blocks that share an edge, then a corner, with the one
+/// being computed, in the order `BlockQuery::diagonal` finds them.
+pub const DIAGONALS: [[i32; 3]; 20] = diagonal_offsets();
+
+const fn diagonal_offsets() -> [[i32; 3]; 20] {
+    let mut offsets = [[0; 3]; 20];
+    let mut count = 0;
+    let mut nonzero = 2;
+    while nonzero <= 3 {
+        let mut cell = 0;
+        while cell < 27 {
+            let offset = [cell / 9 - 1, cell / 3 % 3 - 1, cell % 3 - 1];
+            let touched =
+                (offset[0] != 0) as i32 + (offset[1] != 0) as i32 + (offset[2] != 0) as i32;
+            if touched == nonzero {
+                offsets[count] = offset;
+                count += 1;
+            }
+            cell += 1;
+        }
+        nonzero += 1;
+    }
+    offsets
+}
+
 impl Face {
     pub const ALL: [Self; 6] = [
         Self::Down,
@@ -103,6 +128,16 @@ impl BlockQuery {
         Some(NeighbourBlock { neighbour })
     }
 
+    /// The block at an edge or corner offset (two or three of x, y and z
+    /// are -1 or 1); none when that column is not loaded or the offset is not
+    /// a diagonal.
+    #[must_use]
+    pub fn diagonal(&self, offset: [i32; 3]) -> Option<NeighbourBlock<'_>> {
+        let index = DIAGONALS.iter().position(|known| *known == offset)?;
+        let neighbour = self.query.diagonals.get(index)?.as_ref()?;
+        Some(NeighbourBlock { neighbour })
+    }
+
     /// The block entity's data as JSON, for blocks the server gives one.
     #[must_use]
     pub fn block_entity(&self) -> Option<&str> {
@@ -133,6 +168,10 @@ mod tests {
                 None,
                 None,
             ],
+            diagonals: vec![None, Some(at("stone", "k", "v"))]
+                .into_iter()
+                .chain(std::iter::repeat_n(None, 18))
+                .collect(),
             block_entity: None,
         })
     }
@@ -144,6 +183,12 @@ mod tests {
         assert_eq!(query.pos(), [1, -2, 3]);
         assert_eq!(query.property("axis"), Some("y"));
         assert_eq!(query.property("none"), None);
+        assert_eq!(
+            query.diagonal([-1, 0, -1]).map(|block| block.block()),
+            Some("stone")
+        );
+        assert!(query.diagonal([-1, -1, 0]).is_none());
+        assert!(query.diagonal([1, 0, 0]).is_none());
         assert!(query.neighbour(Face::Down).is_none());
         let up = query.neighbour(Face::Up).unwrap();
         assert!(up.is("minecraft:stone") && up.is("stone"));

@@ -711,8 +711,8 @@ fn pipe(query: &BlockQuery) -> State {
 }
 ```
 
-`BlockQuery` gives the position, the block's properties, the six neighbours (`None` where
-the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
+`BlockQuery` gives the position, the block's properties, the six neighbours and the 20
+diagonal ones (`diagonal([dx, dy, dz])`; `None` where the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
 block draws with the defaults of the block file, and its chunk is remeshed when a value
 differs. A block with a cache and no handler fails the load; a cache without the hook is
 a build error. The cache only changes how the block is drawn: collision, light and

@@ -437,6 +437,7 @@ interface block-handler {
         z: s32,
         properties: list<tuple<string, string>>,
         neighbours: list<option<neighbour>>,
+        diagonals: list<option<neighbour>>,
         block-entity: option<string>,
     }
 

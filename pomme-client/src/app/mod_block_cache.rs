@@ -6,7 +6,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use pomme_block::BlockState;
-use pomme_mods::{CacheQuery, Invalidation, ModHost, Neighbour};
+use pomme_mods::{CacheQuery, DIAGONALS, Invalidation, ModHost, Neighbour};
 
 use crate::app::core::dirty_sections_for_block;
 use crate::app::phases::in_game::GameState;
@@ -87,7 +87,7 @@ pub(crate) fn block_changed(game: &mut GameState, pos: BlockPos) {
         return;
     }
     request(game, pos, None);
-    for [dx, dy, dz] in NEIGHBOURS {
+    for [dx, dy, dz] in NEIGHBOURS.into_iter().chain(DIAGONALS) {
         let next = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
         request(game, next, Some(Invalidation::Neighbour));
     }
@@ -111,7 +111,16 @@ pub(crate) fn column_loaded(game: &mut GameState, chunk: ChunkPos) {
         edge: None,
         relight: false,
     });
-    for [dx, dz] in [[-1, 0], [1, 0], [0, -1], [0, 1]] {
+    for [dx, dz] in [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+        [-1, -1],
+        [-1, 1],
+        [1, -1],
+        [1, 1],
+    ] {
         let next = ChunkPos::new(chunk.x + dx, chunk.z + dz);
         if game.chunk_store.get_chunk(&next).is_some() {
             game.mod_block_cache.scans.push_back(Scan {
@@ -221,6 +230,10 @@ fn compute(
         z: pos.z,
         properties: properties_of(table, state),
         neighbours: NEIGHBOURS
+            .iter()
+            .map(|[dx, dy, dz]| neighbour(game, BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz)))
+            .collect(),
+        diagonals: DIAGONALS
             .iter()
             .map(|[dx, dy, dz]| neighbour(game, BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz)))
             .collect(),
