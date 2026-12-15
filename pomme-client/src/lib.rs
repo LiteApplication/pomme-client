@@ -242,6 +242,7 @@ pub fn run(args: LaunchArgs, platform: Platform) {
         winit::dpi::LogicalSize::new(args.width, args.height),
     )
     .with_chunk_bench(args.chunk_bench);
+    #[cfg(not(mobile))]
     if args.watch_mods {
         app.watch_mods();
     }
