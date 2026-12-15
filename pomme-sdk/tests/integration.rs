@@ -124,7 +124,7 @@ fn interaction_cancels_and_frames_filters_do_not_disturb_each_other() {
     }));
     assert_eq!(verdict.result, ActionResult::Fail);
     assert_eq!(verdict.cancelled_by.as_deref(), Some(GUARD));
-    let filter = host.frame_filter().expect("a filter");
+    let filter = host.frame_filter();
     let started = Instant::now();
     while filter.inbound(&[0x7e]) == FrameOutcome::Pass {
         assert!(

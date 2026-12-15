@@ -86,7 +86,7 @@ pub fn connect_args(core: &AppCore, transport: Transport, username: String) -> C
         chat_options: core.menu.chat_options,
         skin_options: core.menu.skin_options(),
         mod_channels: core.mods.payload_channels(),
-        frames: core.mods.frame_filter(),
+        frames: Some(core.mods.frame_filter()),
     }
 }
 
