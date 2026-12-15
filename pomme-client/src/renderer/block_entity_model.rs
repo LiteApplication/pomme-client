@@ -137,29 +137,81 @@ pub fn bake_banner_models() -> [BakedEntityModel; 2] {
     [model(true), model(false)]
 }
 
-/// The conduit's models and their texture sizes, in [`ConduitPart`] order:
-/// the shell, the cage, the wind (the whole 22-frame strip) and the eye.
-pub fn bake_conduit_models() -> [BakedEntityModel; 4] {
-    let part = |name, origin, size, deformation, tex: (u32, u32)| {
-        let mut cube = cube(origin, size, (0, 0));
-        cube.deformation = deformation;
-        let mut model = bake_literal(&[(name, Vec3::ZERO, 0.0, cube)], tex, FACE_ALL);
-        model.parts[0].cubes = vec![cube];
-        model
-    };
+/// `BookModel.createBodyLayer` on the 64x32 `enchanting_table_book` texture:
+/// the lids, seam, two page stacks and two flipping pages, in [`book_y_rots`]'s
+/// order.
+pub fn bake_book_model() -> BakedEntityModel {
+    use std::f32::consts::FRAC_PI_2;
+
+    let page = cube([0.0, -4.0, 0.0], [5.0, 8.0, 0.005], (24, 10));
+    let parts = [
+        (
+            "left_lid",
+            Vec3::new(0.0, 0.0, -1.0),
+            0.0,
+            cube([-6.0, -5.0, -0.005], [6.0, 10.0, 0.005], (0, 0)),
+        ),
+        (
+            "right_lid",
+            Vec3::new(0.0, 0.0, 1.0),
+            0.0,
+            cube([0.0, -5.0, -0.005], [6.0, 10.0, 0.005], (16, 0)),
+        ),
+        (
+            "seam",
+            Vec3::ZERO,
+            FRAC_PI_2,
+            cube([-1.0, -5.0, 0.0], [2.0, 10.0, 0.005], (12, 0)),
+        ),
+        (
+            "left_pages",
+            Vec3::ZERO,
+            0.0,
+            cube([0.0, -4.0, -0.99], [5.0, 8.0, 1.0], (0, 10)),
+        ),
+        (
+            "right_pages",
+            Vec3::ZERO,
+            0.0,
+            cube([0.0, -4.0, -0.01], [5.0, 8.0, 1.0], (12, 10)),
+        ),
+        ("flip_page1", Vec3::ZERO, 0.0, page),
+        ("flip_page2", Vec3::ZERO, 0.0, page),
+    ];
+    bake_literal(&parts, (64, 32), FACE_ALL)
+}
+
+/// `BookModel.setupAnim`'s Y rotation of each part of [`bake_book_model`].
+pub fn book_y_rots(openness: f32, page_flip1: f32, page_flip2: f32) -> [f32; 7] {
+    use std::f32::consts::{FRAC_PI_2, PI};
+
     [
-        part("shell", [-3.0; 3], [6.0; 3], 0.0, (32, 16)),
-        part("shell", [-4.0; 3], [8.0; 3], 0.0, (32, 16)),
-        part("wind", [-8.0; 3], [16.0; 3], 0.0, CONDUIT_WIND_TEXTURE),
-        part("eye", [-4.0, -4.0, 0.0], [8.0, 8.0, 0.0], 0.01, (16, 16)),
+        PI + openness,
+        -openness,
+        FRAC_PI_2,
+        openness,
+        -openness,
+        openness - openness * 2.0 * page_flip1,
+        openness - openness * 2.0 * page_flip2,
     ]
 }
 
-/// `entity/conduit/wind`: `frametime` ticks a 64x32 frame down its strip.
-pub const CONDUIT_WIND_TEXTURE: (u32, u32) = (64, 704);
-pub const CONDUIT_WIND_FRAMES: u32 = 22;
-pub const CONDUIT_WIND_FRAME_HEIGHT: u32 = 32;
-pub const CONDUIT_WIND_FRAME_TICKS: i64 = 3;
+/// `BookModel.State.forAnimation(0, 0.1, 0.9, 1.2)`, the book a lectern
+/// holds, as `BookModel.setupAnim` poses it.
+pub fn lectern_book_pose() -> PartAnim {
+    const OPENNESS: f32 = 1.25 * 1.2;
+    let y_rots = book_y_rots(OPENNESS, 0.1, 0.9);
+    let page_x = Vec3::new(OPENNESS.sin(), 0.0, 0.0);
+    PartAnim {
+        rotation: y_rots
+            .iter()
+            .enumerate()
+            .map(|(part, &y)| (part, Vec3::new(0.0, y, 0.0)))
+            .collect(),
+        translation: (3..7).map(|part| (part, page_x)).collect(),
+        ..Default::default()
+    }
+}
 
 /// `BannerFlagModel`'s waving part, the one the pattern layers draw over.
 pub const BANNER_FLAG: &str = "flag";
@@ -626,6 +678,18 @@ pub fn bake_skull_model(kind: SkullKind) -> BakedEntityModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_book_is_seven_parts_posed_by_its_y_rotations() {
+        let model = bake_book_model();
+        assert_eq!(model.parts.len(), 7);
+        let pose = lectern_book_pose();
+        assert_eq!(pose.rotation.len(), 7);
+        assert_eq!(pose.translation.len(), 4);
+        let left_pages = pose.rotation[3].1.y;
+        assert!((left_pages - 1.5).abs() < 1e-6);
+        assert!((pose.translation[0].1.x - 1.5f32.sin()).abs() < 1e-6);
+    }
 
     #[test]
     fn a_decorated_pot_is_its_base_then_four_one_face_sides() {
