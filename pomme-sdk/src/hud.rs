@@ -9,11 +9,41 @@ use std::ops::{Deref, DerefMut};
 use crate::bindings::exports::pomme::mods::hud::{
     Clip, Drawn, Element, Frame, Layer, LayerBounds, Placement,
 };
+use crate::bindings::pomme::mods::hud_control as host;
 use crate::canvas::Canvas;
 use crate::{Identifier, events};
 
 const HOOK_DRAW_HUD: &str = "draw_hud";
 pub use crate::canvas::OPAQUE_WHITE;
+
+const fn layer_name(layer: Layer) -> &'static str {
+    match layer {
+        Layer::Hotbar => "hotbar",
+        Layer::ArmorBar => "armor-bar",
+        Layer::HealthBar => "health-bar",
+        Layer::FoodBar => "food-bar",
+        Layer::AirBar => "air-bar",
+        Layer::ExperienceBar => "experience-bar",
+        Layer::Crosshair => "crosshair",
+        Layer::BossBars => "boss-bars",
+        Layer::Effects => "effects",
+        Layer::Scoreboard => "scoreboard",
+        Layer::VehicleHearts => "vehicle-hearts",
+    }
+}
+
+/// Hides a vanilla layer, or shows it again, from any hook, worker or
+/// lifecycle call of a `draw_hud` mod, until the mod changes it. The same as
+/// `DrawContext::hide_vanilla` without being inside a draw call.
+pub fn set_layer_hidden(layer: Layer, hidden: bool) -> bool {
+    host::set_layer_hidden(layer_name(layer), hidden)
+}
+
+/// Whether this mod hides `layer` now.
+#[must_use]
+pub fn layer_hidden(layer: Layer) -> bool {
+    host::layer_hidden(layer_name(layer))
+}
 
 /// A vanilla HUD layer a mod can attach to.
 pub struct VanillaHudElements;

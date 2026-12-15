@@ -9,6 +9,7 @@
   "wasm": "mod.wasm",
   "hooks": [
     "draw_hud",
+    "item_tooltip",
     "local_player"
   ]
 }
