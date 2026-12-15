@@ -82,6 +82,38 @@ cp target/wasm32-wasip2/release/freecam.wasm mod.wasm
 A complete mod is in `examples/freecam`. It is its own workspace, so the normal Pomme
 build never compiles it.
 
+## Package format
+
+A mod is a folder in the profile's `mods/` folder, or a zip of one (`cargo pomme pack`):
+
+| File | What it holds |
+| --- | --- |
+| `pomme.mod.json` | The manifest, the only required file |
+| `mod.wasm` | The component, at the path the manifest's `wasm` names |
+| `blocks/*.json` | Block definitions: properties, shape, light, hardness, sounds, model, cache |
+| `screens/*.json` | Container layouts, keyed by menu name, see Screens |
+| `assets/<id>/` | Blockstates, models, textures, sounds and lang files, as in a resource pack |
+| `signature.json` | The author's signature over the hash of every other file, see Signing |
+
+The manifest's fields, all but `schemaVersion` and `id` and `version` optional:
+
+- `schemaVersion` (1), `id` (lowercase, the mod's namespace), `version` (semver), `name`.
+- `depends` and `suggests`: mod id to a version range, with `pomme-api` the API the mod
+  targets, see API version. A missing or out-of-range dependency stops the mod loading.
+- `wasm`: the component's path. A manifest with `hooks`, `workers` or `bridge` needs it.
+- `hooks`: the hooks the mod implements, each at most once. The host never calls an
+  undeclared hook. The names are `frames_in`, `events`, `build_view`, `draw_hud`, `raw_input`,
+  `filter_input`, `local_player`, `frames_out`, `block_cache`, `item_tooltip`, `screens`,
+  `interaction`, `chat` and `sound`. `mod_main!` checks at compile time that the functions
+  marked `#[hook(...)]` match the list.
+- `keybinds`, `settings`, `state`, `workers`: see Keybinds, settings and logging, and State and
+  workers.
+- `priority`: `{ "default": 0, "<hook>": 100 }`, see Several mods on one hook.
+- `capabilities`: what the mod asks the player to grant, see Capabilities.
+- `server`: `{ "requires": true, "namespace": "...", "channels": [...] }` for a mod with a
+  companion server mod, see Custom payloads.
+- `bridge`: the mod may bind other mods' blocks to a server's state ids, see Bridges.
+
 ## cargo pomme
 
 `pomme-cargo` builds the `cargo-pomme` binary. Install it from a Pomme checkout, which
@@ -374,6 +406,12 @@ Four hooks let a mod see and cancel what the player does, with Fabric's names:
 - `sound`: `SoundEvents::play()` gets a `SoundEvent` it may change (volume is kept in 0..10,
   pitch in 0.5..2) and cancel.
 
+Interaction, chat and sound events follow one protocol for every mod on the hook: the host
+calls the chain in priority order, the first answer that is not `Pass` decides, and the mods
+after it are told who cancelled but cannot change the verdict. `modify` events are the
+exception, they hand the changed text on to the next mod. The host applies the decision once,
+so a click cancelled by a mod sends no packet and a cancelled sound is never played.
+
 Every event has `register`, `register_phase` and `register_cancelled`. A listener answers an
 `ActionResult`: `Pass` goes on, and `Success`, `Consume` and `Fail` cancel (`is_cancel()`);
 `Success` also swings the arm. The first mod of the chain to cancel wins. Every mod after it
@@ -417,6 +455,16 @@ API raises the minor number and a change that breaks mods raises the major numbe
 `"1.*"` runs on every 1.x Pomme that has what the mod uses. A mod with a wasm entry that
 omits `pomme-api`, or whose range excludes the running version, does not load and the Mods
 screen shows why.
+
+The package is still `pomme:mods@1.0.0` although the interfaces for interaction, chat,
+sound, raw input (touch included), screens and frames were added after the first draft. No
+Pomme has been released with a mod API, so nothing built against an earlier draft exists
+outside development, and a version bump now would only record churn. Rebuild mods against
+the SDK of the Pomme you run: a component's types must match the host's exactly, so a mod
+built before a variant gained a case (`raw-event` gained `touch`) fails to instantiate. The
+first release freezes 1.0.0. After it an addition (a new interface, function or hook) raises the minor number, and anything that
+changes or removes what a 1.0 mod uses raises the major number, with the host loading the
+versions it supports.
 
 ## Types
 
@@ -629,3 +677,6 @@ NeoForge bridges need their registry sync packet formats, see the technical refe
 ## Not yet
 
 A host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.
+
+Frames of the configuration phase, widgets on vanilla container screens, and the 13 blocks whose
+`canBeReplaced` differs from the default (a click on one still places next to it for mods).
