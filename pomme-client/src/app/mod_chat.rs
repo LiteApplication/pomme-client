@@ -87,9 +87,9 @@ pub fn filter_received(mods: &mut ModHost, event: &mut NetworkEvent) -> bool {
         return false;
     }
     if answer.text != text {
-        *component = Box::new(Component::text(answer.text.clone()));
+        **component = Component::text(answer.text.clone());
         if let Some(secure) = secure_component {
-            *secure = Box::new(Component::text(answer.text));
+            **secure = Component::text(answer.text);
         }
     }
     true
