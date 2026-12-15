@@ -368,6 +368,7 @@ impl ModHost {
             segments: &self.segments,
             claims: &self.command_claims,
             text: &self.text,
+            layouts: &self.layouts,
         };
         let mut fresh = match LoadedMod::load(&env, package, component, readable, registered) {
             Ok(fresh) => fresh,

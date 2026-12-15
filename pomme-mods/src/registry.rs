@@ -13,6 +13,63 @@ use crate::host::{ModState, interface};
 
 const MAX_QUEUED_BINDINGS: usize = 8192;
 
+/// A block's properties and their values, in the order its states are numbered.
+pub type Layout = Vec<(String, Vec<String>)>;
+
+/// What a bridge needs to place the blocks of a registry sync in the state id
+/// space: how many states each block the client knows has. The client gives
+/// the vanilla blocks in registry order, the host the blocks the installed mods
+/// declare; both are shared by every mod and worker of a host.
+#[derive(Default)]
+pub(crate) struct BlockLayouts(Mutex<KnownBlocks>);
+
+#[derive(Default)]
+struct KnownBlocks {
+    vanilla: Vec<(String, u32)>,
+    declared: Vec<(String, Layout)>,
+}
+
+impl BlockLayouts {
+    fn lock(&self) -> MutexGuard<'_, KnownBlocks> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_vanilla(&self, counts: Vec<(String, u32)>) {
+        self.lock().vanilla = counts;
+    }
+
+    pub(crate) fn set_declared(&self, declared: Vec<(String, Layout)>) {
+        self.lock().declared = declared;
+    }
+
+    fn state_counts(&self) -> Vec<(String, u32)> {
+        let known = self.lock();
+        let declared = known
+            .declared
+            .iter()
+            .map(|(block, layout)| (block.clone(), state_count(layout)));
+        known.vanilla.iter().cloned().chain(declared).collect()
+    }
+
+    fn declared_layout(&self, block: &str) -> Option<Layout> {
+        let known = self.lock();
+        known
+            .declared
+            .iter()
+            .find(|(name, _)| name == block)
+            .map(|(_, layout)| layout.clone())
+    }
+}
+
+/// How many states a block with these properties has.
+#[must_use]
+pub fn state_count(layout: &[(String, Vec<String>)]) -> u32 {
+    layout
+        .iter()
+        .map(|(_, values)| u32::try_from(values.len()).unwrap_or(u32::MAX))
+        .fold(1, u32::saturating_mul)
+}
+
 /// A block of a content mod and where a server numbers its states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockBinding {
@@ -69,13 +126,15 @@ struct Queued {
 pub(crate) struct ModBindings {
     bridge: bool,
     queued: Arc<Mutex<Queued>>,
+    layouts: Arc<BlockLayouts>,
 }
 
 impl ModBindings {
-    pub(crate) fn new(bridge: bool) -> Self {
+    pub(crate) fn new(bridge: bool, layouts: &Arc<BlockLayouts>) -> Self {
         Self {
             bridge,
             queued: Arc::default(),
+            layouts: Arc::clone(layouts),
         }
     }
 
@@ -298,6 +357,18 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
         },
     )?;
     registry.func_wrap(
+        "state-counts",
+        |store: StoreContextMut<'_, ModState>, (): ()| {
+            Ok((store.data().bindings.layouts.state_counts(),))
+        },
+    )?;
+    registry.func_wrap(
+        "declared-layout",
+        |store: StoreContextMut<'_, ModState>, (block,): (String,)| {
+            Ok((store.data().bindings.layouts.declared_layout(&block),))
+        },
+    )?;
+    registry.func_wrap(
         "bound-blocks",
         |store: StoreContextMut<'_, ModState>, (): ()| Ok((store.data().bindings.bound_blocks(),)),
     )?;
@@ -311,6 +382,36 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bindings(bridge: bool) -> ModBindings {
+        ModBindings::new(bridge, &Arc::default())
+    }
+
+    #[test]
+    fn a_blocks_state_count_is_the_product_of_its_values() {
+        let layout = |properties: &[(&str, usize)]| -> Layout {
+            properties
+                .iter()
+                .map(|(name, count)| {
+                    (
+                        (*name).to_owned(),
+                        (0..*count).map(|n| n.to_string()).collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(state_count(&layout(&[])), 1);
+        assert_eq!(state_count(&layout(&[("axis", 3), ("lit", 2)])), 6);
+        let layouts = BlockLayouts::default();
+        layouts.set_vanilla(vec![("minecraft:air".to_owned(), 1)]);
+        layouts.set_declared(vec![("pipes:pipe".to_owned(), layout(&[("axis", 3)]))]);
+        assert_eq!(
+            layouts.state_counts(),
+            [("minecraft:air".to_owned(), 1), ("pipes:pipe".to_owned(), 3)]
+        );
+        assert_eq!(layouts.declared_layout("pipes:pipe"), Some(layout(&[("axis", 3)])));
+        assert_eq!(layouts.declared_layout("minecraft:air"), None);
+    }
 
     fn declared() -> Vec<BlockProperty> {
         vec![
@@ -363,9 +464,9 @@ mod tests {
             first_state: n,
             properties: Vec::new(),
         };
-        let mut plain = ModBindings::new(false);
+        let mut plain = bindings(false);
         assert_eq!(plain.bind(binding(1)), Err(BindError::NotABridge));
-        let mut bridge = ModBindings::new(true);
+        let mut bridge = bindings(true);
         for n in 0..MAX_QUEUED_BINDINGS {
             assert_eq!(bridge.bind(binding(n as u32)), Ok(()));
         }
@@ -376,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_workers_bindings_reach_the_main_instances_queue() {
-        let mut main = ModBindings::new(true);
+        let mut main = bindings(true);
         let mut worker = main.clone();
         let binding = BlockBinding {
             block: "pipes:pipe".into(),
@@ -391,14 +492,14 @@ mod tests {
     #[test]
     fn only_a_bridge_declares_the_state_count_and_it_is_taken_once() {
         assert_eq!(
-            ModBindings::new(false).declare_state_count(5),
+            bindings(false).declare_state_count(5),
             Err(BindError::NotABridge)
         );
-        let bridge = ModBindings::new(true);
+        let bridge = bindings(true);
         assert_eq!(bridge.declare_state_count(40000), Ok(()));
         assert_eq!(bridge.take_state_count(), Some(40000));
         assert_eq!(bridge.take_state_count(), None);
-        let reloaded = ModBindings::new(true);
+        let reloaded = bindings(true);
         bridge.remember_state_count(40000);
         reloaded.inherit(&bridge);
         assert_eq!(reloaded.queue().bound_state_count, Some(40000));
@@ -410,9 +511,9 @@ mod tests {
             item: "gems:ruby".into(),
             id: n,
         };
-        let mut plain = ModBindings::new(false);
+        let mut plain = bindings(false);
         assert_eq!(plain.bind_item(item(1)), Err(BindError::NotABridge));
-        let mut bridge = ModBindings::new(true);
+        let mut bridge = bindings(true);
         for n in 0..MAX_QUEUED_BINDINGS {
             assert_eq!(bridge.bind_item(item(n as u32)), Ok(()));
         }
@@ -428,7 +529,7 @@ mod tests {
         assert_eq!(bridge.take_items().len(), MAX_QUEUED_BINDINGS);
         bridge.remember_items(&[item(7), item(8)]);
         assert_eq!(bridge.bound_items(), [("gems:ruby".to_owned(), 8)]);
-        let reloaded = ModBindings::new(true);
+        let reloaded = bindings(true);
         reloaded.inherit(&bridge);
         assert_eq!(reloaded.bound_items(), [("gems:ruby".to_owned(), 8)]);
         reloaded.forget();
@@ -441,9 +542,9 @@ mod tests {
             menu: "vault:vault".into(),
             id: n,
         };
-        let mut plain = ModBindings::new(false);
+        let mut plain = bindings(false);
         assert_eq!(plain.bind_menu(menu(1)), Err(BindError::NotABridge));
-        let mut bridge = ModBindings::new(true);
+        let mut bridge = bindings(true);
         for n in 0..MAX_QUEUED_BINDINGS {
             assert_eq!(bridge.bind_menu(menu(n as u32)), Ok(()));
         }
