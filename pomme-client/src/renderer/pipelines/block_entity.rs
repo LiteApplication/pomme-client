@@ -41,6 +41,8 @@ pub struct BlockEntityRenderInfo {
 /// A block drawn by an animated model of a mod.
 pub struct ModModelRender {
     pub pos: BlockPos,
+    /// The turn about the block's centre, clockwise from above, of a model drawn facing north.
+    pub yaw: f32,
     /// The model's `mod id:name`.
     pub model: String,
     pub light: LightLevels,
@@ -291,6 +293,9 @@ fn model_matrix(
         }
     }
 }
+
+/// The turn of a block-sized model is about this point of its block-local space.
+const BLOCK_CENTER: glam::Vec3 = glam::Vec3::new(0.5, 0.0, 0.5);
 
 /// One part's draw constants, the shared entity shader's push block: its
 /// matrix, `tint`, no overlay, and no UV scroll at the entity cutoff.
@@ -755,7 +760,9 @@ impl BlockEntityPipeline {
                 f64::from(item.pos.z),
             ) - anchor)
                 .as_vec3();
-            let model_mat = glam::Mat4::from_translation(block_min);
+            let model_mat = glam::Mat4::from_translation(block_min + BLOCK_CENTER)
+                * glam::Mat4::from_rotation_y((-item.yaw).to_radians())
+                * glam::Mat4::from_translation(-BLOCK_CENTER);
             let transforms = model.compute_part_transforms(&anim);
             pass.set_vertex_buffer(0, entry.vertex_buffer.handle());
             self.bind_texture(pass, frame, entry.textures[0].set);

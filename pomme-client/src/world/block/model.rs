@@ -741,9 +741,11 @@ pub fn bake_all_models(
     let mut results: BakedModelMap = HashMap::new();
     let mut model_cache = ModelLoader::new(Some(bundle));
     let mut total = 0u32;
+    let mut without_elements: HashSet<String> = HashSet::new();
 
     for_each_blockstate(bundle, |block_name, blockstate| {
         total += 1;
+        let mut has_empty_model = false;
         LoadProgress::step(progress);
         let mut variants_map: HashMap<String, Arc<WeightedModels>> = HashMap::new();
         let mut multipart_entries = Vec::new();
@@ -761,6 +763,7 @@ pub fn bake_all_models(
                 return Some(Arc::clone(baked));
             }
             let resolved = resolve_model(&model_ref.model, inputs, &mut model_cache);
+            has_empty_model |= resolved.elements.is_empty();
             let mut baked = bake_resolved_model(
                 &resolved,
                 model_ref.x,
@@ -808,6 +811,9 @@ pub fn bake_all_models(
             multipart_entries = entries;
         }
 
+        if has_empty_model {
+            without_elements.insert(block_name.to_string());
+        }
         if !variants_map.is_empty() || !multipart_entries.is_empty() {
             results
                 .entry(block_name.to_string())
@@ -823,6 +829,7 @@ pub fn bake_all_models(
     let mut missing_names: Vec<String> = Vec::new();
     for_each_blockstate(bundle, |block_name, _| {
         if !results.contains_key(block_name)
+            && !without_elements.contains(block_name)
             && !crate::world::block_entity::is_block_entity_block(block_name)
             && !crate::world::block_entity::is_invisible_block(block_name)
         {
