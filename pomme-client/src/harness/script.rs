@@ -974,7 +974,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
         return Err(format!("not in game ({})", exec::phase_name(phase)));
     };
     match expect {
-        Expect::Screen(_) | Expect::Button(_) => {
+        Expect::Screen(_) | Expect::Button(_) | Expect::ModFile(_) => {
             unreachable!("checked before the in-game gate")
         }
         Expect::Slot(SlotExpect {
