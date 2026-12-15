@@ -4505,7 +4505,10 @@ mod tests {
         assert_eq!(functions("chat-control"), ["register-command", "feedback"]);
         assert_eq!(functions("sound"), ["on-sound"]);
         assert_eq!(functions("frames"), ["on-frame-in", "on-frame-out"]);
-        assert_eq!(functions("registry"), ["bind-block", "bind-menu"]);
+        assert_eq!(
+            functions("registry"),
+            ["bind-block", "bind-menu", "bound-blocks", "bound-menus"]
+        );
         assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);
         assert_eq!(

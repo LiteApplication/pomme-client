@@ -69,7 +69,7 @@ mod watch;
 mod workers;
 
 #[cfg(feature = "host")]
-pub use block_cache::{CacheQuery, Neighbour};
+pub use block_cache::{CacheQuery, DIAGONALS, Neighbour};
 pub use blocks::{
     BLOCKS_DIR, BlockCache, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, BlockTint,
     CacheError, CacheField, CacheType, CacheValue, Invalidation, MAX_CACHE_COMBINATIONS,

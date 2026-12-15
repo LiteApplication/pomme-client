@@ -33,8 +33,14 @@ fn query(block: &str, neighbours: [Option<Neighbour>; 6]) -> CacheQuery {
         z: 0,
         properties: vec![("axis".to_owned(), "y".to_owned())],
         neighbours: neighbours.into(),
+        diagonals: vec![None; pomme_mods::DIAGONALS.len()],
         block_entity: None,
     }
+}
+
+#[test]
+fn the_sdk_and_the_host_order_the_diagonals_alike() {
+    assert_eq!(pomme_sdk::blocks::DIAGONALS, pomme_mods::DIAGONALS);
 }
 
 fn values(block: &str, neighbours: [Option<Neighbour>; 6]) -> Vec<CacheValue> {

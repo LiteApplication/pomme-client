@@ -7,6 +7,7 @@ use pomme_block::BlockState;
 
 use super::chunk::{Chunk, ChunkStore};
 use crate::position::ChunkPos;
+use crate::world::block::BlockStateTable;
 
 type CachedColumn<'a> = Option<(ChunkPos, Option<RwLockReadGuard<'a, Chunk>>)>;
 
@@ -48,6 +49,26 @@ impl<'a> BlockReader<'a> {
             .map(|chunk| chunk.block_state(x, y, z, self.store.min_y()))
     }
 
+    /// The state to take shapes from, as `ChunkStore::get_shape_state`.
+    pub(crate) fn get_shape_state(
+        &self,
+        table: BlockStateTable,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> BlockState {
+        let state = self.get_block_state(x, y, z);
+        if !table.has_cache() {
+            return state;
+        }
+        let columns = self.columns.borrow();
+        let combination = columns[0]
+            .as_ref()
+            .and_then(|(_, chunk)| chunk.as_ref())
+            .and_then(|chunk| chunk.cache_combination(x, y, z));
+        combination.map_or(state, |combination| table.cache_variant(state, combination))
+    }
+
     /// Reads unloaded columns as air, matching `ChunkStore::get_block_state`.
     pub fn get_block_state(&self, x: i32, y: i32, z: i32) -> BlockState {
         self.state(x, y, z).unwrap_or(BlockState::AIR)
@@ -57,7 +78,6 @@ impl<'a> BlockReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::block::BlockStateTable;
 
     /// Eviction, negative coordinates and unloaded cells match direct reads;
     /// dropping the cache releases its locks for subsequent mutations.
