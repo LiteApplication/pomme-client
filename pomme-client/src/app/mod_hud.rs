@@ -500,8 +500,8 @@ fn effect_views(effects: &ActiveMobEffects) -> Vec<EffectView> {
         .collect()
 }
 
-/// The local player as `local_player` mods read it. Exhaustion is not sent by
-/// the server, so it is unknown.
+/// The local player as `local_player` mods read it. The server never sends
+/// exhaustion, so it is the client's estimate.
 pub fn player_view(
     player: &LocalPlayer,
     hardcore: bool,
@@ -514,7 +514,7 @@ pub fn player_view(
         absorption: player.absorption,
         food_level: player.food,
         saturation: player.saturation,
-        exhaustion: None,
+        exhaustion_estimate: player.exhaustion.value(),
         armor: player.armor,
         game_mode: player.game_mode,
         hardcore,

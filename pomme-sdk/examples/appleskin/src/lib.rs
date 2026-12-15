@@ -165,7 +165,7 @@ fn health_overlay(context: &mut DrawContext<'_>, player: &LocalPlayer, food: &Fo
         player.max_health,
         player.food_level,
         player.saturation,
-        player.exhaustion.unwrap_or(0.0),
+        player.exhaustion_estimate,
         food,
     );
     let modified = (player.health + increment).min(player.max_health);
@@ -207,8 +207,8 @@ fn exhaustion_layer(context: &mut DrawContext<'_>) {
     let (Some(player), Some(origin)) = (LocalPlayer::get(), food_origin(context)) else {
         return;
     };
-    if let Some(exhaustion) = player.exhaustion {
-        exhaustion_underlay(context, origin, exhaustion);
+    if player.exhaustion_estimate > 0.0 {
+        exhaustion_underlay(context, origin, player.exhaustion_estimate);
     }
 }
 
