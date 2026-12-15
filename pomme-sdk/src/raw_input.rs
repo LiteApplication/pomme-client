@@ -6,7 +6,7 @@
 use crate::ActionResult;
 pub use crate::bindings::exports::pomme::mods::raw_input::{
     CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, KeyEvent, LookDelta,
-    MouseButtonEvent, RawCall, RawEvent, ScrollEvent,
+    MouseButtonEvent, RawCall, RawEvent, ScrollEvent, TouchEvent, TouchPhase,
 };
 use crate::events::{HOOK_RAW_INPUT, cancellable};
 

@@ -7,9 +7,12 @@ use gilrs::{Axis, Button, EventType, GamepadId};
 use pomme_mods::{
     CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, Hook, KeyEvent, LookDelta,
     MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT, MODIFIER_SUPER, ModHost, MouseButtonEvent,
-    RawEvent, ScrollEvent,
+    RawEvent, ScrollEvent, TouchEvent, TouchPhase,
 };
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{
+    ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase as WinitTouchPhase, WindowEvent,
+};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 use crate::app::input::{self, InputKey};
@@ -20,6 +23,7 @@ pub enum Press {
     Key(KeyCode),
     Mouse(MouseButton),
     Pad(GamepadId, Button),
+    Touch(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +93,9 @@ impl RawInputGate {
             return !self.taken.remove(&change.press);
         }
         if consumed {
-            self.taken.insert(change.press);
+            if !change.repeat {
+                self.taken.insert(change.press);
+            }
             false
         } else {
             !(change.repeat && self.taken.contains(&change.press))
@@ -189,8 +195,27 @@ fn mouse_button_input(button: MouseButton, state: ElementState) -> RawInput {
     )
 }
 
-/// The input a window event is, for the mods; touch and the events that are
-/// not input are not.
+/// A finger as a mod is told of it: its start is a press, its moves are
+/// repeats of it and its end or cancel is the release.
+fn touch_input(id: u64, phase: WinitTouchPhase, location: PhysicalPosition<f64>) -> RawInput {
+    let phase = match phase {
+        WinitTouchPhase::Started => TouchPhase::Started,
+        WinitTouchPhase::Moved => TouchPhase::Moved,
+        WinitTouchPhase::Ended => TouchPhase::Ended,
+        WinitTouchPhase::Cancelled => TouchPhase::Cancelled,
+    };
+    let event = RawEvent::Touch(TouchEvent {
+        id,
+        phase,
+        x: location.x,
+        y: location.y,
+    });
+    let pressed = matches!(phase, TouchPhase::Started | TouchPhase::Moved);
+    RawInput::press(event, Press::Touch(id), pressed, phase == TouchPhase::Moved)
+}
+
+/// The input a window event is, for the mods; the events that are not input
+/// are not.
 pub fn window_input(event: &WindowEvent, modifiers: ModifiersState) -> Option<RawInput> {
     Some(match event {
         WindowEvent::KeyboardInput { event, .. } => key_input(
@@ -204,6 +229,7 @@ pub fn window_input(event: &WindowEvent, modifiers: ModifiersState) -> Option<Ra
         WindowEvent::CursorMoved { position, .. } => cursor_input(position.x, position.y),
         WindowEvent::MouseWheel { delta, .. } => scroll_input(*delta),
         WindowEvent::Focused(focused) => RawInput::plain(RawEvent::Focus(*focused)),
+        WindowEvent::Touch(touch) => touch_input(touch.id, touch.phase, touch.location),
         _ => return None,
     })
 }
@@ -400,6 +426,39 @@ mod tests {
         assert!(!gate.settle(&key(KeyCode::KeyG, true, true), false));
         assert!(!gate.settle(&key(KeyCode::KeyG, false, false), false));
         assert!(gate.settle(&key(KeyCode::KeyG, true, false), false));
+    }
+
+    #[test]
+    fn a_consumed_repeat_of_a_delivered_press_does_not_take_its_release() {
+        let mut gate = RawInputGate::default();
+        assert!(gate.settle(&key(KeyCode::KeyW, true, false), false));
+        assert!(!gate.settle(&key(KeyCode::KeyW, true, true), true));
+        assert!(gate.settle(&key(KeyCode::KeyW, false, false), false));
+    }
+
+    fn touch(id: u64, phase: WinitTouchPhase) -> RawInput {
+        touch_input(id, phase, PhysicalPosition::new(10.0, 20.0))
+    }
+
+    #[test]
+    fn a_finger_is_a_press_its_moves_are_repeats_and_its_end_is_the_release() {
+        let started = touch(4, WinitTouchPhase::Started);
+        assert_eq!(
+            started.event,
+            RawEvent::Touch(TouchEvent {
+                id: 4,
+                phase: TouchPhase::Started,
+                x: 10.0,
+                y: 20.0,
+            })
+        );
+        let mut gate = RawInputGate::default();
+        assert!(!gate.settle(&started, true));
+        assert!(!gate.settle(&touch(4, WinitTouchPhase::Moved), false));
+        assert!(gate.settle(&touch(5, WinitTouchPhase::Started), false));
+        assert!(!gate.settle(&touch(4, WinitTouchPhase::Ended), false));
+        assert!(gate.settle(&touch(5, WinitTouchPhase::Cancelled), false));
+        assert!(gate.taken.is_empty());
     }
 
     #[test]

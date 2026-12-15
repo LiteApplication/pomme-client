@@ -79,6 +79,29 @@ pub struct GamepadEvent {
     pub kind: GamepadKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
+#[component(enum)]
+#[repr(u8)]
+pub enum TouchPhase {
+    #[component(name = "started")]
+    Started,
+    #[component(name = "moved")]
+    Moved,
+    #[component(name = "ended")]
+    Ended,
+    #[component(name = "cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct TouchEvent {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
 #[component(variant)]
 pub enum RawEvent {
@@ -98,6 +121,8 @@ pub enum RawEvent {
     Gamepad(GamepadEvent),
     #[component(name = "focus")]
     Focus(bool),
+    #[component(name = "touch")]
+    Touch(TouchEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
