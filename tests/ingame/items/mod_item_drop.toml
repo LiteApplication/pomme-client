@@ -1,0 +1,37 @@
+# A dropped stack that names a mod item's model draws as that item on the ground, as the server's
+# mod item would once its id is bound.
+
+mods = ["gems"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+chat = "/tp @s -32.5 -58.5 30 0 25"
+
+[[step]]
+chat = '/summon minecraft:item -32.5 -59.2 32 {Item:{id:"minecraft:stick",count:3,components:{"minecraft:item_model":"gems:ruby"}},NoGravity:1b,PickupDelay:32767s,Age:-32768s}'
+
+[[step]]
+chat = '/summon minecraft:item -31.5 -59.2 32 {Item:{id:"minecraft:stick",count:1,components:{"minecraft:item_model":"gems:ruby_block"}},NoGravity:1b,PickupDelay:32767s,Age:-32768s}'
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 2500
+
+[[step]]
+screenshot = "drops"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/kill @e[type=item]"
+
+[[step]]
+chat = "/gamemode survival"
