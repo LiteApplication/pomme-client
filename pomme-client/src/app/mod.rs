@@ -318,6 +318,7 @@ impl App {
     }
 
     /// Reloads a mod when its package changes on disk.
+    #[cfg(not(mobile))]
     pub fn watch_mods(&mut self) {
         self.core.watch_mods();
     }
@@ -1318,11 +1319,8 @@ impl ApplicationHandler for App {
                 if let Some(gfx) = self.phase.gfx_mut() {
                     let width = gfx.renderer.screen_width() as f32;
                     let height = gfx.renderer.screen_height() as f32;
-                    let layout = TouchLayout {
-                        width,
-                        height,
-                        gs: self.core.menu.gui_scale(width, height),
-                    };
+                    let gs = self.core.menu.gui_scale(width, height);
+                    let layout = self.core.input.touch_layout(width, height, gs);
                     self.core.input.on_touch(&touch, gameplay, &layout);
                 }
             }

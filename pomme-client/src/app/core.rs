@@ -7,10 +7,9 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
-use pomme_mods::{
-    Hook, Lifecycle, ModHost, ModStorage, PackageWatcher, QUIET_PERIOD, ServerEndpoint, WorldKey,
-    discover,
-};
+use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey, discover};
+#[cfg(not(mobile))]
+use pomme_mods::{PackageWatcher, QUIET_PERIOD};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -1192,6 +1191,7 @@ pub struct AppCore {
     pub(crate) mod_blocks: ModBlocks,
     pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
+    #[cfg(not(mobile))]
     pub(crate) mod_watch: Option<PackageWatcher>,
     pub(crate) mod_reloads: ModReloads,
     /// Ticks until a server with no configuration phase has had time to
@@ -1396,6 +1396,7 @@ impl AppCore {
             mod_blocks,
             mod_sprites: ModSprites::default(),
             mod_world: None,
+            #[cfg(not(mobile))]
             mod_watch: None,
             mod_reloads: ModReloads::default(),
             companion_check: None,
@@ -1485,6 +1486,7 @@ impl AppCore {
     }
 
     /// Starts reloading the mods whose package changes in the mods folder.
+    #[cfg(not(mobile))]
     pub(crate) fn watch_mods(&mut self) {
         let dir = self.data_dirs.game_dir.join(MODS_DIR);
         let watcher = std::fs::create_dir_all(&dir)

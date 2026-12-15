@@ -463,6 +463,7 @@ pub fn finish_reload(
 /// Reloads the mods whose package changed on disk or that the player asked
 /// to reload, once their new code has compiled.
 pub fn update_mods(core: &mut AppCore) {
+    #[cfg(not(mobile))]
     if let Some(watcher) = &mut core.mod_watch {
         for id in core.mods.mods_at(&watcher.poll()) {
             core.mod_reloads.request(id);

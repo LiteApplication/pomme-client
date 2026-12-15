@@ -57,7 +57,7 @@ mod timing;
 mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
-#[cfg(feature = "host")]
+#[cfg(all(feature = "host", not(any(target_os = "android", target_os = "ios"))))]
 mod watch;
 #[cfg(feature = "host")]
 mod workers;
@@ -102,7 +102,8 @@ pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};
 #[cfg(feature = "host")]
 pub use host::{
     Access, Budgets, CapabilityStatus, GrantError, InactiveEntry, Lifecycle, ModEntry, ModHost,
-    ModInput, ModView, ReloadError, ReloadJob, ReloadReport, StagedReload, TrustError,
+    ModInput, ModView, RUNS_INTERPRETED, ReloadError, ReloadJob, ReloadReport, StagedReload,
+    TrustError,
 };
 #[cfg(feature = "host")]
 pub use imports::KeyState;
@@ -155,4 +156,5 @@ pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};
 pub use timing::{CallKind, CallStats, ModTiming};
 pub use trusted::{TRUSTED_KEYS_FILE, TrustedKey, TrustedKeys, TrustedKeysError};
 #[cfg(feature = "host")]
+#[cfg(all(feature = "host", not(any(target_os = "android", target_os = "ios"))))]
 pub use watch::{PackageWatcher, QUIET_PERIOD};
