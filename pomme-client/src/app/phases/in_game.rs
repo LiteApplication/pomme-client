@@ -3512,6 +3512,7 @@ fn run_ticks(
             game.block_entity_anim.tick();
             game.chunk_store.block_entities.tick_client();
             tick_spawners(game, gfx.renderer.camera_render_position());
+            tick_campfires(game, gfx.renderer.camera_render_position());
             crate::world::conduit::tick_conduits(
                 &mut game.chunk_store,
                 game.block_registry.block_state_table(),
@@ -3524,13 +3525,6 @@ fn run_ticks(
             play_trial_spawner_ambience(&core.audio, game);
             crate::app::core::tick_moving_pistons(game);
         }
-        game.particle_store
-            .tick(&game.chunk_store, game.block_registry.block_state_table());
-        game.block_entity_anim.tick();
-        game.chunk_store.block_entities.tick_client();
-        tick_spawners(game, gfx.renderer.camera_render_position());
-        tick_campfires(game, gfx.renderer.camera_render_position());
-        crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
         core.audio.tick_in_game();
         crate::app::core::tick_elytra_winds(&core.audio, game);
@@ -7472,6 +7466,48 @@ fn main_hand_kind(entity: &LivingEntity) -> Option<ItemKind> {
 /// `ArmedEntityRenderState`'s right then left hand items.
 fn held_items(entity: &LivingEntity) -> [Option<ItemStackData>; 2] {
     [true, false].map(|right| entity.item_held_by_arm(right).and_then(held_stack))
+}
+
+fn trial_spawner_state(game: &GameState, pos: BlockPos) -> TrialSpawnerState {
+    let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+    let data = game.block_registry.block_state_data(state);
+    TrialSpawnerState::from_property(data.properties().get("trial_spawner_state"))
+}
+
+fn tick_trial_spawners(game: &mut GameState) {
+    let states: Vec<_> = game
+        .chunk_store
+        .block_entities
+        .trial_spawner_positions()
+        .into_iter()
+        .map(|pos| (pos, trial_spawner_state(game, pos)))
+        .collect();
+    game.chunk_store
+        .block_entities
+        .tick_trial_spawners(&states, game.sky_state.game_time as i64);
+}
+
+/// `TrialSpawner.tickClient`'s ambient sound.
+fn play_trial_spawner_ambience(audio: &crate::audio::AudioEngine, game: &GameState) {
+    for pos in game.chunk_store.block_entities.trial_spawner_positions() {
+        if !trial_spawner_state(game, pos).is_capable_of_spawning() || fastrand::f32() > 0.02 {
+            continue;
+        }
+        let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+        let ominous = game
+            .block_registry
+            .block_state_data(state)
+            .properties()
+            .get("ominous")
+            == Some("true");
+        play_block_sound(
+            audio,
+            TrialSpawnerState::ambient_sound(ominous),
+            pos,
+            fastrand::f32() * 0.25 + 0.75,
+            fastrand::f32() + 0.5,
+        );
+    }
 }
 
 /// `CampfireBlockEntity.particleTick`'s smoke over each cooking item of a
