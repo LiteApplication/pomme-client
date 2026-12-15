@@ -14,6 +14,19 @@ pub enum CallKind {
     Worker,
 }
 
+impl CallKind {
+    /// The name the mod list shows for these calls.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Hook(hook) => hook.name().to_owned(),
+            Self::Lifecycle(lifecycle) => format!("{lifecycle:?}").to_lowercase(),
+            Self::Payload => "payload".to_owned(),
+            Self::Worker => "worker".to_owned(),
+        }
+    }
+}
+
 /// The calls of one kind, as the mod list reports their cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CallStats {
