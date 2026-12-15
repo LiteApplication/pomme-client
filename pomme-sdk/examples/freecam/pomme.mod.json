@@ -18,6 +18,15 @@
       "default": 0.5,
       "min": 0.05,
       "max": 10
+    },
+    {
+      "id": "smoothing",
+      "type": "float",
+      "label": "Smoothing (seconds)",
+      "category": "Freecam",
+      "default": 0.15,
+      "min": 0,
+      "max": 1
     }
   ]
 }

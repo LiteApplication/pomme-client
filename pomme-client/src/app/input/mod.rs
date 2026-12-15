@@ -154,6 +154,73 @@ pub struct InputState {
     dynamic_tap_releases: Vec<ModActionId>,
     /// Mod actions' queued presses, like `click_counts`.
     dynamic_click_counts: HashMap<ModActionId, u32>,
+    /// What a mod's `filter_input` left of this tick's keys, read in place of
+    /// the live keys by every consumer of the tick.
+    held: Option<HeldOverride>,
+    /// A mod blocks the held slot from changing.
+    slot_locked: bool,
+}
+
+/// The keys a mod changed for one tick, and the actions it consumed.
+#[derive(Clone, Copy)]
+struct HeldOverride {
+    movement: Option<PlayerInputState>,
+    consumed: ConsumedActions,
+    lock_hotbar: bool,
+}
+
+/// What the player does besides moving, as one tick reads it: held or pressed
+/// since the last tick.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct PlayerActions {
+    pub attack: bool,
+    pub use_item: bool,
+    pub drop: bool,
+    pub swap_hands: bool,
+}
+
+impl PlayerActions {
+    fn of(input: &InputState) -> Self {
+        let acts = |action| input.performing_action(action) || input.pending_clicks(action) > 0;
+        Self {
+            attack: acts(Action::Destroy),
+            use_item: acts(Action::Use),
+            drop: acts(Action::DropItem),
+            swap_hands: acts(Action::SwapOffhand),
+        }
+    }
+
+    /// What `self` had that `after` no longer has: the mod took it.
+    fn consumed_by(self, after: Self) -> ConsumedActions {
+        ConsumedActions(Self {
+            attack: self.attack && !after.attack,
+            use_item: self.use_item && !after.use_item,
+            drop: self.drop && !after.drop,
+            swap_hands: self.swap_hands && !after.swap_hands,
+        })
+    }
+}
+
+/// The actions a mod's filter took from the tick: the game must not see them.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct ConsumedActions(PlayerActions);
+
+impl ConsumedActions {
+    pub const fn attack(self) -> bool {
+        self.0.attack
+    }
+
+    pub const fn use_item(self) -> bool {
+        self.0.use_item
+    }
+
+    pub const fn drop(self) -> bool {
+        self.0.drop
+    }
+
+    pub const fn swap_hands(self) -> bool {
+        self.0.swap_hands
+    }
 }
 
 /// One frame's player input, before it reaches the player and the view: the
@@ -163,6 +230,8 @@ pub struct InputState {
 pub struct InputFrame {
     movement: PlayerInputState,
     look: LookDelta,
+    actions: PlayerActions,
+    lock_hotbar: bool,
 }
 
 impl InputFrame {
@@ -176,6 +245,8 @@ impl InputFrame {
                 input.performing_action(Action::Sprint),
             ),
             look: LookDelta::default(),
+            actions: PlayerActions::of(input),
+            lock_hotbar: false,
         }
     }
 
@@ -185,7 +256,10 @@ impl InputFrame {
 
     /// Fills the movement half from the input the tick is allowed to read.
     pub fn set_movement(&mut self, input: &InputState) {
-        self.movement = Self::from_input(input).movement;
+        let fresh = Self::from_input(input);
+        self.movement = fresh.movement;
+        self.actions = fresh.actions;
+        self.lock_hotbar = false;
     }
 
     /// Adds this frame's look, in the units `Entity.turn` adds.
@@ -205,6 +279,11 @@ impl InputFrame {
             sprint: m.sprint,
             look_yaw: self.look.y_rot_deg,
             look_pitch: self.look.x_rot_deg,
+            attack: self.actions.attack,
+            use_item: self.actions.use_item,
+            drop: self.actions.drop,
+            swap_hands: self.actions.swap_hands,
+            lock_hotbar: self.lock_hotbar,
         }
     }
 
@@ -227,6 +306,30 @@ impl InputFrame {
             sprint: input.sprint,
         };
         self.look = LookDelta::new(input.look_yaw, input.look_pitch);
+        self.actions = PlayerActions {
+            attack: input.attack,
+            use_item: input.use_item,
+            drop: input.drop,
+            swap_hands: input.swap_hands,
+        };
+        self.lock_hotbar = input.lock_hotbar;
+    }
+
+    /// Runs the mods' filter over what `input` holds, and makes `input`
+    /// answer with what is left, so the movement, the jump, the sneak, the
+    /// clicks and the packet all see the same keys. Returns the actions the
+    /// mods took, for the tick to leave unhandled.
+    pub fn filter_and_hold(&mut self, mods: &mut ModHost, input: &mut InputState) -> ConsumedActions {
+        self.set_movement(input);
+        let before = (self.movement, self.actions);
+        self.filter(mods);
+        let consumed = before.1.consumed_by(self.actions);
+        input.hold(HeldOverride {
+            movement: (self.movement != before.0).then_some(self.movement),
+            consumed,
+            lock_hotbar: self.lock_hotbar,
+        });
+        consumed
     }
 
     /// Takes the frame's look for whoever turns by it, once. A host filter
@@ -447,6 +550,8 @@ impl InputState {
             dynamic_touch_down: HashSet::new(),
             dynamic_tap_releases: Vec::new(),
             dynamic_click_counts: HashMap::new(),
+            held: None,
+            slot_locked: false,
         }
     }
 
@@ -717,10 +822,14 @@ impl InputState {
         for action in actions {
             match action {
                 // TODO: gamepad spectator-menu support (vanilla has none).
-                Action::NextHotbarSlot if pressed && !self.spectator && !self.menu_capture => {
+                Action::NextHotbarSlot
+                    if pressed && !self.spectator && !self.menu_capture && !self.slot_locked =>
+                {
                     self.selected_slot = (self.selected_slot + 1) % 9;
                 }
-                Action::PreviousHotbarSlot if pressed && !self.spectator && !self.menu_capture => {
+                Action::PreviousHotbarSlot
+                    if pressed && !self.spectator && !self.menu_capture && !self.slot_locked =>
+                {
                     self.selected_slot = (self.selected_slot + 8) % 9;
                 }
                 Action::Destroy | Action::Use | Action::PickBlock if pressed => self.click(action),
@@ -838,9 +947,58 @@ impl InputState {
 
     /// Whether any input bound to `action` is held.
     pub fn action_held(&self, action: Action) -> bool {
+        if let Some(held) = self.held_override(action) {
+            return held;
+        }
         self.key_bindings
             .inputs_for_action(action)
             .any(|input| self.input_pressed(input))
+    }
+
+    /// Makes the tick's reads answer with what a mod left of the keys.
+    fn hold(&mut self, held: HeldOverride) {
+        self.held = Some(held);
+        self.slot_locked = held.lock_hotbar;
+    }
+
+    /// Back to the live keys, once the tick has read them.
+    pub fn release_hold(&mut self) {
+        self.held = None;
+    }
+
+    pub fn unlock_slot(&mut self) {
+        self.slot_locked = false;
+    }
+
+    fn held_override(&self, action: Action) -> Option<bool> {
+        let held = self.held?;
+        let consumed = held.consumed;
+        let taken = match action {
+            Action::Destroy => consumed.attack(),
+            Action::Use => consumed.use_item(),
+            Action::DropItem => consumed.drop(),
+            Action::SwapOffhand => consumed.swap_hands(),
+            _ => false,
+        };
+        if taken {
+            return Some(false);
+        }
+        let movement = held.movement?;
+        match action {
+            Action::Forward => Some(movement.forward),
+            Action::Backward => Some(movement.backward),
+            Action::StrafeLeft => Some(movement.left),
+            Action::StrafeRight => Some(movement.right),
+            Action::Jump => Some(movement.jump),
+            Action::Sneak => Some(movement.shift),
+            Action::Sprint => Some(movement.sprint),
+            _ => None,
+        }
+    }
+
+    /// Presses of `action` queued for the next tick, without taking them.
+    pub fn pending_clicks(&self, action: Action) -> u32 {
+        self.click_counts.get(&action).copied().unwrap_or(0)
     }
 
     /// Whether any input bound to `action` was pressed since `end_frame`.
@@ -851,6 +1009,9 @@ impl InputState {
     }
 
     pub fn performing_action(&self, action: Action) -> bool {
+        if let Some(held) = self.held_override(action) {
+            return held;
+        }
         if self.touch_actions_down.contains(&action) {
             return true;
         }
@@ -960,6 +1121,9 @@ impl InputState {
 
     /// The touch stick's or gamepad left stick's movement, touch first.
     pub fn analog_movement_axes(&self) -> Option<glam::Vec2> {
+        if self.held.is_some_and(|held| held.movement.is_some()) {
+            return None;
+        }
         self.touch
             .stick()
             .or_else(|| self.get_gamepad_left_analog())
@@ -1513,7 +1677,7 @@ impl InputState {
     }
 
     pub fn on_scroll(&mut self, delta: f32) {
-        if self.menu_capture {
+        if self.menu_capture || self.slot_locked {
             return;
         }
         if delta > 0.0 {
@@ -1542,7 +1706,7 @@ impl InputState {
     fn select_hotbar(&mut self, slot: u8) {
         if self.spectator {
             self.spectator_slot_presses.push(slot);
-        } else {
+        } else if !self.slot_locked {
             self.selected_slot = slot;
         }
     }
@@ -1826,6 +1990,46 @@ mod binding_capture_tests {
         frame.apply_mod(swallowed);
         assert!(!frame.movement().forward);
         assert_eq!(frame.take_look(), LookDelta::new(0.0, -1.0));
+    }
+
+    #[test]
+    fn a_held_override_replaces_the_keys_every_reader_sees_until_released() {
+        let mut input = input_with(KeyCode::KeyW);
+        input.set_key_pressed_for_test(KeyCode::Space, true);
+        assert!(input.action_held(Action::Forward) && input.performing_action(Action::Jump));
+        input.hold(HeldOverride {
+            movement: Some(PlayerInputState::default()),
+            consumed: ConsumedActions(PlayerActions {
+                attack: true,
+                ..PlayerActions::default()
+            }),
+            lock_hotbar: false,
+        });
+        assert!(!input.action_held(Action::Forward));
+        assert!(!input.performing_action(Action::Jump));
+        assert!(!input.performing_action(Action::Destroy));
+        assert!(input.analog_movement_axes().is_none());
+        assert!(!InputFrame::from_input(&input).movement().forward);
+        input.release_hold();
+        assert!(input.action_held(Action::Forward) && input.performing_action(Action::Jump));
+    }
+
+    #[test]
+    fn blocked_actions_keep_the_held_slot_until_unlocked() {
+        let mut input = InputState::released();
+        input.hold(HeldOverride {
+            movement: None,
+            consumed: ConsumedActions::default(),
+            lock_hotbar: true,
+        });
+        input.on_scroll(-1.0);
+        input.select_hotbar(4);
+        assert_eq!(input.selected_slot(), 0);
+        input.unlock_slot();
+        input.on_scroll(-1.0);
+        assert_eq!(input.selected_slot(), 1);
+        input.select_hotbar(4);
+        assert_eq!(input.selected_slot(), 4);
     }
 
     #[test]

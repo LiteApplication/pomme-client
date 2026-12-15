@@ -39,7 +39,8 @@ pomme-sdk = { path = "../pomme-client/pomme-sdk" }
     { "id": "toggle", "name": "Toggle freecam", "default": "F6", "category": "Freecam" }
   ],
   "settings": [
-    { "id": "speed", "type": "float", "label": "Speed", "default": 0.5, "min": 0.05, "max": 10 }
+    { "id": "speed", "type": "float", "label": "Speed", "default": 0.5, "min": 0.05, "max": 10 },
+    { "id": "smoothing", "type": "float", "label": "Smoothing (seconds)", "default": 0.15, "min": 0, "max": 1 }
   ]
 }
 ```
@@ -60,6 +61,9 @@ fn freecam(view: &mut RenderView) {
 fn hold_player(frame: &mut InputFrame) {
     if keys::take_clicks(ids::KEY_TOGGLE) > 0 {
         frame.clear_movement();
+        frame.clear_look();
+        frame.clear_actions();
+        frame.lock_hotbar();
     }
 }
 
@@ -552,8 +556,16 @@ Not verified: the cross-compile to Android and iOS (the build node has no NDK or
 ## Types
 
 Types that carry data keep the names of Minecraft and the WIT: `RenderView`
-(position, yaw, pitch, fov) and `InputFrame` (the movement keys and the look delta,
-with `clear_movement` and `clear_look`). `Identifier` is Minecraft's namespaced id.
+(position, yaw, pitch, fov, and `delta_seconds`, the real time since the previous frame, read only)
+and `InputFrame` (the movement keys, the look delta, the `attack`, `use_item`, `drop` and
+`swap_hands` presses and `lock_hotbar`, with `clear_movement`, `clear_look`, `clear_actions` and
+`lock_hotbar`). `filter_input` is the one place a mod consumes input by kind: what it leaves is what
+the game reads everywhere that tick (the player's movement, jump, sneak and sprint, the input packet to
+the server, attack, use, drop, swap), a cleared kind is never seen by the game, and a mod can read the
+same fields for its own use, as Freecam moves its camera with the movement keys. A mod can take a
+press away but not add one. `lock_hotbar` keeps the held slot from changing (digits, wheel, bumpers).
+Hold the player still by clearing movement and look; add the actions you want taken. Because every
+consumer reads the filtered frame, the real player stays put and sends neutral input packets. `Identifier` is Minecraft's namespaced id.
 
 ## Files and limits
 

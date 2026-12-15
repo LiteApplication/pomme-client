@@ -3831,8 +3831,11 @@ pub fn update_game(
         ));
         // Look is spent once per frame and before any tick, here: the one
         // boundary a host filter takes or replaces the frame's look at.
-        frame.filter(&mut core.mods);
+        frame.filter_and_hold(&mut core.mods, &mut core.input);
+        core.input.release_hold();
         apply_frame_look(game, &mut frame);
+    } else {
+        core.input.unlock_slot();
     }
 
     // Menus never pause the simulation; the tick reads neutral input itself.
@@ -4014,7 +4017,7 @@ pub fn update_game(
         core.menu.view_bobbing && !game.deterministic,
     );
     if core.mods.wants(Hook::BuildView) {
-        let mut modded = view.to_mod();
+        let mut modded = view.to_mod(raw_dt);
         core.mods.build_view(&mut modded);
         view.apply_mod(modded);
     }

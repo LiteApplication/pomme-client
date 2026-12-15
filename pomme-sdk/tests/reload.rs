@@ -57,6 +57,7 @@ fn view() -> ModView {
         yaw: 90.0,
         pitch: 10.0,
         fov: 70.0,
+        delta_seconds: 0.0,
     }
 }
 

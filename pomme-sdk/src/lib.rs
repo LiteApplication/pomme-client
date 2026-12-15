@@ -357,6 +357,20 @@ impl InputFrame {
         self.look_yaw = 0.0;
         self.look_pitch = 0.0;
     }
+
+    /// Consumes the attack, use, drop and swap presses, so the game does not
+    /// act on them.
+    pub fn clear_actions(&mut self) {
+        self.attack = false;
+        self.use_item = false;
+        self.drop = false;
+        self.swap_hands = false;
+    }
+
+    /// Keeps the held slot from changing, whatever key or wheel asks.
+    pub fn lock_hotbar(&mut self) {
+        self.lock_hotbar = true;
+    }
 }
 
 #[cfg(test)]
@@ -411,11 +425,21 @@ mod tests {
             sprint: true,
             look_yaw: 1.0,
             look_pitch: 2.0,
+            attack: true,
+            use_item: true,
+            drop: true,
+            swap_hands: true,
+            lock_hotbar: false,
         };
         frame.clear_movement();
         assert!(!frame.forward && !frame.left && !frame.jump && !frame.sprint);
         assert_eq!(frame.look_yaw, 1.0);
         frame.clear_look();
         assert_eq!((frame.look_yaw, frame.look_pitch), (0.0, 0.0));
+        assert!(frame.attack && frame.swap_hands && !frame.lock_hotbar);
+        frame.clear_actions();
+        frame.lock_hotbar();
+        assert!(!frame.attack && !frame.use_item && !frame.drop && !frame.swap_hands);
+        assert!(frame.lock_hotbar);
     }
 }
