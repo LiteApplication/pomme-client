@@ -1,13 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pomme_mods::Manifest;
+use pomme_mods::{BLOCKS_DIR, ITEMS_DIR, Manifest, SCREENS_DIR};
 
 use crate::error::CliError;
 
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
 const TARGET_SUBDIR: &str = "target/pomme";
-const ASSET_DIRS: [&str; 2] = ["assets", "blocks"];
+const ASSET_DIRS: [&str; 4] = ["assets", BLOCKS_DIR, ITEMS_DIR, SCREENS_DIR];
 
 pub struct ModProject {
     pub dir: PathBuf,

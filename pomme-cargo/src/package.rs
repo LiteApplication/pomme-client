@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pomme_mods::{ModSource, SIGNATURE_FILE, SecretKey, read_secret_key, sign_package, write_zip};
+use pomme_mods::{
+    ModSource, SIGNATURE_FILE, SecretKey, loot_pack, read_package, read_secret_key, sign_package,
+    write_zip,
+};
 
 use crate::compile::build_wasm;
 use crate::error::CliError;
@@ -9,6 +12,7 @@ use crate::project::{MANIFEST_FILE, ModProject};
 
 const PLACEHOLDER: &str = ".gitkeep";
 const STAGING_DIR: &str = "package";
+const LOOT_DIR: &str = "loot";
 
 /// Replaces `out` with the package: the manifest, the wasm at the manifest's
 /// `wasm` path, and the asset folders.
@@ -77,6 +81,34 @@ pub fn pack(
     }
     write_zip(&staging, &out)?;
     Ok((out, key_id))
+}
+
+/// Writes the data pack with the loot tables of the staged package's block
+/// drops next to `zip`, for a server to load; none when no block drops
+/// anything.
+pub fn loot_zip(project: &ModProject, zip: &Path) -> Result<Option<PathBuf>, CliError> {
+    let package = read_package(ModSource::Folder(project.output_dir().join(STAGING_DIR)))?;
+    let files = loot_pack(&package)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let dir = project.output_dir().join(LOOT_DIR);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    for (path, text) in files {
+        let dest = dir.join(path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, text)?;
+    }
+    let out = zip.with_file_name(format!(
+        "{}-{}-loot.zip",
+        project.manifest.id, project.manifest.version
+    ));
+    write_zip(&dir, &out)?;
+    Ok(Some(out))
 }
 
 fn sign_into(staging: &Path, key: &SecretKey) -> Result<String, CliError> {
@@ -156,6 +188,36 @@ mod tests {
                 .trim(),
             public.to_hex()
         );
+    }
+
+    #[test]
+    fn a_pack_with_drops_gives_a_loot_data_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project(dir.path());
+        let (zip, _) = pack(&project, None, None, false).unwrap();
+        assert_eq!(loot_zip(&project, &zip).unwrap(), None);
+
+        fs::write(
+            dir.path().join("blocks/ore.json"),
+            r#"{"id":"ore","drops":[{"item":"minecraft:diamond","count":[1,2]}]}"#,
+        )
+        .unwrap();
+        pack(&project, None, None, false).unwrap();
+        let loot = loot_zip(&project, &zip).unwrap().unwrap();
+        assert!(loot.ends_with("demo-1.2.3-loot.zip"));
+        let files = pomme_mods::folder_files(&project.output_dir().join(LOOT_DIR)).unwrap();
+        assert_eq!(
+            files,
+            ["data/demo/loot_table/blocks/ore.json", "pack.mcmeta"]
+        );
+
+        fs::write(
+            dir.path().join("blocks/ore.json"),
+            r#"{"id":"ore","drops":[{"item":"gem"}]}"#,
+        )
+        .unwrap();
+        pack(&project, None, None, false).unwrap();
+        assert!(loot_zip(&project, &zip).is_err());
     }
 
     #[test]
