@@ -1,0 +1,98 @@
+# The vault example mod draws a Note button on a vanilla chest and a furnace screen, and a label
+# beside the furnace's fuel slot from the slot geometry the mod is given.
+pomme_only = true
+mods = ["vault"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 2 }
+
+[[step]]
+chat = "/gamemode creative"
+
+[[step]]
+chat = "/tp @s 0.5 -60 0.5 0 0"
+
+[[step]]
+expect = { block = "grass_block", at = [0, -61, 3] }
+timeout_ms = 30000
+
+[[step]]
+chat = "/setblock 0 -60 3 minecraft:chest"
+
+[[step]]
+wait_ticks = 10
+
+[[step]]
+look_at = [0.5, -59.5, 3.5]
+
+[[step]]
+mouse_down = "right"
+
+[[step]]
+wait_ms = 150
+
+[[step]]
+mouse_up = "right"
+
+[[step]]
+expect = { button = "Note" }
+timeout_ms = 15000
+
+[[step]]
+wait_ms = 400
+
+[[step]]
+screenshot = "chest"
+
+[[step]]
+cursor_to_button = "Note"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { mod_file = { mod = "vault", file = "seen.txt", contains = "vanilla clicked" } }
+timeout_ms = 15000
+
+[[step]]
+close_menu = true
+
+[[step]]
+chat = "/setblock 0 -60 3 minecraft:furnace"
+
+[[step]]
+wait_ticks = 10
+
+[[step]]
+mouse_down = "right"
+
+[[step]]
+wait_ms = 150
+
+[[step]]
+mouse_up = "right"
+
+[[step]]
+expect = { menu = "furnace" }
+timeout_ms = 15000
+
+[[step]]
+wait_ms = 400
+
+[[step]]
+screenshot = "furnace"
+
+[[step]]
+close_menu = true
+
+[[step]]
+chat = "/setblock 0 -60 3 minecraft:air"
