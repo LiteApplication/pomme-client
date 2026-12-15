@@ -15,6 +15,7 @@ pub enum Variant {
     Cow,
     Wolf,
     Chicken,
+    ZombieNautilus,
     Frog,
 }
 

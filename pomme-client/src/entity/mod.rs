@@ -1067,6 +1067,7 @@ pub struct LivingEntity {
     pub creaking: creaking::CreakingSim,
     pub ravager: ravager::RavagerSim,
     pub warden: warden::WardenSim,
+    pub breeze: breeze::BreezeSim,
     pub frog: frog::FrogSim,
     pub wither: wither::WitherSim,
     body_control: body_rotation::BodyRotationControl,
@@ -1261,6 +1262,7 @@ fn saved_variant(kind: EntityKind, data: &NbtCompound, registries: &RegistryHold
         | EntityKind::Chicken
         | EntityKind::Cat
         | EntityKind::Wolf
+        | EntityKind::ZombieNautilus
         | EntityKind::Frog => {
             let name = data
                 .string("variant")
@@ -1582,6 +1584,7 @@ impl LivingEntity {
             creaking: creaking::CreakingSim::default(),
             ravager: ravager::RavagerSim::default(),
             warden: warden::WardenSim::default(),
+            breeze: breeze::BreezeSim::default(),
             frog: frog::FrogSim::default(),
             wither: wither::WitherSim::default(),
             body_control: body_rotation::BodyRotationControl::default(),
@@ -3453,7 +3456,10 @@ impl EntityStore {
             if probes_water(&entity.entity_type) {
                 entity.is_in_water = entity.probe_water(chunks, block_state_table);
             }
-            entity.tick_interpolation();
+            entity.tick_interpolation(
+                relative_tick_speed,
+                CollisionWorld::new(chunks, block_state_table),
+            );
             let dx = entity.position.x - entity.prev_position.x;
             let dz = entity.position.z - entity.prev_position.z;
             entity.tick_body_rotation(dx, dz);
@@ -3809,6 +3815,7 @@ fn probes_water(kind: &EntityKind) -> bool {
             | EntityKind::Panda
             | EntityKind::Turtle
             | EntityKind::Axolotl
+            | EntityKind::Tadpole
             | EntityKind::Frog
     ) || is_guardian(*kind)
 }
