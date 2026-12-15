@@ -375,7 +375,12 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     let draw_hud = if manifest.declares(Hook::Hud) {
         quote! { ::pomme_sdk::hud::draw(&frame) }
     } else {
-        quote! { ::std::vec::Vec::new() }
+        quote! {
+            hud::Drawn {
+                elements: ::std::vec::Vec::new(),
+                hide_layers: ::std::vec::Vec::new(),
+            }
+        }
     };
     let item_tooltip = if manifest.declares(Hook::ItemTooltip) {
         quote! { ::pomme_sdk::tooltip::lines(&stack, advanced) }
@@ -584,7 +589,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             }
 
             impl hud::Guest for PommeMod {
-                fn draw_hud(frame: hud::Frame) -> ::std::vec::Vec<hud::Element> {
+                fn draw_hud(frame: hud::Frame) -> hud::Drawn {
                     #draw_hud
                 }
             }

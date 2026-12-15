@@ -17,7 +17,6 @@ const SMALL_ICON: i32 = 7;
 const FOOD_BAR_WIDTH: i32 = 81;
 const FOOD_ICON_STRIDE: i32 = 8;
 const MAX_ICONS: i32 = 10;
-const TEXT_ADVANCE: i32 = 6;
 const BLOCK_HEIGHT: i32 = 9 + 1 + 7 + 3;
 const TEXT_COLOR: u32 = 0xFFAA_AAAA;
 const WHITE: u32 = 0x00FF_FFFF;
@@ -178,7 +177,8 @@ fn health_overlay(context: &mut DrawContext<'_>, player: &LocalPlayer, food: &Fo
     let end = (modified / 2.0).ceil().max(0.0) as usize;
     let fixed = modified.ceil() as i32;
     for (i, &(dx, dy)) in offsets.iter().enumerate().take(end).skip(start) {
-        let rect = [bounds.x + dx, bounds.y + dy, ICON, ICON];
+        let wobble = bounds.icon_offsets.get(i).copied().unwrap_or(0);
+        let rect = [bounds.x + dx, bounds.y + dy + wobble, ICON, ICON];
         let uv = [0.0, 0.0, 1.0, 1.0];
         context.blit_region(
             &heart_sprite(player.hardcore, "container"),
@@ -273,9 +273,7 @@ fn icons(value: f32, per_icon: f32, force_text: bool) -> (i32, Option<String>) {
 }
 
 fn text_width(text: &Option<String>) -> i32 {
-    text.as_ref().map_or(0, |text| {
-        TEXT_ADVANCE * i32::try_from(text.len()).unwrap_or(0)
-    })
+    text.as_deref().map_or(0, pomme_sdk::text::width)
 }
 
 fn food_kind(half: bool) -> &'static str {

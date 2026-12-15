@@ -37,6 +37,8 @@ mod order;
 #[cfg(feature = "host")]
 mod payload;
 #[cfg(feature = "host")]
+mod player_control;
+#[cfg(feature = "host")]
 mod raw_input;
 #[cfg(feature = "host")]
 mod registry;
@@ -52,6 +54,8 @@ mod sound;
 mod state;
 #[cfg(feature = "host")]
 mod storage;
+#[cfg(feature = "host")]
+mod text;
 #[cfg(feature = "host")]
 mod timing;
 mod trusted;
@@ -88,9 +92,9 @@ pub use discovery::{
 };
 #[cfg(feature = "host")]
 pub use draw::{
-    Clip, DrawOp, DrawRect, DrawSprite, DrawText, EffectView, Food, FoodEffect, HudElement,
-    HudFrame, HudLayer, ItemView, LayerBounds, Placement, PlayerView, TooltipBlock, TooltipLine,
-    TooltipSpan,
+    Clip, DrawOp, DrawRect, DrawSprite, DrawText, EffectView, Food, FoodEffect, HudDrawn,
+    HudElement, HudFrame, HudLayer, ItemView, LayerBounds, Placement, PlayerView, TooltipBlock,
+    TooltipLine, TooltipSpan,
 };
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
@@ -125,6 +129,8 @@ pub use payload::{
     MAX_CLIENTBOUND_BYTES, MAX_SERVERBOUND_BYTES, OutgoingPayload, REGISTER_CHANNEL,
     UNREGISTER_CHANNEL, decode_channels, encode_channels,
 };
+#[cfg(feature = "host")]
+pub use player_control::PlayerAction;
 #[cfg(feature = "host")]
 pub use raw_input::{
     CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, KeyEvent, LookDelta,

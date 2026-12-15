@@ -218,6 +218,11 @@ interface hud {
         food-bar,
         air-bar,
         experience-bar,
+        crosshair,
+        boss-bars,
+        effects,
+        scoreboard,
+        vehicle-hearts,
     }
 
     enum placement {
@@ -225,18 +230,26 @@ interface hud {
         after,
     }
 
+    /// `icon-offsets` is the vertical offset of each icon of the layer in gui
+    /// units, as the game drew it this frame: the heart row's jitter at low
+    /// health and its regeneration wave (negative is up). It is empty for a
+    /// layer without icons.
     record layer-bounds {
         layer: layer,
         x: s32,
         y: s32,
         w: s32,
         h: s32,
+        icon-offsets: list<s32>,
     }
 
+    /// `gui-hidden` is true while the player has hidden the gui (F1): the
+    /// game then draws only the elements that say `when-hidden`.
     record frame {
         width: s32,
         height: s32,
         ticks: u64,
+        gui-hidden: bool,
         layers: list<layer-bounds>,
     }
 
@@ -252,10 +265,36 @@ interface hud {
         placement: placement,
         order: s32,
         clip: option<clip>,
+        when-hidden: bool,
         ops: list<op>,
     }
 
-    draw-hud: func(frame: frame) -> list<element>;
+    /// `hide-layers` are the vanilla layers the game does not draw this
+    /// frame, so a mod that draws its own in their place replaces them.
+    record drawn {
+        elements: list<element>,
+        hide-layers: list<layer>,
+    }
+
+    draw-hud: func(frame: frame) -> drawn;
+}
+
+interface text {
+    /// The width of `text` in gui units as the game's font draws it. A string
+    /// the game has not measured yet is estimated for the call and measured
+    /// before the frame is drawn, so the next call is exact.
+    width: func(text: string) -> s32;
+}
+
+interface player-control {
+    /// Each call answers whether the game took the request: the mod needs the
+    /// `local_player` hook and a call is limited in how many it may make.
+    /// Selects hotbar slot 0 to 8.
+    select-slot: func(slot: u8) -> bool;
+    /// Sends a chat message as the player.
+    say: func(text: string) -> bool;
+    /// Sends a command, without its slash, as the player.
+    command: func(command: string) -> bool;
 }
 
 interface tooltip {
@@ -796,6 +835,8 @@ world mod-world {
     import keybinds;
     import settings;
     import player;
+    import player-control;
+    import text;
     import network;
     import audio-playback;
     import audio-capture;

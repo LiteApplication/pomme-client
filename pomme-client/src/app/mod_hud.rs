@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 
 use image::RgbaImage;
 use pomme_item::components::{Consumable, ConsumeEffect, Food};
@@ -23,6 +24,7 @@ use crate::ui::text::TextSpan;
 const DEFAULT_NAMESPACE: &str = "minecraft";
 const OPAQUE: u32 = 0xFF00_0000;
 const WHITE: [f32; 4] = [1.0; 4];
+const MAX_MEASURE_PASSES: usize = 2;
 const NEUTRAL_EFFECTS: [&str; 4] = ["glowing", "bad_omen", "trial_omen", "raid_omen"];
 
 /// The images mods draw, loaded once each from a mod package or the game's
@@ -32,9 +34,21 @@ pub struct ModSprites {
     ids: HashMap<String, Option<u32>>,
     next_id: u32,
     pending: Vec<(u32, RgbaImage)>,
+    preloaded: bool,
 }
 
 impl ModSprites {
+    /// Loads every image the mods package for the gui in one batch, so the
+    /// sprite atlas is rebuilt once, not at the first frame each is drawn.
+    pub(crate) fn preload(&mut self, mods: &ModHost, resources: &dyn ResourceManager) {
+        if std::mem::replace(&mut self.preloaded, true) {
+            return;
+        }
+        for texture in mods.gui_texture_names() {
+            self.resolve(&texture, mods, resources);
+        }
+    }
+
     pub(crate) fn resolve(
         &mut self,
         texture: &str,
@@ -63,6 +77,7 @@ impl ModSprites {
     pub fn forget_mod(&mut self, mod_id: &str) {
         let prefix = format!("{mod_id}:");
         self.ids.retain(|texture, _| !texture.starts_with(&prefix));
+        self.preloaded = false;
     }
 
     pub fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
@@ -101,11 +116,13 @@ pub fn hud_frame(
     screen_h: f32,
     gs: f32,
     ticks: u64,
+    gui_hidden: bool,
 ) -> HudFrame {
     HudFrame {
         width: common::gui_size(screen_w, gs) as i32,
         height: common::gui_size(screen_h, gs) as i32,
         ticks,
+        gui_hidden,
         layers: layout
             .layers
             .iter()
@@ -115,6 +132,7 @@ pub fn hud_frame(
                 y: gui(span.bounds[1], gs),
                 w: gui(span.bounds[2], gs),
                 h: gui(span.bounds[3], gs),
+                icon_offsets: span.icon_offsets.clone(),
             })
             .collect(),
     }
@@ -223,9 +241,24 @@ pub struct Attached {
     elements: Vec<MenuElement>,
 }
 
+/// What the mods drew while the gui is hidden: no layer is drawn, so the
+/// elements go on top as they come.
+pub fn flatten_hud(attached: Vec<Attached>) -> Vec<MenuElement> {
+    attached
+        .into_iter()
+        .flat_map(|attached| attached.elements)
+        .collect()
+}
+
 /// Inserts what the mods drew into `elements`, before or after the layer
-/// each is attached to. A layer the frame did not draw takes none.
-pub fn splice_hud(elements: &mut Vec<MenuElement>, layout: &HudLayout, attached: Vec<Attached>) {
+/// each is attached to, and takes out the layers in `hidden`. A layer the
+/// frame did not draw takes none.
+pub fn splice_hud(
+    elements: &mut Vec<MenuElement>,
+    layout: &HudLayout,
+    attached: Vec<Attached>,
+    hidden: &[HudLayer],
+) {
     let mut inserts: Vec<(usize, Vec<MenuElement>)> = attached
         .into_iter()
         .filter_map(|attached| {
@@ -240,7 +273,13 @@ pub fn splice_hud(elements: &mut Vec<MenuElement>, layout: &HudLayout, attached:
             Some((index, attached.elements))
         })
         .collect();
-    if inserts.is_empty() {
+    let removed: Vec<Range<usize>> = layout
+        .layers
+        .iter()
+        .filter(|span| hidden.contains(&span.layer))
+        .map(|span| span.start..span.end)
+        .collect();
+    if inserts.is_empty() && removed.is_empty() {
         return;
     }
     inserts.sort_by_key(|(index, _)| *index);
@@ -250,7 +289,9 @@ pub fn splice_hud(elements: &mut Vec<MenuElement>, layout: &HudLayout, attached:
         while let Some((_, batch)) = inserts.next_if(|(index, _)| *index <= i) {
             elements.extend(batch);
         }
-        elements.push(element);
+        if !removed.iter().any(|range| range.contains(&i)) {
+            elements.push(element);
+        }
     }
     for (_, batch) in inserts {
         elements.extend(batch);
@@ -326,11 +367,51 @@ fn tooltip_line(
     }
 }
 
+/// Calls `draw` and, while mods asked the width of text the font has not
+/// measured, measures it and calls again, so what is drawn holds exact widths.
+pub fn with_text_widths<T>(
+    mods: &mut ModHost,
+    measure: &dyn Fn(&str) -> f32,
+    mut draw: impl FnMut(&mut ModHost) -> T,
+) -> T {
+    let mut drawn = draw(mods);
+    for _ in 0..MAX_MEASURE_PASSES {
+        let wanted = mods.unmeasured_text();
+        if wanted.is_empty() {
+            break;
+        }
+        mods.set_text_widths(wanted.into_iter().map(|text| {
+            let width = measure(&text).round() as i32;
+            (text, width)
+        }));
+        drawn = draw(mods);
+    }
+    drawn
+}
+
+/// What the `draw_hud` mods drew for `frame`, as elements, and the vanilla
+/// layers they replace.
+pub fn draw_mods(
+    mods: &mut ModHost,
+    sprites: &mut ModSprites,
+    resources: &dyn ResourceManager,
+    measure: &dyn Fn(&str) -> f32,
+    frame: &HudFrame,
+    gs: f32,
+) -> (Vec<Attached>, Vec<HudLayer>) {
+    let drawn = with_text_widths(mods, measure, |mods| mods.draw_hud(frame));
+    (
+        convert_hud(drawn.elements, gs, sprites, mods, resources),
+        drawn.hide_layers,
+    )
+}
+
 /// Appends what the `item_tooltip` mods add to every item tooltip drawn this
 /// frame.
 pub fn add_item_tooltips(
     elements: &mut [MenuElement],
     advanced: bool,
+    measure: &dyn Fn(&str) -> f32,
     mods: &mut ModHost,
     sprites: &mut ModSprites,
     resources: &dyn ResourceManager,
@@ -344,7 +425,8 @@ pub fn add_item_tooltips(
         else {
             continue;
         };
-        let added = mods.item_tooltip(&data_view(subject), advanced);
+        let view = data_view(subject);
+        let added = with_text_widths(mods, measure, |mods| mods.item_tooltip(&view, advanced));
         lines.extend(
             added
                 .iter()
@@ -485,12 +567,14 @@ mod tests {
                     start: 0,
                     end: 2,
                     bounds: [0.0; 4],
+                    icon_offsets: Vec::new(),
                 },
                 LayerSpan {
                     layer: HudLayer::FoodBar,
                     start: 2,
                     end: 4,
                     bounds: [0.0; 4],
+                    icon_offsets: Vec::new(),
                 },
             ],
         }
@@ -568,8 +652,10 @@ mod tests {
     fn frames_report_the_layers_in_gui_units() {
         let mut layout = layout();
         layout.layers[1].bounds = [200.0, 100.0, 162.0, 18.0];
-        let frame = hud_frame(&layout, 640.0, 480.0, 2.0, 7);
+        layout.layers[1].icon_offsets = vec![0, -2];
+        let frame = hud_frame(&layout, 640.0, 480.0, 2.0, 7, true);
         assert_eq!((frame.width, frame.height, frame.ticks), (320, 240, 7));
+        assert!(frame.gui_hidden);
         assert_eq!(
             frame.layers[1],
             LayerBounds {
@@ -578,6 +664,7 @@ mod tests {
                 y: 50,
                 w: 81,
                 h: 9,
+                icon_offsets: vec![0, -2],
             }
         );
     }
@@ -591,7 +678,27 @@ mod tests {
             attached(HudLayer::FoodBar, Placement::After, 20.0),
             attached(HudLayer::AirBar, Placement::After, 99.0),
         ];
-        splice_hud(&mut elements, &layout(), drawn);
+        splice_hud(&mut elements, &layout(), drawn, &[]);
         assert_eq!(xs(&elements), [0.0, 1.0, 10.0, 11.0, 2.0, 3.0, 20.0]);
+    }
+
+    #[test]
+    fn a_hidden_layer_is_replaced_by_what_is_attached_to_it() {
+        let mut elements: Vec<MenuElement> = (0..4).map(|i| rect(i as f32)).collect();
+        let drawn = vec![attached(HudLayer::FoodBar, Placement::After, 20.0)];
+        splice_hud(&mut elements, &layout(), drawn, &[HudLayer::FoodBar]);
+        assert_eq!(xs(&elements), [0.0, 1.0, 20.0]);
+        let mut elements: Vec<MenuElement> = (0..4).map(|i| rect(i as f32)).collect();
+        splice_hud(&mut elements, &layout(), Vec::new(), &[HudLayer::Hotbar]);
+        assert_eq!(xs(&elements), [2.0, 3.0]);
+    }
+
+    #[test]
+    fn with_the_gui_hidden_elements_keep_their_order_without_layers() {
+        let drawn = vec![
+            attached(HudLayer::FoodBar, Placement::After, 1.0),
+            attached(HudLayer::Hotbar, Placement::Before, 2.0),
+        ];
+        assert_eq!(xs(&flatten_hud(drawn)), [1.0, 2.0]);
     }
 }

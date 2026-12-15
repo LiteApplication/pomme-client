@@ -1512,6 +1512,7 @@ impl AppCore {
         &mut ModSprites,
         &dyn crate::resources::ResourceManager,
     ) {
+        self.mod_sprites.preload(&self.mods, &self.resources);
         (&mut self.mods, &mut self.mod_sprites, &self.resources)
     }
 
@@ -2683,6 +2684,7 @@ impl AppCore {
         prepared: crate::renderer::PreparedResources,
     ) {
         renderer.reload_assets(self.font_sources(), prepared);
+        self.mods.forget_text_widths();
         // A pack swap changes what the sprites look like, so they reload.
         self.inline_objects
             .retain(|_, entry| matches!(entry.content, InlineObjectContent::Head { .. }));
@@ -2696,6 +2698,7 @@ impl AppCore {
     pub fn apply_font_options(&mut self, renderer: &mut Renderer) {
         if std::mem::take(&mut self.menu.reload_fonts) {
             renderer.reload_fonts(self.font_sources());
+            self.mods.forget_text_widths();
         }
     }
 

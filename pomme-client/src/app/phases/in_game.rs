@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
-use pomme_mods::{Hook, Lifecycle};
+use pomme_mods::{Hook, Lifecycle, PlayerAction};
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use uuid::Uuid;
@@ -3662,6 +3662,19 @@ fn run_ticks(
     ));
 }
 
+/// Runs what mods asked the local player to do, as the player's own input.
+fn apply_player_actions(core: &mut AppCore, connection: &ConnectionHandle, game: &mut GameState) {
+    for action in core.mods.take_player_actions() {
+        match action {
+            PlayerAction::SelectSlot(slot) => core.input.set_selected_slot(slot),
+            PlayerAction::Say(text) => core.send_chat_message(game, connection, text),
+            PlayerAction::Command(command) => {
+                core.send_chat_message(game, connection, format!("/{command}"));
+            }
+        }
+    }
+}
+
 pub fn update_game(
     core: &mut AppCore,
     dt: f32,
@@ -3678,6 +3691,7 @@ pub fn update_game(
     game.sync_dynamic_blocks();
     mod_host::sync_keys(&mut core.input, &mut core.mods);
     mod_chat::show_feedback(&mut core.mods, &mut game.chat);
+    apply_player_actions(core, connection, game);
     mod_chat::sync_commands(&core.mods, &mut game.chat);
     let screen_requests = core.mods.take_screen_requests();
     if mod_screens::apply_requests(game, screen_requests) {
@@ -4316,15 +4330,21 @@ pub fn update_game(
             &|t, s| gfx.renderer.menu_text_width(t, s),
         );
         if core.mods.wants(Hook::Hud) {
-            let frame = mod_hud::hud_frame(&layout, sw, sh, gs, game.tick_count);
+            let frame = mod_hud::hud_frame(&layout, sw, sh, gs, game.tick_count, false);
             let (mods, sprites, resources) = core.mod_draw();
-            let drawn = mods.draw_hud(&frame);
-            let attached = mod_hud::convert_hud(drawn, gs, sprites, mods, resources);
+            let (attached, hidden) = mod_hud::draw_mods(
+                mods,
+                sprites,
+                resources,
+                &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+                &frame,
+                gs,
+            );
             let new_sprites = sprites.take_pending();
             if !new_sprites.is_empty() {
                 gfx.renderer.add_mod_sprites(resources, new_sprites);
             }
-            mod_hud::splice_hud(&mut elements, &layout, attached);
+            mod_hud::splice_hud(&mut elements, &layout, attached, &hidden);
         }
         if core.input.touch().seen() && game.world_has_pointer() {
             let layout = core.input.touch_layout(sw, sh, gs);
@@ -4341,6 +4361,31 @@ pub fn update_game(
                 &labels,
             );
         }
+    }
+
+    if !benchmark_running && game.hide_gui && core.mods.wants(Hook::Hud) {
+        let frame = mod_hud::hud_frame(
+            &hud::HudLayout::default(),
+            sw,
+            sh,
+            gs,
+            game.tick_count,
+            true,
+        );
+        let (mods, sprites, resources) = core.mod_draw();
+        let (attached, _) = mod_hud::draw_mods(
+            mods,
+            sprites,
+            resources,
+            &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+            &frame,
+            gs,
+        );
+        let new_sprites = sprites.take_pending();
+        if !new_sprites.is_empty() {
+            gfx.renderer.add_mod_sprites(resources, new_sprites);
+        }
+        elements.extend(mod_hud::flatten_hud(attached));
     }
 
     // Vanilla Hud.extractSleepOverlay sits outside the isHidden gate: above
@@ -6521,7 +6566,14 @@ pub fn update_game(
     if core.mods.wants(Hook::ItemTooltip) {
         let advanced = core.menu.advanced_item_tooltips;
         let (mods, sprites, resources) = core.mod_draw();
-        mod_hud::add_item_tooltips(&mut elements, advanced, mods, sprites, resources);
+        mod_hud::add_item_tooltips(
+            &mut elements,
+            advanced,
+            &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+            mods,
+            sprites,
+            resources,
+        );
         let new_sprites = sprites.take_pending();
         if !new_sprites.is_empty() {
             gfx.renderer.add_mod_sprites(resources, new_sprites);
