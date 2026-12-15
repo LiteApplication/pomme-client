@@ -16,8 +16,7 @@ use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::block_entity_model::SkullKind;
 use crate::ui::common::HeadProfile;
 use crate::world::block::{BlockStateData, PropMap};
-use crate::world::conduit::ConduitState;
-use crate::world::spawner::Spawner;
+use crate::world::spawner::{Spawner, TrialSpawner, TrialSpawnerState};
 
 #[derive(Clone)]
 pub struct StoredBlockEntity {
@@ -31,6 +30,8 @@ pub struct StoredBlockEntity {
     pub gateway: Option<GatewayBeam>,
     /// A mob spawner's spin and delay.
     pub spawner: Option<Spawner>,
+    /// A trial spawner's display mob and spin.
+    pub trial_spawner: Option<TrialSpawner>,
     /// A decorated pot's last wobble.
     pub pot_wobble: Option<PotWobble>,
     /// A vault's display item and its spin.
@@ -59,6 +60,8 @@ impl StoredBlockEntity {
             .then(|| Box::new(SignTexts::from_nbt(&nbt)));
         let gateway = (kind == BlockEntityKind::EndGateway).then(|| GatewayBeam::from_nbt(&nbt));
         let spawner = (kind == BlockEntityKind::MobSpawner).then(|| Spawner::from_nbt(&nbt));
+        let trial_spawner =
+            (kind == BlockEntityKind::TrialSpawner).then(|| TrialSpawner::from_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
         let conduit = (kind == BlockEntityKind::Conduit).then(|| ConduitState::from_nbt(&nbt));
@@ -72,6 +75,7 @@ impl StoredBlockEntity {
             sign,
             gateway,
             spawner,
+            trial_spawner,
             pot_wobble: None,
             vault,
             conduit,
@@ -82,9 +86,9 @@ impl StoredBlockEntity {
     }
 
     /// `BlockEntity.loadWithComponents` on the entity already at its
-    /// position: a gateway keeps its cooldown, a spawner and a vault their
-    /// spin, a pot its wobble and a skull its animation, which their data
-    /// doesn't carry.
+    /// position: a gateway keeps its cooldown, a spawner, a trial spawner
+    /// and a vault their spin and a pot its wobble, which their data doesn't
+    /// carry.
     pub fn load_over(mut self, old: Option<&Self>) -> Self {
         if let (Some(gateway), Some(old)) = (&mut self.gateway, old.and_then(|old| old.gateway)) {
             gateway.teleport_cooldown = old.teleport_cooldown;
@@ -93,6 +97,12 @@ impl StoredBlockEntity {
             (&mut self.spawner, old.and_then(|old| old.spawner.as_ref()))
         {
             spawner.keep_spin(old);
+        }
+        if let (Some(trial), Some(old)) = (
+            &mut self.trial_spawner,
+            old.and_then(|old| old.trial_spawner.as_ref()),
+        ) {
+            trial.keep_from(old);
         }
         self.pot_wobble = old.and_then(|old| old.pot_wobble);
         if let (Some(vault), Some(old)) = (&mut self.vault, old.and_then(|old| old.vault.as_ref()))
@@ -435,6 +445,32 @@ impl BlockEntities {
             }
             if let Some(vault) = &mut entity.vault {
                 vault.tick();
+            }
+        }
+    }
+
+    pub fn trial_spawner_positions(&self) -> Vec<BlockPos> {
+        self.columns
+            .values()
+            .flat_map(HashMap::iter)
+            .filter(|(_, entity)| entity.trial_spawner.is_some())
+            .map(|(pos, _)| *pos)
+            .collect()
+    }
+
+    /// `Level.tickBlockEntities` for the trial spawners: each one's
+    /// `tickClient` in the state its block is in.
+    pub fn tick_trial_spawners(
+        &mut self,
+        states: &[(BlockPos, TrialSpawnerState)],
+        game_time: i64,
+    ) {
+        for (pos, state) in states {
+            if let Some(trial) = self
+                .get_mut(pos)
+                .and_then(|entity| entity.trial_spawner.as_mut())
+            {
+                trial.tick(*state, game_time);
             }
         }
     }
