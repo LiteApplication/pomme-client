@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "gems",
+  "version": "1.0.0",
+  "name": "Gems",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "interaction",
+    "item_tooltip"
+  ]
+}

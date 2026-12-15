@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "counter",
+  "version": "1.0.0",
+  "name": "Counter",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "workers": ["crunch"],
+  "state": [
+    { "name": "totals", "persist": true, "layout": [["ticks", "u64"], ["sum", "u64"], ["label", "bytes"]] }
+  ]
+}

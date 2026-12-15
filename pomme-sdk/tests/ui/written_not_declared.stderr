@@ -1,0 +1,17 @@
+error[E0277]: #[hook(filter_input)] is used but pomme.mod.json does not declare the hook
+ --> tests/ui/written_not_declared.rs:8:1
+  |
+8 | #[hook(filter_input)]
+  | ^^^^^^^^^^^^^^^^^^^^^ add "filter_input" to "hooks" in pomme.mod.json
+  |
+help: the trait `DeclaresFilterInput` is not implemented for `PommeMod`
+ --> tests/ui/written_not_declared.rs:3:1
+  |
+3 | mod_main!("written_not_declared.json");
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `_::{closure#0}::declared`
+ --> tests/ui/written_not_declared.rs:8:1
+  |
+8 | #[hook(filter_input)]
+  | ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `declared`
+  = note: this error originates in the attribute macro `hook` (in Nightly builds, run with -Z macro-backtrace for more info)

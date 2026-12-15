@@ -1,9 +1,11 @@
 use glam::Vec3;
+use pomme_mods::{EntityModelDef, ModelAnimation, ModelAxis, ModelMotion};
 
 use super::entity_model::{
     BakedEntityModel, EntityPart, FACE_ALL, FACE_NEG_X, FACE_POS_X, ModelConvention, ModelCube,
     PartAnim, bake_model, bake_model_y_up, generate_cube_vertices,
 };
+use crate::physics::movement::DEG_TO_RAD;
 use crate::resources::{ResourceId, resource_id};
 
 /// Shulker box, closed state. Matches vanilla `ShulkerModel`: a 16x12x16 lid
@@ -699,6 +701,87 @@ pub fn bake_skull_model(kind: SkullKind) -> BakedEntityModel {
     model
 }
 
+/// A part of a mod's model posed by its block's cached values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModPartPose {
+    pub part: String,
+    /// Added to the part's rest rotation, in radians.
+    pub rotation: Vec3,
+    /// Added to the part's pivot, in pixels.
+    pub translation: Vec3,
+}
+
+/// The model of a mod's entity model file: a part each, at its pivot and rest
+/// rotation, in the block's literal y-up space.
+pub fn bake_mod_model(def: &EntityModelDef) -> BakedEntityModel {
+    let [width, height] = def.texture_size;
+    let mut vertices = Vec::new();
+    let mut part_ranges = Vec::new();
+    let mut parts = Vec::new();
+    for part in &def.parts {
+        let start = vertices.len() as u32;
+        for cube in &part.cubes {
+            let cube = ModelCube {
+                origin: cube.origin.into(),
+                size: cube.size.into(),
+                tex_offset: (cube.uv[0], cube.uv[1]),
+                deformation: 0.0,
+                mirror: cube.mirror,
+            };
+            generate_cube_vertices(&cube, width, height, FACE_ALL, false, &mut vertices);
+        }
+        part_ranges.push((start, vertices.len() as u32 - start));
+        parts.push(EntityPart {
+            name: part.name.clone(),
+            offset: part.pivot.into(),
+            default_rotation: Vec3::from(part.rotation) * DEG_TO_RAD,
+            cubes: Vec::new(),
+            parent: None,
+        });
+    }
+    BakedEntityModel::new(parts, vertices, part_ranges).with_convention(ModelConvention::BlockYUp)
+}
+
+/// How the animations of a block's model pose its parts for a position's
+/// cached values (`indices`, one per field) `seconds` into the world.
+pub fn mod_part_poses(
+    animations: &[ModelAnimation],
+    indices: &[u32],
+    seconds: f64,
+) -> Vec<ModPartPose> {
+    let mut poses: Vec<ModPartPose> = Vec::new();
+    for animation in animations {
+        let value = indices.get(animation.field_index).copied().unwrap_or(0) as f32;
+        let amount = animation.per_value * value;
+        let mut push = |rotation: f32, translation: f32| {
+            let along = |amount: f32| match animation.axis {
+                ModelAxis::X => Vec3::new(amount, 0.0, 0.0),
+                ModelAxis::Y => Vec3::new(0.0, amount, 0.0),
+                ModelAxis::Z => Vec3::new(0.0, 0.0, amount),
+            };
+            let slot = match poses.iter().position(|pose| pose.part == animation.part) {
+                Some(slot) => slot,
+                None => {
+                    poses.push(ModPartPose {
+                        part: animation.part.clone(),
+                        rotation: Vec3::ZERO,
+                        translation: Vec3::ZERO,
+                    });
+                    poses.len() - 1
+                }
+            };
+            poses[slot].rotation += along(rotation * DEG_TO_RAD);
+            poses[slot].translation += along(translation);
+        };
+        match animation.motion {
+            ModelMotion::Angle => push(amount, 0.0),
+            ModelMotion::Spin => push((f64::from(amount) * seconds % 360.0) as f32, 0.0),
+            ModelMotion::Offset => push(0.0, amount),
+        }
+    }
+    poses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +821,55 @@ mod tests {
             assert!(model.part_ranges[0].1 > 0);
         }
         assert_eq!(shell.part_ranges[0].1, wind.part_ranges[0].1);
+    }
+
+    fn gear() -> EntityModelDef {
+        EntityModelDef::parse(
+            r#"{"texture":"textures/entity/gear.png","texture_size":[64,64],"parts":[
+            {"name":"base","cubes":[{"origin":[2,0,2],"size":[12,2,12],"uv":[0,0]}]},
+            {"name":"gear","pivot":[8,8,8],"rotation":[0,90,0],
+             "cubes":[{"origin":[-4,-4,-1],"size":[8,8,2],"uv":[0,14]}]}]}"#,
+        )
+        .unwrap()
+    }
+
+    fn animation(motion: ModelMotion, axis: ModelAxis, per_value: f32) -> ModelAnimation {
+        ModelAnimation {
+            part: "gear".into(),
+            motion,
+            axis,
+            field: "speed".into(),
+            field_index: 1,
+            per_value,
+        }
+    }
+
+    #[test]
+    fn a_mod_model_is_a_part_per_declared_part() {
+        let model = bake_mod_model(&gear());
+        let names: Vec<_> = model.parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["base", "gear"]);
+        assert_eq!(model.part_ranges, [(0, 36), (36, 36)]);
+        assert_eq!(model.parts[1].offset, Vec3::splat(8.0));
+        assert!((model.parts[1].default_rotation.y - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(model.convention == ModelConvention::BlockYUp);
+    }
+
+    #[test]
+    fn cached_values_pose_the_parts_of_a_mod_model() {
+        let animations = [
+            animation(ModelMotion::Angle, ModelAxis::X, 10.0),
+            animation(ModelMotion::Spin, ModelAxis::Y, 90.0),
+            animation(ModelMotion::Offset, ModelAxis::Z, 2.0),
+        ];
+        let poses = mod_part_poses(&animations, &[1, 3], 2.0);
+        assert_eq!(poses.len(), 1);
+        let pose = &poses[0];
+        assert!((pose.rotation.x - 30.0 * DEG_TO_RAD).abs() < 1e-6);
+        // 90 degrees per second per step, three steps, two seconds, wrapped.
+        assert!((pose.rotation.y - 180.0 * DEG_TO_RAD).abs() < 1e-5);
+        assert_eq!(pose.translation, Vec3::new(0.0, 0.0, 6.0));
+        let still = mod_part_poses(&animations, &[0, 0], 5.0);
+        assert_eq!(still[0].rotation, Vec3::ZERO);
     }
 }

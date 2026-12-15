@@ -184,7 +184,7 @@ impl CollisionWorld<'_> {
             self.block_state_table,
             region,
             ctx,
-            |x, y, z| reader.get_block_state(x, y, z),
+            |x, y, z| reader.get_shape_state(self.block_state_table, x, y, z),
             |state, pos, boxes| self.special_boxes(state, pos, boxes),
             visit,
         );

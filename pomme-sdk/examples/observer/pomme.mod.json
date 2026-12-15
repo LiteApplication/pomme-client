@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "observer",
+  "version": "1.0.0",
+  "name": "Observer",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "raw_input",
+    "interaction",
+    "chat",
+    "sound"
+  ],
+  "settings": [
+    {
+      "id": "answer",
+      "type": "enum",
+      "label": "Answer to every event",
+      "category": "Observer",
+      "default": "pass",
+      "values": ["pass", "success", "consume", "fail"]
+    }
+  ]
+}

@@ -52,6 +52,35 @@ pub struct StoredBlockEntity {
     pub eruption_tick: Option<i64>,
 }
 
+/// An NBT compound as JSON: numbers keep their value, arrays become arrays.
+pub(crate) fn compound_json(compound: &NbtCompound) -> serde_json::Value {
+    serde_json::Value::Object(
+        compound
+            .iter()
+            .map(|(key, tag)| (key.to_string_lossy().into_owned(), tag_json(tag)))
+            .collect(),
+    )
+}
+
+fn tag_json(tag: &NbtTag) -> serde_json::Value {
+    use serde_json::Value;
+    let float = |value: f64| serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number);
+    match tag {
+        NbtTag::Byte(value) => Value::from(*value),
+        NbtTag::Short(value) => Value::from(*value),
+        NbtTag::Int(value) => Value::from(*value),
+        NbtTag::Long(value) => Value::from(*value),
+        NbtTag::Float(value) => float(f64::from(*value)),
+        NbtTag::Double(value) => float(*value),
+        NbtTag::ByteArray(values) => values.iter().map(|&b| Value::from(b as i8)).collect(),
+        NbtTag::String(value) => Value::String(value.to_string_lossy().into_owned()),
+        NbtTag::List(list) => list.as_nbt_tags().iter().map(tag_json).collect(),
+        NbtTag::Compound(compound) => compound_json(compound),
+        NbtTag::IntArray(values) => values.iter().copied().map(Value::from).collect(),
+        NbtTag::LongArray(values) => values.iter().copied().map(Value::from).collect(),
+    }
+}
+
 impl StoredBlockEntity {
     /// An entry made without the connection's registries, like the ones
     /// synthesized from a placed block.

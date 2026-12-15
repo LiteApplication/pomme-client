@@ -5,12 +5,16 @@
 use std::collections::HashMap;
 
 use pomme_block::BlockState;
+use pomme_mods::BlockCache;
 
+use super::dynamic_blocks::{DynamicStates, EntityModelBlock, SoundOverrides};
+use super::render_assets::StateRender;
 use super::{
     BEDROCK_LIGHT, BLOCK_DATA, BLOCK_TABLES, BlockStateData, FIRST_STATES, Fluid, FluidKind,
     NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
-    block_data_slot, build_table,
+    block_data_slot, build_table, find_sibling,
 };
+use crate::app::mod_host::namespaced;
 
 /// A cheap, immutable handle to one cached version-selected state-ID table.
 /// Aliases share data; unsupported protocols use the native table.
@@ -18,6 +22,7 @@ use super::{
 pub(crate) struct BlockStateTable {
     slot: usize,
     table: &'static [BlockStateData],
+    dynamic: Option<&'static DynamicStates>,
 }
 
 impl BlockStateTable {
@@ -26,7 +31,63 @@ impl BlockStateTable {
     pub(crate) fn for_protocol(protocol: i32) -> Self {
         let slot = block_data_slot(protocol).unwrap_or(NATIVE_SLOT);
         let table = BLOCK_TABLES[slot].get_or_init(|| build_table(&BLOCK_DATA[slot]));
-        Self { slot, table }
+        Self {
+            slot,
+            table,
+            dynamic: None,
+        }
+    }
+
+    pub(super) fn with_dynamic(self, dynamic: &'static DynamicStates) -> Self {
+        Self {
+            dynamic: Some(dynamic),
+            ..self
+        }
+    }
+
+    pub(super) fn dynamic_entry(self, state: BlockState) -> Option<usize> {
+        self.dynamic?.entry(state)
+    }
+
+    pub(super) fn dynamic_render(self, state: BlockState) -> Option<&'static StateRender> {
+        self.dynamic?.render(state)
+    }
+
+    /// The state that draws `state` with the cache combination `combination`.
+    pub(crate) fn cache_variant(self, state: BlockState, combination: u32) -> BlockState {
+        self.dynamic
+            .map_or(state, |dynamic| dynamic.variant(state, combination))
+    }
+
+    pub(crate) fn has_cache(self) -> bool {
+        self.dynamic.is_some_and(DynamicStates::any_cache)
+    }
+
+    /// Whether `state` is one a mod block holds, past the table's own states.
+    pub(crate) fn is_dynamic(self, state: BlockState) -> bool {
+        u32::from(state) as usize >= self.table.len()
+            && self
+                .dynamic
+                .is_some_and(|dynamic| dynamic.data(state).is_some())
+    }
+
+    /// The cache declaration of a dynamic block's state, and the block's
+    /// registry entry.
+    pub(crate) fn block_cache(self, state: BlockState) -> Option<(&'static BlockCache, usize)> {
+        self.dynamic?.cache_of(state)
+    }
+
+    /// The animated model of a dynamic block's state.
+    pub(crate) fn entity_model(self, state: BlockState) -> Option<EntityModelBlock> {
+        self.dynamic?.entity_model(state)
+    }
+
+    pub(super) fn dynamic_sound_overrides(self, name: &str) -> Option<&'static SoundOverrides> {
+        self.dynamic?.sound_overrides(name)
+    }
+
+    pub(super) fn dynamic_sound_source(self, name: &str) -> Option<&'static str> {
+        self.dynamic?.sound_source(name)
     }
 
     #[cfg(test)]
@@ -45,11 +106,8 @@ impl BlockStateTable {
 
     /// Validates a wire-side state id in this selected table.
     pub(crate) fn try_state(self, id: u32) -> Option<BlockState> {
-        if (id as usize) < self.table.len() {
-            BlockState::try_from(id).ok()
-        } else {
-            None
-        }
+        let state = BlockState::try_from(id).ok()?;
+        ((id as usize) < self.table.len() || self.dynamic?.data(state).is_some()).then_some(state)
     }
 
     pub(crate) fn registry_name(self, registry_id: u32) -> Option<&'static str> {
@@ -64,13 +122,25 @@ impl BlockStateTable {
             }
             first
         });
-        map.get(name).copied()
+        map.get(name)
+            .copied()
+            .or_else(|| self.dynamic?.first_state_of(name))
     }
 
     /// How many block states the table holds (vanilla
     /// `Block.BLOCK_STATE_REGISTRY.size()`).
     pub(crate) fn state_count(self) -> usize {
         self.table.len()
+    }
+
+    /// How many states each vanilla block has, in registry order, for the
+    /// loaders' registry sync (a block's first state is the number of states
+    /// before it).
+    pub(crate) fn vanilla_state_counts(self) -> Vec<(String, u32)> {
+        self.table
+            .chunk_by(|a, b| a.id == b.id)
+            .map(|states| (namespaced(states[0].id), states.len() as u32))
+            .collect()
     }
 
     /// Vanilla `setValue`: `state` with property `key` set to `value`, searched
@@ -84,7 +154,9 @@ impl BlockStateTable {
     ) -> Option<BlockState> {
         let table = self.table;
         let id = u32::from(state) as usize;
-        let data = table.get(id)?;
+        let Some(data) = table.get(id) else {
+            return self.dynamic?.with_property(state, key, value);
+        };
         let current = data.properties.get(key)?;
         if current == value {
             return Some(state);
@@ -99,16 +171,7 @@ impl BlockStateTable {
             .iter()
             .position(|d| !same_block(d))
             .map_or(table.len(), |i| id + i);
-        let wanted = |k: &str, v: &str| {
-            if k == key {
-                v == value
-            } else {
-                data.properties.get(k) == Some(v)
-            }
-        };
-        (start..end)
-            .find(|&i| table[i].properties.entries().all(|(k, v)| wanted(k, v)))
-            .map(state_at)
+        find_sibling(&table[start..end], data, key, value).map(|i| state_at(start + i))
     }
 
     /// The first state of block `name` with the given property values set.
@@ -196,6 +259,7 @@ impl BlockStateTable {
         });
         self.table
             .get(u32::from(state) as usize)
+            .or_else(|| self.dynamic?.data_or_variant(state))
             .unwrap_or(&UNKNOWN)
     }
 }

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "freecam",
+  "version": "1.0.0",
+  "name": "Freecam",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["build_view", "filter_input"],
+  "keybinds": [
+    { "id": "toggle", "name": "Toggle freecam", "default": "F6", "category": "Freecam" }
+  ],
+  "settings": [
+    {
+      "id": "speed",
+      "type": "float",
+      "label": "Speed",
+      "category": "Freecam",
+      "default": 0.5,
+      "min": 0.05,
+      "max": 10
+    }
+  ]
+}

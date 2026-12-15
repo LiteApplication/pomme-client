@@ -15,6 +15,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, gesture_result, push_backdrop,
     push_cursor_stack,
 };
+use super::container_geometry::TitlePlace;
 use super::menu::helpers::{focus_cursor, step_ring};
 use crate::player::inventory::item_resource_name;
 use crate::player::menu_click::ContainerKind;
@@ -83,7 +84,7 @@ pub struct MerchantState {
 /// list replaced, which the container keeps until it next looks for one.
 enum ActiveOffer {
     Listed(usize),
-    Detached(Offer),
+    Detached(Box<Offer>),
 }
 
 impl MerchantState {
@@ -97,7 +98,7 @@ impl MerchantState {
         can_restock: bool,
     ) {
         if let Some(ActiveOffer::Listed(index)) = self.active_offer {
-            self.active_offer = Some(ActiveOffer::Detached(self.offers[index].clone()));
+            self.active_offer = Some(ActiveOffer::Detached(Box::new(self.offers[index].clone())));
         }
         self.offers = offers;
         self.level = level;
@@ -484,13 +485,8 @@ fn labels(
     } else {
         title.to_string()
     };
-    let width = text_width(&shown, FONT_SIZE).floor();
-    panel.label(
-        elements,
-        49.0 + (PANEL.0 / 2.0).floor() - (width / 2.0).floor(),
-        LABEL_Y,
-        &shown,
-    );
+    let (title_x, title_y) = TitlePlace::Merchant.position(&shown, &text_width);
+    panel.label(elements, title_x, title_y, &shown);
     panel.inventory_label_at(elements, INVENTORY_LABEL_X, 72.0);
     let trades = crate::lang::translate("merchant.trades").unwrap_or("Trades");
     let width = text_width(trades, FONT_SIZE).floor();

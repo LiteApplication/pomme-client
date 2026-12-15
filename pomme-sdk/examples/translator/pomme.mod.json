@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "translator",
+  "version": "1.0.0",
+  "name": "Translator",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "frames_in",
+    "frames_out"
+  ]
+}

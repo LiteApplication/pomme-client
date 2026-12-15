@@ -549,6 +549,9 @@ pub struct ChatState {
     /// The list's `originalContents` and the range its entries replace.
     suggest_original: String,
     suggest_range: Range<usize>,
+    /// The names of the client commands mods registered, which complete a
+    /// command's first word with the server's.
+    client_commands: Vec<String>,
     tab_cycles: bool,
     /// Vanilla `CommandSuggestions.keepSuggestions`, set while applying one.
     keep_suggestions: bool,
@@ -619,6 +622,7 @@ impl ChatState {
             suggest_offset: 0,
             suggest_original: String::new(),
             suggest_range: 0..0,
+            client_commands: Vec::new(),
             tab_cycles: false,
             keep_suggestions: false,
             allow_suggestions: false,
@@ -1207,6 +1211,32 @@ impl ChatState {
         }
     }
 
+    pub fn set_client_commands(&mut self, names: Vec<String>) {
+        if self.client_commands != names {
+            self.client_commands = names;
+        }
+    }
+
+    /// The client commands whose name starts with the command's first word
+    /// up to the caret, as completions of it; none once the caret is past it.
+    fn client_command_completions(&self, command: &str, cursor: usize) -> SuggestionSet {
+        let partial = command.get(..cursor.saturating_sub(1)).unwrap_or_default();
+        let list = if cursor == 0 || partial.contains(char::is_whitespace) {
+            Vec::new()
+        } else {
+            self.client_commands
+                .iter()
+                .filter(|name| name.starts_with(partial))
+                .cloned()
+                .map(ChatSuggestion::plain)
+                .collect()
+        };
+        SuggestionSet {
+            range: 1..cursor,
+            list,
+        }
+    }
+
     /// Vanilla `ChatComponent.addRecentChat`: consecutive duplicates collapse.
     fn add_recent_chat(&mut self, msg: &str) {
         if self.sent_history.back().map(String::as_str) != Some(msg) {
@@ -1256,7 +1286,13 @@ impl ChatState {
         let cursor = self.input.cursor();
         if let Some(command) = command {
             let Some(tree) = tree else {
-                self.pending_suggestions = None;
+                let client = self.client_command_completions(command, cursor);
+                if client.list.is_empty() {
+                    self.pending_suggestions = None;
+                } else {
+                    self.pending_suggestions = Some(PendingSuggestions::Done(client));
+                    self.update_usage_info(None);
+                }
                 return;
             };
             let parse = self
@@ -1267,7 +1303,7 @@ impl ChatState {
             }
             let local = tree.completions(parse, cursor - 1);
             let needs_server = local.needs_server;
-            let local = SuggestionSet {
+            let mut local = SuggestionSet {
                 range: local.start + 1..cursor,
                 list: local
                     .options
@@ -1275,6 +1311,16 @@ impl ChatState {
                     .map(ChatSuggestion::plain)
                     .collect(),
             };
+            if local.range.start == 1 {
+                for suggestion in self.client_command_completions(command, cursor).list {
+                    if !local.list.iter().any(|known| known.text == suggestion.text) {
+                        local.list.push(suggestion);
+                    }
+                }
+                local
+                    .list
+                    .sort_by_cached_key(|suggestion| suggestion.text.to_lowercase());
+            }
             if needs_server {
                 // `ClientSuggestionProvider.customSuggestion`.
                 self.pending_suggestions_id += 1;
@@ -2339,10 +2385,7 @@ fn wrapped_tooltip_lines_with_bindings(
     let spans = format_component_spans_with_bindings(component, common::WHITE, bindings);
     wrap_spans(&spans, max_width, width0)
         .into_iter()
-        .map(|spans| TooltipLine {
-            spans,
-            right_align: false,
-        })
+        .map(TooltipLine::from_spans)
         .collect()
 }
 
@@ -2363,18 +2406,12 @@ fn component_tooltip_lines_with_bindings(
 
 /// One tooltip line per `\n`-separated run, unwrapped.
 fn span_tooltip_lines(spans: Vec<TextSpan>) -> Vec<TooltipLine> {
-    let mut lines = vec![TooltipLine {
-        spans: Vec::new(),
-        right_align: false,
-    }];
+    let mut lines = vec![TooltipLine::from_spans(Vec::new())];
     for span in spans {
         let mut first = true;
         for part in span.text.split('\n') {
             if !first {
-                lines.push(TooltipLine {
-                    spans: Vec::new(),
-                    right_align: false,
-                });
+                lines.push(TooltipLine::from_spans(Vec::new()));
             }
             first = false;
             if !part.is_empty() {
@@ -4422,6 +4459,26 @@ mod tests {
         assert_eq!(chat.input.value(), "/ti");
         assert!(chat.allow_suggestions);
         assert_eq!(texts(&chat.suggestions), vec!["time"]);
+    }
+
+    #[test]
+    fn client_commands_join_the_servers_for_the_first_word_only() {
+        let tree = test_tree();
+        let mut chat = ChatState::new();
+        chat.set_client_commands(vec!["guard".to_owned(), "time".to_owned()]);
+        chat.open(ChatMethod::Message, Some(&tree));
+        type_text(&mut chat, "/", &tree);
+        press(&mut chat, TAB, &tree);
+        assert_eq!(
+            texts(&chat.suggestions),
+            vec!["gamemode", "gamerule", "guard", "msg", "time"]
+        );
+        assert!(
+            chat.client_command_completions("guard on", 8)
+                .list
+                .is_empty()
+        );
+        assert!(chat.client_command_completions("g", 0).list.is_empty());
     }
 
     #[test]

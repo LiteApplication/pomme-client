@@ -1,0 +1,16 @@
+{
+  "variants": {
+    "axis=y": {
+      "model": "pipes:block/copper_pipe"
+    },
+    "axis=z": {
+      "model": "pipes:block/copper_pipe",
+      "x": 90
+    },
+    "axis=x": {
+      "model": "pipes:block/copper_pipe",
+      "x": 90,
+      "y": 90
+    }
+  }
+}

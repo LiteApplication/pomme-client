@@ -27,8 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-pub use camera::CloudMode;
-use camera::{Camera, CameraFrustum, CameraUniform, FrustumPlanes};
+pub use camera::{CloudMode, apply_look_delta, look_delta};
+use camera::{Camera, CameraFrustum, CameraUniform, FrustumPlanes, RenderView};
 use chunk::atlas::{AtlasCpu, AtlasUVMap, TextureAtlas};
 use chunk::buffer::{ChunkBufferStore, Layer, View};
 use chunk::mesh_source::MeshSource;
@@ -36,7 +36,9 @@ use chunk::mesher::{ChunkMeshData, TerrainFormat};
 use chunk::moving_blocks::{MovingBlockBuffers, MovingBlockRender};
 use glam::{Mat4, Vec3, dvec3};
 use pipelines::block_entity::BlockEntityPipeline;
-pub use pipelines::block_entity::{BlockEntityList, BlockEntityRenderInfo, ConduitRender};
+pub use pipelines::block_entity::{
+    BlockEntityList, BlockEntityRenderInfo, ConduitRender, ModModelRender,
+};
 use pipelines::block_outline::BlockOutlinePipeline;
 use pipelines::block_overlay::BlockOverlayPipeline;
 use pipelines::book_preview::BookPreviewPipeline;
@@ -66,7 +68,6 @@ use thiserror::Error;
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
-use crate::app::input::InputState;
 use crate::entity::components::{LookDirection, Position};
 use crate::particles::render::ParticlesRenderState;
 use crate::physics::block_shape::LocalBox;
@@ -82,7 +83,7 @@ use crate::resources::ResourceManager;
 use crate::ui::font::{FontOptions, FontSources};
 use crate::world::block::item_model::{DisplayContext, ItemContext, ItemHolder, ItemUse};
 use crate::world::block::render_assets::{
-    BlockRenderAssets, BlockRenderView, LoadProgress, LoadStage,
+    BlockCacheMode, BlockRenderAssets, BlockRenderView, LoadProgress, LoadStage,
 };
 
 /// CPU data prepared against a candidate view before it is published, so the
@@ -519,7 +520,8 @@ impl Renderer {
         screen: boot::BootScreen,
         resources: &dyn ResourceManager,
         particle_cpu: AtlasCpu,
-        use_vanilla_cache: bool,
+        font_sources: FontSources<'_>,
+        cache_mode: BlockCacheMode,
         cache_dir: &Path,
     ) -> Result<RendererBoot, RendererError> {
         let model_inputs = Arc::new(
@@ -538,7 +540,7 @@ impl Renderer {
                 let render_assets = BlockRenderAssets::load(
                     &model_inputs,
                     Some(&cache_dir),
-                    use_vanilla_cache,
+                    cache_mode,
                     Some(&progress),
                 );
                 let (texture_names, generated_item_textures) =
@@ -1174,12 +1176,13 @@ impl Renderer {
             if let Some((mut pass, binding)) = pack.begin_geometry(device, encoder, frame, geometry)
             {
                 block_entity_pipeline.pack_binding = Some(binding);
-                let items = if geometry == PackGeometry::ShadowBlockEntities {
-                    block_entities.items
+                let (items, modded) = if geometry == PackGeometry::ShadowBlockEntities {
+                    (block_entities.items, block_entities.modded)
                 } else {
-                    block_entities.camera()
+                    (block_entities.camera(), block_entities.camera_modded())
                 };
                 block_entity_pipeline.draw(&mut pass, frame, anchor, items);
+                block_entity_pipeline.draw_modded(&mut pass, frame, anchor, modded);
                 block_entity_pipeline.pack_binding = None;
                 pack.end_geometry(encoder, pass, geometry);
             }
@@ -1391,24 +1394,9 @@ impl Renderer {
         }
     }
 
-    pub fn update_camera(
-        &mut self,
-        input: &mut InputState,
-        dt: f32,
-        sensitivity: f32,
-        invert_x: bool,
-        invert_y: bool,
-    ) {
-        self.camera
-            .update_look(input, dt, sensitivity, invert_x, invert_y);
-    }
-
-    pub fn sync_camera_pos(&mut self, position: Position) {
-        self.camera.sync_pos(position);
-    }
-
-    pub fn set_sleeping_camera_look(&mut self, yaw_deg: Option<f32>) {
-        self.camera.set_sleeping_look(yaw_deg);
+    /// Applies one frame of camera input, as the in-game setup computes it.
+    pub fn apply_view(&mut self, view: &RenderView) {
+        self.camera.apply_view(view);
     }
 
     pub fn tick_texture_animations(&mut self) {
@@ -1427,22 +1415,9 @@ impl Renderer {
         self.lightmap.tick(info);
     }
 
-    pub fn set_entity_camera_look(&mut self, look_dir: Option<LookDirection>) {
-        self.camera.set_entity_look(look_dir);
-    }
-
     /// The spectator view effect the world frame runs, if any.
     pub fn set_post_effect(&mut self, effect: Option<PostEffect>) {
         self.post_effects.set(&self.ctx.device, effect);
-    }
-
-    pub fn set_view_bob(&mut self, walk_dist: f32, bob: f32, enabled: bool) {
-        self.camera.set_view_bob(walk_dist, bob, enabled);
-    }
-
-    pub fn set_hurt(&mut self, hurt_time: u8, hurt_dir: f32, damage_tilt_strength: f32) {
-        self.camera
-            .set_hurt(hurt_time, hurt_dir, damage_tilt_strength);
     }
 
     pub fn reset_camera(&mut self, position: Position, look_dir: LookDirection) {
@@ -1451,11 +1426,6 @@ impl Renderer {
 
     pub fn set_camera_look_dir(&mut self, look_dir: LookDirection) {
         self.camera.set_look_dir(look_dir);
-    }
-
-    /// The part of this tick's vehicle turn the view eases into this frame.
-    pub fn set_camera_yaw_ease(&mut self, yaw_ease: f32) {
-        self.camera.set_yaw_ease(yaw_ease);
     }
 
     pub fn set_top_down_radius(&mut self, radius_blocks: f32) {
@@ -1533,16 +1503,12 @@ impl Renderer {
         self.camera.set_fluid_fov_factor(factor);
     }
 
-    pub fn set_death_time(&mut self, death_time: f32) {
-        self.camera.set_death_time(death_time);
-    }
-
-    pub fn set_render_partial_tick(&mut self, partial_tick: f32) {
-        self.camera.set_render_partial_tick(partial_tick);
-    }
-
     pub fn set_base_fov(&mut self, degrees: f32) {
         self.camera.base_fov_degrees = degrees;
+    }
+
+    pub fn camera_view(&self) -> RenderView {
+        RenderView::from_camera(&self.camera)
     }
 
     pub fn camera_look_dir(&self) -> LookDirection {
@@ -2057,7 +2023,7 @@ impl Renderer {
         let atlas_inputs = chunk::atlas::AtlasInputs::prepare(resources).map_err(|error| {
             std::io::Error::other(format!("prepare texture resources: {error}"))
         })?;
-        let render_assets = BlockRenderAssets::load(&model_inputs, None, false, None);
+        let render_assets = BlockRenderAssets::load(&model_inputs, None, BlockCacheMode::Off, None);
         let (texture_names, generated_item_textures) =
             chunk::atlas::atlas_texture_names(&render_assets);
         let atlas = TextureAtlas::build_cpu(
@@ -2197,6 +2163,16 @@ impl Renderer {
             pipelines::panorama::resolve_panorama_faces(resources),
         );
         self.menu_pipeline.reload_sprite_atlas(resources, device);
+    }
+
+    /// Adds the images mods draw to the menu sprite atlas.
+    pub(crate) fn add_mod_sprites(
+        &mut self,
+        resources: &dyn ResourceManager,
+        sprites: Vec<(u32, image::RgbaImage)>,
+    ) {
+        self.menu_pipeline
+            .add_mod_sprites(resources, &self.ctx.device, sprites);
     }
 
     /// Vanilla `FontManager.updateOptions`: only the font sets change.
@@ -3196,6 +3172,12 @@ impl Renderer {
                         frame,
                         anchor,
                         block_entities.camera(),
+                    );
+                    self.block_entity_pipeline.draw_modded(
+                        &mut pass,
+                        frame,
+                        anchor,
+                        block_entities.camera_modded(),
                     );
 
                     if let Some((block_pos, stage, state)) = destroy_info {

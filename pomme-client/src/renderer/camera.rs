@@ -1,7 +1,8 @@
 use glam::camera::rh::{proj, view};
 use glam::{DVec3, FloatExt, Mat3, Mat4, Quat, Vec2, Vec3};
+use pomme_mods::ModView;
 
-use crate::app::input::InputState;
+use crate::app::input::{InputState, LookDelta};
 use crate::entity::HURT_DURATION;
 use crate::entity::components::{LookDirection, Position};
 use crate::renderer::pipelines::sky::SkyState;
@@ -54,7 +55,60 @@ fn invert_sign(invert: bool) -> f32 {
     if invert { -1.0 } else { 1.0 }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Vanilla `Entity.turn`: add the already-scaled deltas, clamping pitch
+/// (in `LookDirection::new`). Yaw accumulates unwrapped; wrapping it would
+/// send a fake ~360° rotation delta.
+pub fn apply_look_delta(look_dir: LookDirection, delta: LookDelta) -> LookDirection {
+    LookDirection::new(
+        look_dir.y_rot_deg() + delta.y_rot_deg(),
+        look_dir.x_rot_deg() + delta.x_rot_deg(),
+    )
+}
+
+/// A frame's look as `Entity.turn` deltas, from the gamepad stick and the
+/// captured mouse, or nothing when the view is not live. This is the only
+/// place sensitivity and the invert options scale a look.
+pub fn look_delta(
+    input: &mut InputState,
+    dt: f32,
+    sensitivity: f32,
+    invert_x: bool,
+    invert_y: bool,
+) -> LookDelta {
+    let stick = input.get_gamepad_right_analog();
+    let mouse = input
+        .is_cursor_captured()
+        .then(|| input.consume_mouse_delta());
+    frame_look_delta(stick, mouse, dt, sensitivity, invert_x, invert_y)
+}
+
+/// The two look sources added together, in vanilla's order (`MouseHandler`
+/// turns after the stick's per-frame turn): each already scaled by
+/// sensitivity and the invert options.
+fn frame_look_delta(
+    stick: Option<Vec2>,
+    mouse: Option<(f64, f64)>,
+    dt: f32,
+    sensitivity: f32,
+    invert_x: bool,
+    invert_y: bool,
+) -> LookDelta {
+    let mut delta = LookDelta::default();
+    if let Some(look_vec) = stick {
+        delta = delta + Camera::gamepad_look_delta(look_vec, dt, invert_x, invert_y);
+    }
+    if let Some((dx, dy)) = mouse {
+        let mouse_sensitivity = mouse_sensitivity_multiplier(sensitivity);
+        delta = delta
+            + LookDelta::new(
+                dx as f32 * mouse_sensitivity * invert_sign(invert_x),
+                dy as f32 * mouse_sensitivity * invert_sign(invert_y),
+            );
+    }
+    delta
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CameraMode {
     FirstPerson,
     ThirdPersonBack,
@@ -277,45 +331,24 @@ impl Camera {
             * Mat4::from_rotation_x(pitch_deg.to_radians())
     }
 
-    pub fn update_look(
-        &mut self,
-        input: &mut InputState,
-        dt: f32,
-        sensitivity: f32,
-        invert_x: bool,
-        invert_y: bool,
-    ) {
-        if let Some(look_vec) = input.get_gamepad_right_analog() {
-            self.update_gamepad_look(look_vec, dt, invert_x, invert_y);
-        }
-
-        if input.is_cursor_captured() {
-            let (dx, dy) = input.consume_mouse_delta();
-            let mouse_sensitivity = mouse_sensitivity_multiplier(sensitivity);
-            self.turn(
-                dx as f32 * mouse_sensitivity * invert_sign(invert_x),
-                dy as f32 * mouse_sensitivity * invert_sign(invert_y),
-            );
-        }
-    }
-
     /// gilrs reports stick-up as `+y` and `x_rot` is positive downwards, so
     /// the un-inverted case negates pitch.
-    fn update_gamepad_look(&mut self, look_vec: Vec2, dt: f32, invert_x: bool, invert_y: bool) {
+    pub fn gamepad_look_delta(
+        look_vec: Vec2,
+        dt: f32,
+        invert_x: bool,
+        invert_y: bool,
+    ) -> LookDelta {
         let step = CONTROLLER_SENSITIVITY * dt;
-        self.turn(
+        LookDelta::new(
             look_vec.x * invert_sign(invert_x) * step,
             -look_vec.y * invert_sign(invert_y) * step,
-        );
+        )
     }
 
-    /// Vanilla `Entity.turn`: add the already-scaled deltas, clamping pitch
-    /// (in `LookDirection::new`). Yaw accumulates unwrapped; wrapping it would
-    /// send a fake ~360° rotation delta.
-    fn turn(&mut self, y_rot_delta: f32, x_rot_delta: f32) {
-        let y_rot_deg = self.look_dir.y_rot_deg() + y_rot_delta;
-        let x_rot_deg = self.look_dir.x_rot_deg() + x_rot_delta;
-        self.look_dir = LookDirection::new(y_rot_deg, x_rot_deg);
+    #[cfg(test)]
+    pub fn apply_look(&mut self, delta: LookDelta) {
+        self.look_dir = apply_look_delta(self.look_dir, delta);
     }
 
     pub fn set_aspect_ratio(&mut self, aspect: f32) {
@@ -350,6 +383,29 @@ impl Camera {
 
     pub fn set_yaw_ease(&mut self, yaw_ease: f32) {
         self.yaw_ease = yaw_ease;
+    }
+
+    /// Applies a frame's render inputs, in the order setup used to call the
+    /// individual setters.
+    pub fn apply_view(&mut self, view: &RenderView) {
+        self.sync_pos(view.position);
+        self.set_yaw_ease(view.yaw_ease);
+        self.set_entity_look(view.entity_look_dir);
+        // The sleeping look zeroes the player's pitch, so theirs goes first.
+        self.set_look_dir(view.look_dir);
+        self.set_sleeping_look(view.sleeping_look_dir.map(|look_dir| look_dir.y_rot_deg()));
+        self.set_render_partial_tick(view.partial_tick);
+        self.set_death_time(view.death_time);
+        self.set_hurt(view.hurt.0, view.hurt.1, view.hurt.2);
+        self.set_view_bob(view.bob.0, view.bob.1, view.bob.2);
+        self.mode = view.mode;
+        self.third_person_dist = view.third_person_dist;
+        self.top_down = view.top_down;
+        self.set_aspect_ratio(view.aspect_ratio);
+        self.base_fov_degrees = view.base_fov_degrees;
+        (self.old_fov_modifier, self.fov_modifier) = view.fov_modifiers;
+        self.set_fluid_fov_factor(view.fluid_fov_factor);
+        self.depth_far = view.depth_far;
     }
 
     pub fn render_look_dir(&self) -> LookDirection {
@@ -683,6 +739,110 @@ impl Camera {
     }
 }
 
+/// Everything the renderer reads from the camera for one frame, as setup code
+/// feeds it in. A plain snapshot: reading it never touches renderer state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderView {
+    /// Eye/pivot the world frame is anchored to.
+    pub position: Position,
+    /// The player's own look, before the render-only overrides.
+    pub look_dir: LookDirection,
+    pub sleeping_look_dir: Option<LookDirection>,
+    pub entity_look_dir: Option<LookDirection>,
+    /// The part of this tick's vehicle turn the view eases into this frame.
+    pub yaw_ease: f32,
+    pub mode: CameraMode,
+    pub third_person_dist: f32,
+    pub top_down: Option<f32>,
+    pub aspect_ratio: f32,
+    pub base_fov_degrees: f32,
+    pub fov_modifiers: (f32, f32),
+    pub fluid_fov_factor: f32,
+    pub depth_far: f32,
+    pub partial_tick: f32,
+    pub death_time: f32,
+    /// `hurt_time`, `hurt_dir`, `damage_tilt_strength`.
+    pub hurt: (u8, f32, f32),
+    /// `walk_dist`, `bob`, `enabled`.
+    pub bob: (f32, f32, bool),
+}
+
+impl RenderView {
+    pub fn to_mod(self) -> ModView {
+        ModView {
+            x: self.position.x,
+            y: self.position.y,
+            z: self.position.z,
+            yaw: self.look_dir.y_rot_deg(),
+            pitch: self.look_dir.x_rot_deg(),
+            fov: self.base_fov_degrees,
+        }
+    }
+
+    pub fn apply_mod(&mut self, view: ModView) {
+        self.position = Position::new(view.x, view.y, view.z);
+        self.look_dir = LookDirection::new(view.yaw, view.pitch);
+        self.base_fov_degrees = view.fov;
+    }
+
+    /// Snapshots the frame the camera currently describes.
+    pub fn from_camera(camera: &Camera) -> Self {
+        Self {
+            position: camera.position,
+            look_dir: camera.look_dir,
+            sleeping_look_dir: camera.sleeping_look_dir,
+            entity_look_dir: camera.entity_look_dir,
+            yaw_ease: camera.yaw_ease,
+            mode: camera.mode,
+            third_person_dist: camera.third_person_dist,
+            top_down: camera.top_down,
+            aspect_ratio: camera.aspect_ratio,
+            base_fov_degrees: camera.base_fov_degrees,
+            fov_modifiers: (camera.old_fov_modifier, camera.fov_modifier),
+            fluid_fov_factor: camera.fluid_fov_factor,
+            depth_far: camera.depth_far,
+            partial_tick: camera.render_partial_tick,
+            death_time: camera.death_time,
+            hurt: (
+                camera.hurt_time,
+                camera.hurt_dir,
+                camera.damage_tilt_strength,
+            ),
+            bob: (camera.bob_walk_dist, camera.bob_amount, camera.bob_enabled),
+        }
+    }
+
+    /// Rebuilds a camera carrying exactly these inputs. Only tests drive a
+    /// camera from a snapshot today.
+    #[cfg(test)]
+    pub fn to_camera(self) -> Camera {
+        Camera {
+            position: self.position,
+            look_dir: self.look_dir,
+            sleeping_look_dir: self.sleeping_look_dir,
+            yaw_ease: self.yaw_ease,
+            entity_look_dir: self.entity_look_dir,
+            mode: self.mode,
+            third_person_dist: self.third_person_dist,
+            top_down: self.top_down,
+            aspect_ratio: self.aspect_ratio,
+            base_fov_degrees: self.base_fov_degrees,
+            fov_modifier: self.fov_modifiers.1,
+            old_fov_modifier: self.fov_modifiers.0,
+            fluid_fov_factor: self.fluid_fov_factor,
+            death_time: self.death_time,
+            render_partial_tick: self.partial_tick,
+            bob_walk_dist: self.bob.0,
+            bob_amount: self.bob.1,
+            bob_enabled: self.bob.2,
+            hurt_time: self.hurt.0,
+            hurt_dir: self.hurt.1,
+            damage_tilt_strength: self.hurt.2,
+            depth_far: self.depth_far,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraUniform {
@@ -983,13 +1143,57 @@ mod tests {
         }
     }
 
+    /// The frame's look is the mouse delta scaled once, so a filter that
+    /// spends it sees the player turning exactly as it did before.
+    #[test]
+    fn appending_a_look_delta_turns_and_clamps_pitch() {
+        let look = LookDirection::new(350.0, 80.0);
+        let turned = apply_look_delta(look, LookDelta::new(15.0, 30.0));
+        assert_eq!(turned.y_rot_deg(), 365.0);
+        assert_eq!(turned.x_rot_deg(), 90.0);
+        assert_eq!(apply_look_delta(look, LookDelta::default()), look);
+    }
+
+    #[test]
+    fn the_mouse_look_delta_is_scaled_once() {
+        let mut input = InputState::released();
+        input.set_cursor_captured_for_test(true);
+        input.on_mouse_motion((10.0, -4.0));
+        let delta = look_delta(&mut input, 1.0, 0.5, false, false);
+        let scale = mouse_sensitivity_multiplier(0.5);
+        assert!((delta.y_rot_deg() - 10.0 * scale).abs() < 1e-6);
+        assert!((delta.x_rot_deg() - -4.0 * scale).abs() < 1e-6);
+
+        let mut camera = Camera::new(16.0 / 9.0);
+        camera.apply_look(delta);
+        assert!((camera.look_dir.y_rot_deg() - 10.0 * scale).abs() < 1e-6);
+        assert!((camera.look_dir.x_rot_deg() - -4.0 * scale).abs() < 1e-6);
+    }
+
+    /// A frame with no captured mouse and no stick turns nothing.
+    #[test]
+    fn a_released_look_delta_is_empty() {
+        let mut input = InputState::released();
+        input.set_cursor_captured_for_test(false);
+        input.on_mouse_motion((10.0, -4.0));
+        assert_eq!(
+            look_delta(&mut input, 1.0, 0.5, false, false),
+            LookDelta::default()
+        );
+    }
+
     /// Vanilla `MouseHandler.turnPlayer` applies the invert option as a sign
     /// flip on the look delta, and only on the axis it names.
     #[test]
     fn gamepad_invert_y_flips_pitch_without_touching_yaw() {
         for (invert_y, expected_pitch) in [(false, -15.0), (true, 15.0)] {
             let mut camera = Camera::new(16.0 / 9.0);
-            camera.update_gamepad_look(Vec2::new(0.2, 0.1), 1.0, false, invert_y);
+            camera.apply_look(Camera::gamepad_look_delta(
+                Vec2::new(0.2, 0.1),
+                1.0,
+                false,
+                invert_y,
+            ));
             assert!(
                 (camera.look_dir.x_rot_deg() - expected_pitch).abs() < 1e-5,
                 "invert_y={invert_y} gave pitch {}, expected {expected_pitch}",
@@ -1003,11 +1207,182 @@ mod tests {
         }
     }
 
+    /// Vanilla `MouseHandler.turnPlayer` applies the invert option as a sign
+    /// flip on the look delta, and only on the axis it names. The captured
+    /// mouse goes through the same entry point the stick does.
+    #[test]
+    fn mouse_invert_flips_only_the_named_axis() {
+        let scale = mouse_sensitivity_multiplier(0.5);
+        for (invert_x, invert_y, expected) in [
+            (false, false, (10.0 * scale, 4.0 * scale)),
+            (true, false, (-10.0 * scale, 4.0 * scale)),
+            (false, true, (10.0 * scale, -4.0 * scale)),
+            (true, true, (-10.0 * scale, -4.0 * scale)),
+        ] {
+            let mut input = InputState::released();
+            input.set_cursor_captured_for_test(true);
+            input.on_mouse_motion((10.0, 4.0));
+            let delta = look_delta(&mut input, 1.0, 0.5, invert_x, invert_y);
+            assert!(
+                (delta.y_rot_deg() - expected.0).abs() < 1e-5,
+                "invert_x={invert_x} invert_y={invert_y} yaw {}",
+                delta.y_rot_deg()
+            );
+            assert!(
+                (delta.x_rot_deg() - expected.1).abs() < 1e-5,
+                "invert_x={invert_x} invert_y={invert_y} pitch {}",
+                delta.x_rot_deg()
+            );
+        }
+    }
+
+    /// A frame can read the stick and the captured mouse at once: the two
+    /// deltas add, so the player turns by both in one `Entity.turn`.
+    #[test]
+    fn a_mixed_gamepad_and_mouse_frame_adds_both_looks() {
+        let stick = Vec2::new(0.2, 0.1);
+        let scale = mouse_sensitivity_multiplier(0.5);
+        let mixed = frame_look_delta(Some(stick), Some((10.0, 4.0)), 1.0, 0.5, false, false);
+        let stick_only = frame_look_delta(Some(stick), None, 1.0, 0.5, false, false);
+        let mouse_only = frame_look_delta(None, Some((10.0, 4.0)), 1.0, 0.5, false, false);
+
+        assert!((mouse_only.y_rot_deg() - 10.0 * scale).abs() < 1e-5);
+        assert!(
+            (mixed.y_rot_deg() - (stick_only.y_rot_deg() + mouse_only.y_rot_deg())).abs() < 1e-5
+        );
+        assert!(
+            (mixed.x_rot_deg() - (stick_only.x_rot_deg() + mouse_only.x_rot_deg())).abs() < 1e-5
+        );
+    }
+
+    #[test]
+    fn render_view_round_trips_every_render_input() {
+        let mut camera = Camera::new(16.0 / 9.0);
+        camera.set_render_distance(12);
+        camera.reset(
+            Position::new(1234.5, 64.25, -98.75),
+            LookDirection::new(37.0, -12.0),
+        );
+        camera.set_sleeping_look(Some(90.0));
+        camera.set_entity_look(Some(LookDirection::new(-45.0, 30.0)));
+        camera.set_yaw_ease(17.5);
+        camera.mode = CameraMode::ThirdPersonFront;
+        camera.third_person_dist = 2.5;
+        camera.set_render_partial_tick(0.25);
+        camera.set_death_time(14.0);
+        camera.set_hurt(6, 35.0, 0.75);
+        camera.set_view_bob(1.25, 0.08, true);
+        camera.update_fov_modifier(1.2);
+        camera.set_fluid_fov_factor(0.9);
+        camera.base_fov_degrees = 90.0;
+
+        let view = RenderView::from_camera(&camera);
+        assert_eq!(view, RenderView::from_camera(&view.to_camera()));
+
+        let rebuilt = view.to_camera();
+        assert_eq!(rebuilt.position, camera.position);
+        assert_eq!(rebuilt.render_look_dir(), camera.render_look_dir());
+        assert_eq!(rebuilt.effective_look_deg(), camera.effective_look_deg());
+        assert_eq!(rebuilt.planes(), camera.planes());
+        assert_eq!(rebuilt.third_person_offset(), camera.third_person_offset());
+        assert_eq!(rebuilt.billboard_axes(), camera.billboard_axes());
+        assert_eq!(rebuilt.eye_from_anchor(), camera.eye_from_anchor());
+        assert_eq!(
+            rebuilt.fov_radians(rebuilt.render_partial_tick),
+            camera.fov_radians(camera.render_partial_tick)
+        );
+        assert_mat4_close(
+            rebuilt.view_projection(),
+            camera.view_projection(),
+            "view projection",
+        );
+        assert_mat4_close(
+            rebuilt.sky_view_projection(),
+            camera.sky_view_projection(),
+            "sky view projection",
+        );
+        assert_mat4_close(rebuilt.hand_pose(), camera.hand_pose(), "hand pose");
+    }
+
+    #[test]
+    fn apply_view_fills_every_render_input() {
+        let mut source = Camera::new(16.0 / 9.0);
+        source.set_render_distance(10);
+        source.reset(
+            Position::new(-42.5, 71.25, 16.75),
+            LookDirection::new(11.0, 4.0),
+        );
+        source.set_sleeping_look(Some(-90.0));
+        source.set_entity_look(Some(LookDirection::new(200.0, -20.0)));
+        source.set_yaw_ease(-6.5);
+        source.mode = CameraMode::ThirdPersonBack;
+        source.third_person_dist = 3.75;
+        source.set_render_partial_tick(0.75);
+        source.set_death_time(3.5);
+        source.set_hurt(4, -70.0, 0.5);
+        source.set_view_bob(0.5, 0.12, false);
+        source.update_fov_modifier(0.8);
+        source.set_fluid_fov_factor(1.1);
+        source.base_fov_degrees = 80.0;
+
+        let mut applied = Camera::new(4.0 / 3.0);
+        applied.apply_view(&RenderView::from_camera(&source));
+
+        assert_eq!(
+            RenderView::from_camera(&applied),
+            RenderView::from_camera(&source)
+        );
+        assert_eq!(applied.render_look_dir(), source.render_look_dir());
+        assert_eq!(applied.anchor(), source.anchor());
+        assert_mat4_close(
+            applied.view_projection(),
+            source.view_projection(),
+            "view projection",
+        );
+    }
+
+    #[test]
+    fn apply_view_composes_sleeping_look_and_top_down() {
+        let mut camera = Camera::new(16.0 / 9.0);
+        camera.set_look_dir(LookDirection::new(20.0, 35.0));
+        camera.frame_top_down(48.0);
+        let mut view = RenderView::from_camera(&camera);
+        view.look_dir = LookDirection::new(-30.0, 55.0);
+        view.sleeping_look_dir = Some(LookDirection::new(90.0, 0.0));
+        view.top_down = None;
+
+        camera.apply_view(&view);
+
+        assert_eq!(camera.look_dir.x_rot_deg(), 0.0);
+        assert_eq!(camera.render_look_dir().y_rot_deg(), 90.0);
+        assert_eq!(camera.top_down(), None);
+    }
+
+    #[test]
+    fn render_view_snapshots_top_down_override() {
+        let mut camera = Camera::new(16.0 / 9.0);
+        camera.set_render_distance(8);
+        camera.frame_top_down(48.0);
+
+        let view = RenderView::from_camera(&camera);
+        assert_eq!(view.top_down, camera.top_down());
+        assert_eq!(view.to_camera().top_down(), camera.top_down());
+        assert_eq!(
+            view.to_camera().third_person_offset(),
+            camera.third_person_offset()
+        );
+    }
+
     #[test]
     fn gamepad_invert_x_flips_yaw_without_touching_pitch() {
         for (invert_x, expected_yaw) in [(false, 30.0), (true, -30.0)] {
             let mut camera = Camera::new(16.0 / 9.0);
-            camera.update_gamepad_look(Vec2::new(0.2, 0.1), 1.0, invert_x, false);
+            camera.apply_look(Camera::gamepad_look_delta(
+                Vec2::new(0.2, 0.1),
+                1.0,
+                invert_x,
+                false,
+            ));
             assert!(
                 (camera.look_dir.y_rot_deg() - expected_yaw).abs() < 1e-5,
                 "invert_x={invert_x} gave yaw {}, expected {expected_yaw}",

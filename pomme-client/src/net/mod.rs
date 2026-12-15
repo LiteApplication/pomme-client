@@ -145,10 +145,23 @@ pub(crate) const PAINTING_VARIANT_REGISTRY: &str = "minecraft:painting_variant";
 pub(crate) const ENCHANTMENT_REGISTRY: &str = "minecraft:enchantment";
 pub(crate) const DAMAGE_TYPE_REGISTRY: &str = "minecraft:damage_type";
 
+/// The menu an open-screen packet names: one the game knows, or an id past
+/// its registry that a mod may have bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuId {
+    Vanilla(pomme_registry::builtin::MenuKind),
+    Wire(u32),
+}
+
 pub enum NetworkEvent {
     /// Ordered before login/configuration events on both transports.
     ProtocolSelected {
         protocol: i32,
+    },
+    /// The server the connection reached, for what a mod may connect to.
+    ServerAddress {
+        name: String,
+        address: std::net::IpAddr,
     },
     /// Login is done: configuration starts, or play where there is none.
     LoggedIn,
@@ -285,7 +298,7 @@ pub enum NetworkEvent {
     },
     OpenScreen {
         container_id: i32,
-        menu_type: pomme_registry::builtin::MenuKind,
+        menu: MenuId,
         title: String,
     },
     OpenSignEditor {
@@ -815,6 +828,11 @@ pub enum NetworkEvent {
     /// The server re-entered the configuration phase (a proxy transfer);
     /// world-scoped state resets like vanilla's `clearClientLevel`.
     Reconfiguring,
+    /// A custom payload for the mods, or one of the channel lists.
+    ModPayload {
+        id: String,
+        data: Vec<u8>,
+    },
     Disconnected {
         reason: String,
     },

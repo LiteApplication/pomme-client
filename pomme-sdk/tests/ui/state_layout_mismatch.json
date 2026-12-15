@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "demo",
+  "version": "1.0.0",
+  "wasm": "mod.wasm",
+  "workers": ["voice"],
+  "state": [{ "name": "camera", "layout": [["x", "f64"], ["session", "bytes"]] }]
+}

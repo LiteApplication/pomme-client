@@ -85,6 +85,24 @@ A script that needs a singleplayer save names one of `fixtures/saves` in
 script alone and removes it afterwards, since any save turns the Singleplayer
 button from Create New World into the world list.
 
+A script that needs mods names folders of `fixtures/mods` in `mods = ["<name>"]`.
+The runner copies them into the client's `mods` folder for that script alone. The
+`mod_block` step binds a mod block to states past the vanilla ones, as a server's
+binding would, and sets it on the client only. A name with no `fixtures/mods` folder is
+an SDK example (`pomme-sdk/examples/<name>`): the runner copies its package and builds its
+wasm for wasip2 (`INGAME_TEST_NOBUILD=1` reuses a wasm already built). The `mod_menu` step
+(`menu`, `id`, `title`, `slots` as `{ slot, item, count }`) binds a mod's container
+to a menu id and delivers the open-menu and container-content events as a server would;
+`expect = { menu = "<mod>:<menu>" }` then names it,
+`mod_item = { name, slot, count }` binds a mod item to a server id past the vanilla ones and puts it in a player inventory slot (0 to 8 the hotbar), on the client only; and a plain mod screen is named by its id.
+
+The harness feeds the mods' `raw_input` hook as a window does: `key_down`, `key_up`,
+`press`, `mouse_down`, `mouse_up`, `cursor`, `text`, `scroll` and `focus` go through it first, and a mod that
+consumes the event keeps it from the game. `touch = { id, phase = "started" | "moved" | "ended" |
+"cancelled", at = [x, y] }` is a finger, which only the mods see. `expect = { mod_file = { mod,
+file, contains } }` waits for a file in the mod's data folder to hold the text (the observer and
+guard examples write what they saw to `seen.txt`).
+
 A script that needs a server resource pack names one of `fixtures/resourcepacks`
 in `server_resource_pack = "<name>"`. The runner zips and serves that pack over
 HTTP and runs the script on a server of its own that requires it. The table
@@ -286,7 +304,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | An entity | `entity` (kind), optional `variant` (asset name, e.g. `cold`, or a painting's, e.g. `kebab`), `name`, `baby`, `glowing`, `villager_type`, `profession` and `item` (what an item frame holds or a thrown item shows) |
 | A dropped item | `item_entity`, optional `count` |
 | An advancement | `advancement` (id) |
-| A chat line | `chat` (text it contains) |
+| A chat line | `chat` (text it contains); `chat_absent` passes while no line contains the text, so put it after a line that shows the one it checks was let through |
 | The recipe book | `recipes`: `at_least` (that many recipes known), `highlighted` (that many still marked new) |
 | A block | `block` (state name, e.g. `air`), `at`, optional `block_entity` (type) |
 | A biome | `biome` (name, e.g. `swamp`), `at` |
@@ -299,7 +317,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | The open menu | `menu` (a container's menu type, e.g. `generic_9x3`, or `inventory`, `creative`, `pause`, `sign` (the sign editor), `win` (the credits after leaving the End), `none`), optional `title`; on the creative screen also `tab` (its vanilla id, e.g. `building_blocks`), `row` (the first catalog row shown) and `search` |
 | A scrolling list | `list`: where an options screen's or Key Binds' list sits, `top`, `end` or `middle` (other lists don't report it yet) |
 | The HUD text | `hud = { ... }` with any of `title`, `subtitle` and `sidebar_title` (`""` when none is shown), `boss_bars` (every name, top to bottom), `sidebar` (every row as `"name number"`, top to bottom), `tab_list` (every listed player as `{ name, game_mode? }`, in tab order), `chat_open` and `action_bar` (`""` when none shows) |
-| A played sound | `sound` (event name, e.g. `block.note_block.harp`), among the last 64 played |
+| A played sound | `sound` (event name, e.g. `block.note_block.harp`), among the last 64 played; `sound_absent` for one that is not among them |
 
 Slots are menu slots. In the player inventory, 5-8 are armor (head to feet),
 9-35 the main inventory, 36-44 the hotbar and 45 the offhand. `/give` fills
@@ -323,4 +341,4 @@ echo '{"cmd":"inventory"}' | nc 127.0.0.1 25599
 The commands are `status`, `chat` (`text`), `open_inventory`, `close_menu`,
 `click` (`slot`, `op`), `creative_set_slot` (`slot`, `from`), `inventory`,
 `entities`, `advancements`, `player`, `hud`, `sounds`, `block` (`at`), `look_at` (`at`),
-`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them; `key_down` takes an optional `repeat`), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; `skin_parts`: a table of `PlayerModelPart` ids to shown or not; `gui_scale`, 0 for Auto; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or on the inventory tab a `slot` 5-45 or `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).
+`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them; `key_down` takes an optional `repeat`), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; `skin_parts`: a table of `PlayerModelPart` ids to shown or not; `gui_scale`, 0 for Auto; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `mod_menu` (`menu`, `id`, optional `title`, `slots`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or on the inventory tab a `slot` 5-45 or `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).

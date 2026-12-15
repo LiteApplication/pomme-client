@@ -9,11 +9,12 @@
 //! table holds each block's default state only.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde::Deserialize;
 
 use super::BlockStateTable;
+use super::dynamic_blocks::SoundOverrides;
 
 /// A block's vanilla `SoundType`: the raw volume and pitch (the caller applies
 /// the play-time scaling) and its `sounds.json` events. An empty event marks
@@ -47,7 +48,16 @@ pub(super) static BLOCK_SOUNDS: LazyLock<SoundTable> = LazyLock::new(|| {
 /// `table`'s version has it. Unknown ids fall back to the vanilla
 /// `SoundType.STONE` default.
 pub(crate) fn block_sounds_for_id(table: BlockStateTable, id: &str) -> &'static BlockSounds {
-    let key = id.strip_prefix("minecraft:").unwrap_or(id);
+    let overrides = id
+        .contains(':')
+        .then(|| table.dynamic_sound_overrides(id))
+        .flatten();
+    let key = if id.contains(':') {
+        table.dynamic_sound_source(id).unwrap_or(id)
+    } else {
+        id
+    };
+    let key = key.strip_prefix("minecraft:").unwrap_or(key);
     let index = BLOCK_SOUNDS
         .versions
         .get(table.version())
@@ -63,7 +73,33 @@ pub(crate) fn block_sounds_for_id(table: BlockStateTable, id: &str) -> &'static 
             }
             BLOCK_SOUNDS.blocks["stone"]
         });
-    &BLOCK_SOUNDS.types[index]
+    let base = &BLOCK_SOUNDS.types[index];
+    overrides.map_or(base, |overrides| overridden(id, base, overrides))
+}
+
+/// `base` with the levels and events a mod block gives of its own, made once
+/// per block and set of overrides.
+fn overridden(
+    id: &str,
+    base: &'static BlockSounds,
+    overrides: &'static SoundOverrides,
+) -> &'static BlockSounds {
+    static MERGED: LazyLock<Mutex<HashMap<(String, usize), &'static BlockSounds>>> =
+        LazyLock::new(Default::default);
+    let mut merged = MERGED.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (id.to_owned(), std::ptr::from_ref(overrides) as usize);
+    merged.entry(key).or_insert_with(|| {
+        let event = |own: Option<&str>, base: &str| own.unwrap_or(base).to_owned();
+        Box::leak(Box::new(BlockSounds {
+            volume: overrides.volume.unwrap_or(base.volume),
+            pitch: overrides.pitch.unwrap_or(base.pitch),
+            break_event: event(overrides.break_event, &base.break_event),
+            step_event: event(overrides.step_event, &base.step_event),
+            place_event: event(overrides.place_event, &base.place_event),
+            hit_event: event(overrides.hit_event, &base.hit_event),
+            fall_event: event(overrides.fall_event, &base.fall_event),
+        }))
+    })
 }
 
 #[cfg(test)]

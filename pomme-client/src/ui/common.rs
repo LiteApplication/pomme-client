@@ -198,7 +198,15 @@ pub fn push_stack_tooltip(
 ) {
     let lines = super::chat::stack_tooltip_lines(stack, registries, advanced);
     if !lines.is_empty() {
-        push_tooltip_lines(elements, cursor, screen_w, screen_h, gs, lines);
+        elements.push(MenuElement::TooltipLines {
+            x: cursor.0,
+            y: cursor.1,
+            lines,
+            subject: Some(Box::new(stack.clone())),
+            scale: FONT_SIZE * gs,
+            screen_w,
+            screen_h,
+        });
     }
 }
 
@@ -241,6 +249,7 @@ pub fn push_tooltip_lines(
         x: cursor.0,
         y: cursor.1,
         lines,
+        subject: None,
         scale: FONT_SIZE * gs,
         screen_w,
         screen_h,

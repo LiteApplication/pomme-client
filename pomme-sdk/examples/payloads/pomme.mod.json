@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "payloads",
+  "version": "1.0.0",
+  "name": "Payloads",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "server": { "requires": true, "namespace": "payloads", "channels": ["echo", "ping"] }
+}

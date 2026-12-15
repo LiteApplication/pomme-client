@@ -1,0 +1,421 @@
+#![doc = include_str!("../README.md")]
+
+use std::fmt;
+
+#[doc(hidden)]
+pub mod bindings {
+    wit_bindgen::generate!({
+        world: "mod-world",
+        path: "../pomme-mods/wit",
+        additional_derives: [PartialEq],
+        pub_export_macro: true,
+        default_bindings_module: "pomme_sdk::bindings",
+    });
+}
+
+pub mod blocks;
+pub mod canvas;
+pub mod capabilities;
+pub mod chat;
+pub mod control;
+pub mod events;
+pub mod frames;
+pub mod hud;
+pub mod interaction;
+pub mod loader;
+pub mod network;
+pub mod raw_input;
+pub mod registry;
+pub mod screens;
+pub mod sound;
+pub mod state;
+pub mod text;
+pub mod tooltip;
+pub mod worker;
+
+pub use bindings::exports::pomme::mods::input::InputFrame;
+pub use bindings::exports::pomme::mods::view::RenderView;
+pub use bindings::pomme::mods::cancel::ActionResult;
+pub use bindings::pomme::mods::log::Level;
+pub use bindings::pomme::mods::player::{Effect, LocalPlayer};
+use bindings::pomme::mods::settings::SettingValue;
+use bindings::pomme::mods::{keybinds, log as host_log, settings};
+pub use pomme_sdk_macros::{block, frames, hook, lifecycle, mod_main};
+
+pub mod paths {
+    pub const DATA: &str = "/data";
+    pub const WORLD: &str = "/world";
+    pub const MOD: &str = "/mod";
+    pub const PICKED: &str = "/picked";
+}
+
+pub mod hooks {
+    use crate::{InputFrame, RenderView};
+
+    #[diagnostic::on_unimplemented(
+        message = "#[hook(build_view)] is used but pomme.mod.json does not declare the hook",
+        label = "add \"build_view\" to \"hooks\" in pomme.mod.json"
+    )]
+    pub trait DeclaresBuildView {}
+
+    #[diagnostic::on_unimplemented(
+        message = "#[hook(filter_input)] is used but pomme.mod.json does not declare the hook",
+        label = "add \"filter_input\" to \"hooks\" in pomme.mod.json"
+    )]
+    pub trait DeclaresFilterInput {}
+
+    pub trait DeclaresEvents {}
+
+    pub trait DeclaresDrawHud {}
+
+    pub trait DeclaresLocalPlayer {}
+
+    pub trait DeclaresItemTooltip {}
+
+    pub trait DeclaresScreens {}
+
+    pub trait DeclaresRawInput {}
+
+    pub trait DeclaresInteraction {}
+
+    pub trait DeclaresChat {}
+
+    pub trait DeclaresSound {}
+
+    pub trait DeclaresFramesIn {}
+
+    pub trait DeclaresFramesOut {}
+
+    #[diagnostic::on_unimplemented(
+        message = "#[block] is used but pomme.mod.json does not declare the hook",
+        label = "add \"block_cache\" to \"hooks\" in pomme.mod.json"
+    )]
+    pub trait DeclaresBlockCache {}
+
+    /// What a mod without a `#[hook]` handler does: nothing. A handler's own
+    /// inherent items take precedence.
+    #[doc(hidden)]
+    pub trait Defaults {
+        const __POMME_HAS_BUILD_VIEW: bool = false;
+        const __POMME_HAS_FILTER_INPUT: bool = false;
+
+        fn __pomme_build_view(_: &mut RenderView) {}
+
+        fn __pomme_filter_input(_: &mut InputFrame) {}
+    }
+
+    impl<T> Defaults for T {}
+}
+
+pub mod lifecycle {
+    macro_rules! defaults {
+        ($($event:ident),*) => {
+            #[doc(hidden)]
+            pub trait Defaults {
+                $(fn $event() {})*
+            }
+
+            impl<T> Defaults for T {}
+        };
+    }
+
+    #[doc(hidden)]
+    pub trait RegisterDefault {
+        fn __pomme_register() -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl<T> RegisterDefault for T {}
+
+    /// What a `#[lifecycle(register)]` function may return. An `Err` fails the
+    /// load: the host disables the mod and shows the message.
+    pub trait RegisterResult {
+        fn into_register(self) -> Result<(), String>;
+    }
+
+    impl RegisterResult for () {
+        fn into_register(self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl<E: ToString> RegisterResult for Result<(), E> {
+        fn into_register(self) -> Result<(), String> {
+            self.map_err(|error| error.to_string())
+        }
+    }
+
+    defaults!(
+        __pomme_unload,
+        __pomme_tick_start,
+        __pomme_tick_end,
+        __pomme_join,
+        __pomme_disconnect,
+        __pomme_resources_reloaded,
+        __pomme_config_changed
+    );
+}
+
+/// Writes a line to Pomme's log, tagged with the mod id.
+pub fn log(level: Level, message: &str) {
+    host_log::log(level, message);
+}
+
+pub fn trace(message: &str) {
+    log(Level::Trace, message);
+}
+
+pub fn debug(message: &str) {
+    log(Level::Debug, message);
+}
+
+pub fn info(message: &str) {
+    log(Level::Info, message);
+}
+
+pub fn warn(message: &str) {
+    log(Level::Warn, message);
+}
+
+pub fn error(message: &str) {
+    log(Level::Error, message);
+}
+
+/// Reads a manifest keybind by its `ids::KEY_*` constant. The state is that of
+/// the start of the frame the call runs in.
+pub mod keys {
+    use super::{Identifier, events, keybinds};
+
+    pub struct KeyMappingHelper;
+
+    impl KeyMappingHelper {
+        /// Claims a keybind of the manifest for the mod. Registration fails
+        /// when the manifest declares no such keybind.
+        #[must_use]
+        pub fn register_key_mapping(id: Identifier) -> KeyMapping {
+            events::check_key(id);
+            KeyMapping { id }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct KeyMapping {
+        id: Identifier,
+    }
+
+    impl KeyMapping {
+        #[must_use]
+        pub fn is_down(self) -> bool {
+            held(self.id)
+        }
+
+        #[must_use]
+        pub fn was_just_pressed(self) -> bool {
+            just_pressed(self.id)
+        }
+
+        /// The presses since the last call; a press is returned once.
+        #[must_use]
+        pub fn take_clicks(self) -> u32 {
+            take_clicks(self.id)
+        }
+    }
+
+    #[must_use]
+    pub fn held(key: Identifier) -> bool {
+        keybinds::held(key.path)
+    }
+
+    #[must_use]
+    pub fn just_pressed(key: Identifier) -> bool {
+        keybinds::just_pressed(key.path)
+    }
+
+    /// The presses since the last call; a press is returned once.
+    #[must_use]
+    pub fn take_clicks(key: Identifier) -> u32 {
+        keybinds::take_clicks(key.path)
+    }
+}
+
+/// A Rust type a manifest setting can be read as.
+pub trait SettingType: Sized {
+    fn from_setting(value: SettingValue) -> Option<Self>;
+}
+
+impl SettingType for bool {
+    fn from_setting(value: SettingValue) -> Option<Self> {
+        match value {
+            SettingValue::Boolean(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl SettingType for i64 {
+    fn from_setting(value: SettingValue) -> Option<Self> {
+        match value {
+            SettingValue::Integer(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl SettingType for f64 {
+    fn from_setting(value: SettingValue) -> Option<Self> {
+        match value {
+            SettingValue::Decimal(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl SettingType for String {
+    fn from_setting(value: SettingValue) -> Option<Self> {
+        match value {
+            SettingValue::Choice(value) | SettingValue::Text(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// A manifest setting, declared once as an `ids::SETTING_*` constant. `get`
+/// reads the player's current value, or the manifest default if the host has
+/// none.
+pub struct Setting<T> {
+    id: &'static str,
+    default: fn() -> T,
+}
+
+impl<T: SettingType> Setting<T> {
+    #[must_use]
+    pub const fn new(id: &'static str, default: fn() -> T) -> Self {
+        Self { id, default }
+    }
+
+    #[must_use]
+    pub fn get(&self) -> T {
+        settings::get(self.id)
+            .and_then(T::from_setting)
+            .unwrap_or_else(self.default)
+    }
+}
+
+/// A namespaced id such as `freecam:toggle`, named after Minecraft's
+/// `Identifier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Identifier {
+    pub namespace: &'static str,
+    pub path: &'static str,
+}
+
+impl Identifier {
+    #[must_use]
+    pub const fn new(namespace: &'static str, path: &'static str) -> Self {
+        Self { namespace, path }
+    }
+}
+
+impl fmt::Display for Identifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.namespace, self.path)
+    }
+}
+
+impl ActionResult {
+    /// Whether the result cancels the game's own handling: anything but
+    /// `Pass`.
+    #[must_use]
+    pub const fn is_cancel(self) -> bool {
+        !matches!(self, Self::Pass)
+    }
+}
+
+impl LocalPlayer {
+    /// The local player as of the start of the frame, or none outside a world.
+    /// Needs the `local_player` hook in the manifest; without it there is
+    /// never a player.
+    #[must_use]
+    pub fn get() -> Option<Self> {
+        bindings::pomme::mods::player::get()
+    }
+}
+
+impl InputFrame {
+    pub fn clear_movement(&mut self) {
+        self.forward = false;
+        self.backward = false;
+        self.left = false;
+        self.right = false;
+        self.jump = false;
+        self.sneak = false;
+        self.sprint = false;
+    }
+
+    pub fn clear_look(&mut self) {
+        self.look_yaw = 0.0;
+        self.look_pitch = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_displays_as_namespace_and_path() {
+        assert_eq!(
+            Identifier::new("freecam", "toggle").to_string(),
+            "freecam:toggle"
+        );
+    }
+
+    #[test]
+    fn setting_types_accept_only_their_own_variant() {
+        assert_eq!(f64::from_setting(SettingValue::Decimal(1.5)), Some(1.5));
+        assert_eq!(f64::from_setting(SettingValue::Integer(1)), None);
+        assert_eq!(i64::from_setting(SettingValue::Integer(3)), Some(3));
+        assert_eq!(bool::from_setting(SettingValue::Boolean(true)), Some(true));
+        assert_eq!(
+            String::from_setting(SettingValue::Choice("a".into())),
+            Some("a".into())
+        );
+        assert_eq!(
+            String::from_setting(SettingValue::Text("b".into())),
+            Some("b".into())
+        );
+        assert_eq!(String::from_setting(SettingValue::Boolean(true)), None);
+    }
+
+    #[test]
+    fn a_register_function_may_return_nothing_or_a_result() {
+        use lifecycle::RegisterResult;
+        assert_eq!(().into_register(), Ok(()));
+        assert_eq!(Ok::<(), String>(()).into_register(), Ok(()));
+        assert_eq!(
+            Err::<(), _>("bad config").into_register(),
+            Err("bad config".to_owned())
+        );
+    }
+
+    #[test]
+    fn clearing_the_frame_keeps_the_other_half() {
+        let mut frame = InputFrame {
+            forward: true,
+            backward: false,
+            left: true,
+            right: false,
+            jump: true,
+            sneak: false,
+            sprint: true,
+            look_yaw: 1.0,
+            look_pitch: 2.0,
+        };
+        frame.clear_movement();
+        assert!(!frame.forward && !frame.left && !frame.jump && !frame.sprint);
+        assert_eq!(frame.look_yaw, 1.0);
+        frame.clear_look();
+        assert_eq!((frame.look_yaw, frame.look_pitch), (0.0, 0.0));
+    }
+}

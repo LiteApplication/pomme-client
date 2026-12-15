@@ -1,0 +1,73 @@
+# A mod block drawn by an animated model: the cached tilt turns its arm and the speed spins its blades,
+# a block with a facing turns its model to it, and a block at its default values is drawn too.
+
+mods = ["pipes"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode spectator"
+
+[[step]]
+mod_block = { name = "pipes:rotor", at = [-34, -60, 33] }
+
+[[step]]
+mod_block = { name = "pipes:rotor", at = [-32, -60, 33], cache = { tilt = "3" } }
+
+[[step]]
+mod_block = { name = "pipes:rotor", at = [-30, -60, 33], cache = { tilt = "6" } }
+
+[[step]]
+mod_block = { name = "pipes:rotor", at = [-28, -60, 33], cache = { speed = "2" } }
+
+[[step]]
+expect = { block = "pipes:rotor", at = [-28, -60, 33] }
+
+[[step]]
+chat = "/tp @s -31.5 -58.5 30 0 20"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+screenshot = "row"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+mod_block = { name = "pipes:vane", at = [-34, -60, 36], properties = { facing = "north" }, cache = { tilt = "6" } }
+
+[[step]]
+mod_block = { name = "pipes:vane", at = [-32, -60, 36], properties = { facing = "east" }, cache = { tilt = "6" } }
+
+[[step]]
+mod_block = { name = "pipes:vane", at = [-30, -60, 36], properties = { facing = "south" }, cache = { tilt = "6" } }
+
+[[step]]
+mod_block = { name = "pipes:vane", at = [-28, -60, 36], properties = { facing = "west" }, cache = { tilt = "6" } }
+
+[[step]]
+chat = "/tp @s -31 -57 36.5 0 90"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 3000
+
+[[step]]
+screenshot = "facing"
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/fill -34 -60 33 -28 -60 36 minecraft:air"
+
+[[step]]
+chat = "/gamemode survival"

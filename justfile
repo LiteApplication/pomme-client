@@ -152,11 +152,11 @@ ci-fmt:
 ci-lint:
     @cargo clippy -p pomme-client --release --all-targets --no-default-features --features {{ lint_features }} -- -D warnings
     @cargo clippy -p pomme-protocol -p pomme-auth --release --all-targets --all-features -- -D warnings
-    @cargo clippy -p pomme-dirs -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p ingame-test -p protogen -p blockgen -p typegen --release --all-targets -- -D warnings
+    @cargo clippy -p pomme-dirs -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p pomme-sdk -p pomme-sdk-macros -p pomme-cargo -p ingame-test -p protogen -p blockgen -p typegen --release --all-targets -- -D warnings
 
 # Tests, in the dev profile (dependencies are optimised there).
 ci-test:
-    @cargo nextest run -p pomme-protocol -p pomme-dirs -p pomme-auth -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p ingame-test -p typegen -p protogen
+    @cargo nextest run -p pomme-protocol -p pomme-dirs -p pomme-auth -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p pomme-cargo -p ingame-test -p typegen -p protogen
     @cargo nextest run -p pomme-client --no-default-features
 
 # SteelMC's crate, the client with it, and the test that boots a real world.
@@ -164,6 +164,30 @@ ci-singleplayer:
     @cargo clippy -p pomme-singleplayer --release --all-targets -- -D warnings
     @cargo clippy -p pomme-client --release --all-targets --features {{ lint_features }} -- -D warnings
     @cargo nextest run -p pomme-singleplayer --run-ignored all
+
+# The mod SDK: macro compile-fail tests, then the example mod built for wasm32-wasip2 and run in the real host, and cargo pomme's new, pack and load of a mod.
+mod-sdk-test:
+    @cargo test -p pomme-sdk-macros -p pomme-sdk -p pomme-cargo -- --include-ignored
+    @cargo test -p pomme-client --lib -- --ignored a_loaded_mod
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/freecam/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/events/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/appleskin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/capabilities/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/overlay/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/payloads/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/pipes/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/gems/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/bridge/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/fabric-bridge/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/neoforge-bridge/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/vault/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo test --manifest-path pomme-sdk/examples/bridge/Cargo.toml
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/counter/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/reader/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/guard/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/observer/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/translator/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo test --manifest-path pomme-sdk/examples/appleskin/Cargo.toml
 
 # Regenerate a version's packet-id table from the decompiled reference.
 protogen version="26.3":

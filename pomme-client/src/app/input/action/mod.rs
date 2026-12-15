@@ -10,14 +10,50 @@ use super::InputKey::Keyboard;
 use super::{ActionId, DisplayText, InputKey, StringId};
 
 mod catalog;
+mod registry;
 
 pub use catalog::{Action, ActionCategory};
+pub use registry::{ActionRegistry, DynamicActionDef, DynamicActionHandle, RegisterError};
 
 /// Display metadata and explicit UI ordering for an action category.
 #[derive(Clone, Debug)]
 pub struct ActionCategoryMetadata {
     pub display: DisplayText<'static>,
     pub ui_order: i32,
+}
+
+/// Where the Key Binds screen files an action: one of vanilla's categories, or
+/// the free-form category a mod names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeybindCategory {
+    Catalog(ActionCategory),
+    Mod(String),
+}
+
+impl KeybindCategory {
+    /// Mod categories follow every catalog category.
+    const MOD_UI_ORDER: i32 = i32::MAX;
+
+    pub fn display_name(&self) -> Cow<'static, str> {
+        match self {
+            Self::Catalog(category) => category.display_name(),
+            Self::Mod(name) => Cow::Owned(name.clone()),
+        }
+    }
+
+    /// Category priority, then the name among mod categories.
+    pub fn sort_key(&self) -> (i32, &str) {
+        match self {
+            Self::Catalog(category) => (category.ui_order(), ""),
+            Self::Mod(name) => (Self::MOD_UI_ORDER, name),
+        }
+    }
+}
+
+impl From<ActionCategory> for KeybindCategory {
+    fn from(category: ActionCategory) -> Self {
+        Self::Catalog(category)
+    }
 }
 
 /// Persistent identity, display metadata and default inputs of an action.

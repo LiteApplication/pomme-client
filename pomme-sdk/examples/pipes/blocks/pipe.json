@@ -1,0 +1,17 @@
+{
+  "id": "pipe",
+  "hardness": 1.5,
+  "tint": "foliage",
+  "shapes": [
+    { "when": { "axis": "y" }, "collision": [[5, 0, 5, 11, 16, 11]], "outline": [[5, 0, 5, 11, 16, 11]] }
+  ],
+  "properties": [{ "name": "axis", "values": ["x", "y", "z"] }],
+  "cache": {
+    "fields": [
+      { "name": "arms", "type": "u8", "max": 63 },
+      { "name": "glow", "type": "bool" },
+      { "name": "mode", "type": "enum", "values": ["plain", "ribbed"], "default": "plain" }
+    ],
+    "invalidate_on": ["neighbour"]
+  }
+}

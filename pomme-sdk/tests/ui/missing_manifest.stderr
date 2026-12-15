@@ -1,0 +1,5 @@
+error: "no_such_manifest.json" was not found next to Cargo.toml
+ --> tests/ui/missing_manifest.rs:3:11
+  |
+3 | mod_main!("no_such_manifest.json");
+  |           ^^^^^^^^^^^^^^^^^^^^^^^

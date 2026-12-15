@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "appleskin",
+  "version": "1.0.0",
+  "name": "AppleSkin",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "draw_hud",
+    "item_tooltip",
+    "local_player"
+  ],
+  "keybinds": [
+    {
+      "id": "show_values",
+      "name": "Show food values in tooltips",
+      "default": "Left Shift",
+      "category": "AppleSkin"
+    }
+  ],
+  "settings": [
+    {
+      "id": "tooltips",
+      "type": "bool",
+      "label": "Food values in tooltips",
+      "category": "AppleSkin",
+      "default": true
+    },
+    {
+      "id": "tooltips_need_key",
+      "type": "bool",
+      "label": "Tooltips need the key held",
+      "category": "AppleSkin",
+      "default": false
+    },
+    {
+      "id": "saturation_overlay",
+      "type": "bool",
+      "label": "Saturation overlay",
+      "category": "AppleSkin",
+      "default": true
+    },
+    {
+      "id": "exhaustion_underlay",
+      "type": "bool",
+      "label": "Exhaustion underlay (estimate)",
+      "category": "AppleSkin",
+      "default": true
+    },
+    {
+      "id": "held_food_preview",
+      "type": "bool",
+      "label": "Held food preview",
+      "category": "AppleSkin",
+      "default": true
+    }
+  ]
+}

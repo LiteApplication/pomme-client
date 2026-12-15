@@ -879,6 +879,7 @@ impl MainMenu {
             TextTarget::WorldSearch => &mut self.world_search,
             TextTarget::WorldName => &mut self.world_name,
             TextTarget::WorldSeed => &mut self.world_seed,
+            TextTarget::ModText => &mut self.mods.text,
         }
     }
 
@@ -892,6 +893,7 @@ impl MainMenu {
             TextTarget::WorldSearch => &self.world_search,
             TextTarget::WorldName => &self.world_name,
             TextTarget::WorldSeed => &self.world_seed,
+            TextTarget::ModText => &self.mods.text,
         }
     }
 
@@ -907,6 +909,7 @@ impl MainMenu {
             (Screen::WorldList, 0) => Some(TextTarget::WorldSearch),
             (Screen::CreateWorld, 0) => Some(self.create.field_target()?),
             (Screen::EditWorld(_), 0) => Some(TextTarget::WorldName),
+            (Screen::OptionsModSettings(_), 0) => Some(TextTarget::ModText),
             _ => None,
         }
     }
@@ -933,7 +936,7 @@ impl MainMenu {
         }
     }
 
-    fn unfocus_current_field(&mut self) {
+    pub(super) fn unfocus_current_field(&mut self) {
         if let Some(t) = self.focused_field.and_then(|i| self.focus_target(i)) {
             self.field_mut(t).set_focused(false);
         }
@@ -1163,6 +1166,7 @@ pub(super) enum TextTarget {
     WorldSearch,
     WorldName,
     WorldSeed,
+    ModText,
 }
 
 fn push_undo(stack: &mut Vec<(u8, String)>, field_idx: u8, prev: String) {

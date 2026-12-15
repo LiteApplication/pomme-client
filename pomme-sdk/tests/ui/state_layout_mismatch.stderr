@@ -1,0 +1,5 @@
+error: the struct holds "x:f32,session:bytes" but the manifest declares "x:f64,session:bytes" for "camera", the struct's entry is {"name":"camera","layout":[["x","f32"],["session","bytes"]]}
+ --> tests/ui/state_layout_mismatch.rs:7:8
+  |
+7 | struct Camera {
+  |        ^^^^^^

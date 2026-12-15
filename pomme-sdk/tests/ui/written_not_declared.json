@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "demo",
+  "version": "1.0.0",
+  "wasm": "mod.wasm",
+  "hooks": ["build_view"],
+  "keybinds": [{ "id": "toggle", "category": "demo" }]
+}
