@@ -15,9 +15,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pomme_mods::{
-    AudioInput, CaptureBackend, Devices, FilePicker, NoPicker, Unavailable, VideoInput,
-};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use pomme_mods::NoPicker;
+use pomme_mods::{AudioInput, CaptureBackend, Devices, FilePicker, Unavailable, VideoInput};
 
 const WORKER_POLL: Duration = Duration::from_millis(50);
 
