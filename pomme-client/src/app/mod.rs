@@ -412,16 +412,19 @@ impl App {
             AppPhase::InGame {
                 gfx,
                 connection,
+                mut game,
                 world: world @ Some(_),
-                ..
-            } => leave_world(
-                &mut self.core,
-                gfx,
-                Panorama::new(),
-                connection,
-                world,
-                AfterSaving::Quit,
-            ),
+            } => {
+                mod_screens::close_screens(&mut self.core.mods, &mut game);
+                leave_world(
+                    &mut self.core,
+                    gfx,
+                    Panorama::new(),
+                    connection,
+                    world,
+                    AfterSaving::Quit,
+                )
+            }
             AppPhase::SavingWorld {
                 gfx,
                 panorama,
@@ -1510,15 +1513,19 @@ impl ApplicationHandler for App {
                                 world,
                             },
                             result @ (GameUpdateResult::ManualDisconnect
-                            | GameUpdateResult::ExitToTitle) => disconnect(
-                                core,
-                                gfx,
-                                Panorama::new(),
-                                connection,
-                                world,
-                                matches!(result, GameUpdateResult::ExitToTitle),
-                            ),
+                            | GameUpdateResult::ExitToTitle) => {
+                                mod_screens::close_screens(&mut core.mods, &mut game);
+                                disconnect(
+                                    core,
+                                    gfx,
+                                    Panorama::new(),
+                                    connection,
+                                    world,
+                                    matches!(result, GameUpdateResult::ExitToTitle),
+                                )
+                            }
                             GameUpdateResult::Disconnected { reason } => {
+                                mod_screens::close_screens(&mut core.mods, &mut game);
                                 core.menu.show_disconnect(
                                     Disconnection::lost(reason, world.is_some()),
                                     &core.input.key_bindings,
