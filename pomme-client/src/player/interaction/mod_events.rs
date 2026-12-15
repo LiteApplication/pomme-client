@@ -74,8 +74,7 @@ pub(super) fn block_target(
         z,
         face: face_name(hit.face).to_owned(),
         block: namespaced(registry.block_state_data(state).id()),
-        // TODO: true when the ray started inside the shape, as in the packet.
-        inside: false,
+        inside: hit.inside,
     }
 }
 
@@ -191,6 +190,7 @@ mod tests {
             block_pos: BlockPos::new(1, 64, 1),
             face: Direction::North,
             hit_point: glam::DVec3::new(1.5, 64.5, 1.0),
+            inside: false,
         };
         assert_eq!(
             block_target(&registry, &chunks, hit),
@@ -203,6 +203,19 @@ mod tests {
                 inside: false,
             }
         );
+    }
+
+    #[test]
+    fn a_block_target_says_whether_the_ray_started_inside_the_shape() {
+        let registry = BlockRegistry::native();
+        let chunks = ChunkStore::with_origin_chunk();
+        let hit = BlockHitResult {
+            block_pos: BlockPos::new(1, 64, 1),
+            face: Direction::Up,
+            hit_point: glam::DVec3::new(1.5, 64.5, 1.5),
+            inside: true,
+        };
+        assert!(block_target(&registry, &chunks, hit).inside);
     }
 
     #[test]

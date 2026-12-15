@@ -260,7 +260,6 @@ pub(crate) struct BlockStateData {
     blocks_motion: Option<bool>,
     #[allow(dead_code)]
     legacy_solid: Option<bool>,
-    #[allow(dead_code)]
     replaceable: Option<bool>,
     /// Direction ordinal bits for `isFaceSturdy(..., SupportType.FULL)`.
     // TODO: CENTER/RIGID support types and the interaction shape aren't dumped.
@@ -302,6 +301,11 @@ impl BlockStateData {
 
     pub(crate) fn properties(&self) -> &PropMap {
         &self.properties
+    }
+
+    /// Vanilla `BlockStateBase.canBeReplaced()`.
+    pub(crate) fn is_replaceable(&self) -> bool {
+        self.replaceable.unwrap_or(false)
     }
 
     pub(crate) fn is_air(&self) -> bool {
