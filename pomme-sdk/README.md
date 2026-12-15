@@ -293,8 +293,10 @@ with its nutrition, saturation and effects).
 
 `LocalPlayer::get()` is a read-only copy of the player for a mod that declares
 `local_player`: health, food, saturation, armor, game mode, position, held items and effects.
-The client does not know the exhaustion, so `exhaustion` is always `None`: vanilla servers do not
-send it. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_player`) act as the
+Vanilla servers never send the food exhaustion, so `exhaustion_estimate` is the client's estimate:
+it replays what vanilla adds (sprinting and swimming distance, jumping, attacks, breaking blocks,
+damage, natural regeneration) and takes away at 4 as `FoodData.tick` does. It drifts when the
+server does something the client cannot see. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_player`) act as the
 player between frames, a few per call; a mod cannot move the player or edit the inventory
 beyond that (input filtering already rewrites movement).
 

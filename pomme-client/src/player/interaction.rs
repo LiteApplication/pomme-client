@@ -26,6 +26,7 @@ use crate::particle::ParticleStore;
 use crate::physics::aabb::{self, Aabb, Axis, Face};
 use crate::physics::block_shape::{self, LocalBox};
 use crate::player::entity_interact::{self, Clicker, Taken, Target};
+use crate::player::exhaustion::{ATTACK_EXHAUSTION, BREAK_EXHAUSTION};
 use crate::player::inventory::item_resource_name;
 use crate::player::item_cooldowns::ItemCooldowns;
 use crate::position::BlockPos;
@@ -271,6 +272,8 @@ pub struct InteractionState {
     last_teleport_seq: u32,
     pending_predictions: HashMap<BlockPos, ServerVerifiedState>,
     fuel_clicks: Vec<FuelClick>,
+    /// The food exhaustion of the attacks and breaks since the last tick.
+    exhaustion: f32,
     is_destroying: bool,
     destroy_pos: BlockPos,
     /// Held stack captured when the break started, vanilla `destroyingItem`;
@@ -309,6 +312,7 @@ impl InteractionState {
             last_teleport_seq: 0,
             pending_predictions: HashMap::new(),
             fuel_clicks: Vec::new(),
+            exhaustion: 0.0,
             is_destroying: false,
             destroy_pos: BlockPos {
                 x: -1,
@@ -358,6 +362,12 @@ impl InteractionState {
         }
     }
 
+    /// The food exhaustion of what was attacked and broken since the last
+    /// call.
+    pub fn take_exhaustion(&mut self) -> f32 {
+        std::mem::take(&mut self.exhaustion)
+    }
+
     pub fn on_teleport(&mut self) {
         self.last_teleport_seq = self.seq;
     }
@@ -376,6 +386,7 @@ impl InteractionState {
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
     ) {
+        self.exhaustion += BREAK_EXHAUSTION;
         self.retain_known_server_state(pos, state, player_pos);
         chunks.set_block_state(
             pos.x,
@@ -790,6 +801,7 @@ impl InteractionState {
     /// on into a block waits the break cooldown.
     fn attack(&mut self, sender: &PacketSender, entity_id: i32, creative: bool) {
         sender.send_raw(wire::encode_attack(entity_id));
+        self.exhaustion += ATTACK_EXHAUSTION;
         self.attack_strength_ticker = 0;
         if creative {
             self.destroy_delay = DESTROY_COOLDOWN;

@@ -527,6 +527,7 @@ fn jump_from_ground(
     sin_y_rot: f32,
     cos_y_rot: f32,
 ) {
+    player.exhaustion.jumped(player.game_mode, player.sprinting);
     // `LivingEntity.getJumpPower`.
     let jump_power = player.attribute(AttributeKind::JumpStrength) as f32
         * block_jump_factor(player, world, tags)

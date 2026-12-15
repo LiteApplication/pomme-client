@@ -43,6 +43,7 @@ use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, MenuId, NetworkEvent};
 use crate::physics::movement;
 use crate::player::LocalPlayer;
+use crate::player::exhaustion::Travel;
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::renderer::Renderer;
@@ -5159,6 +5160,25 @@ impl AppCore {
         game.player
             .tick_body_rotation(dx, dz, game.interaction.arm_swinging());
         game.player.drop_spam.tick();
+        let travel = Travel {
+            dx,
+            dy: game.player.position.y - game.player.prev_position.y,
+            dz,
+            passenger: game.riding_vehicle_id.is_some(),
+            swimming: game.player.swimming,
+            eyes_in_water: game.player.eyes_in_water,
+            in_water: game.player.in_water,
+            on_climbable: movement::on_climbable(
+                &game.player,
+                &game.chunk_store,
+                game.block_registry.block_state_table(),
+                game.block_registry.tags(),
+            ),
+            on_ground: game.player.on_ground,
+            sprinting: game.player.sprinting,
+        };
+        game.player
+            .tick_exhaustion(travel, game.interaction.take_exhaustion());
 
         // The rest of `LocalPlayer.rideTick`: seated, turned with a boat, and
         // its keys left for the boat's next tick (`AbstractBoat.setInput`).
