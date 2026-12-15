@@ -595,6 +595,7 @@ impl InputState {
                     } else if !game.paused
                         && !game.dead
                         && !game.full_screen_open()
+                        && game.mod_screen.is_none()
                         && game.player.game_mode != 3
                         && !game.chat.is_open()
                         && game.game_mode_switcher.is_none()
@@ -617,6 +618,9 @@ impl InputState {
                         should_apply_cursor_grab = true;
                     } else if game.sign_editor.is_some() {
                         game.close_sign_editor(&connection.packet_tx);
+                        should_apply_cursor_grab = true;
+                    } else if game.mod_screen.is_some() {
+                        game.mod_screen = None;
                         should_apply_cursor_grab = true;
                     } else if game.chunk_load_bench.is_some() {
                         // Cancel a running benchmark instead of opening the
