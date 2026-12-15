@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use pomme_mods::{KeyEvent, ModHost, RUNS_INTERPRETED, RawEvent};
+use pomme_mods::{ChatKind, KeyEvent, ModHost, RUNS_INTERPRETED, RawEvent, ReceivedChat};
 use tempfile::TempDir;
 
 mod common;
@@ -26,6 +26,14 @@ fn key(code: &str) -> RawEvent {
     })
 }
 
+fn received(text: &str) -> ReceivedChat {
+    ReceivedChat {
+        text: text.to_owned(),
+        sender: None,
+        kind: ChatKind::Game,
+    }
+}
+
 fn loaded() -> (TempDir, ModHost) {
     let dir = TempDir::new().expect("temp dir");
     put(&dir, GUARD, guard_wasm());
@@ -46,9 +54,15 @@ fn load_and_hook_call_times_on_this_engine() {
     for _ in 0..CALLS {
         assert!(!host.raw_input(&event).consumed());
     }
-    let per_call = started.elapsed() / CALLS;
+    let raw_input = started.elapsed() / CALLS;
+    let line = received("[shout] hello there");
+    let started = Instant::now();
+    for _ in 0..CALLS {
+        assert!(!host.chat_received(&line).outcome.consumed());
+    }
+    let chat = started.elapsed() / CALLS;
     println!(
-        "engine {} load {load_time:?} raw_input call {per_call:?}",
+        "engine {} load {load_time:?} raw_input call {raw_input:?} chat call {chat:?}",
         if RUNS_INTERPRETED { "pulley" } else { "native" }
     );
 }
