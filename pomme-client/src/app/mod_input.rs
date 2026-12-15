@@ -41,7 +41,7 @@ pub struct RawInput {
 }
 
 impl RawInput {
-    fn plain(event: RawEvent) -> Self {
+    pub fn plain(event: RawEvent) -> Self {
         Self {
             event,
             change: None,
@@ -168,7 +168,12 @@ pub fn mouse_button_name(button: MouseButton) -> String {
     }
 }
 
-fn key_input(code: KeyCode, pressed: bool, repeat: bool, modifiers: ModifiersState) -> RawInput {
+pub fn key_input(
+    code: KeyCode,
+    pressed: bool,
+    repeat: bool,
+    modifiers: ModifiersState,
+) -> RawInput {
     RawInput::press(
         RawEvent::Key(KeyEvent {
             code: format!("{code:?}"),
@@ -182,7 +187,7 @@ fn key_input(code: KeyCode, pressed: bool, repeat: bool, modifiers: ModifiersSta
     )
 }
 
-fn mouse_button_input(button: MouseButton, state: ElementState) -> RawInput {
+pub fn mouse_button_input(button: MouseButton, state: ElementState) -> RawInput {
     let pressed = state.is_pressed();
     RawInput::press(
         RawEvent::MouseButton(MouseButtonEvent {
@@ -197,7 +202,7 @@ fn mouse_button_input(button: MouseButton, state: ElementState) -> RawInput {
 
 /// A finger as a mod is told of it: its start is a press, its moves are
 /// repeats of it and its end or cancel is the release.
-fn touch_input(id: u64, phase: WinitTouchPhase, location: PhysicalPosition<f64>) -> RawInput {
+pub fn touch_input(id: u64, phase: WinitTouchPhase, location: PhysicalPosition<f64>) -> RawInput {
     let phase = match phase {
         WinitTouchPhase::Started => TouchPhase::Started,
         WinitTouchPhase::Moved => TouchPhase::Moved,
@@ -234,11 +239,11 @@ pub fn window_input(event: &WindowEvent, modifiers: ModifiersState) -> Option<Ra
     })
 }
 
-fn cursor_input(x: f64, y: f64) -> RawInput {
+pub fn cursor_input(x: f64, y: f64) -> RawInput {
     RawInput::plain(RawEvent::Cursor(CursorEvent { x, y }))
 }
 
-fn scroll_input(delta: MouseScrollDelta) -> RawInput {
+pub fn scroll_input(delta: MouseScrollDelta) -> RawInput {
     let (dx, dy) = input::scroll_amount(delta);
     RawInput::plain(RawEvent::Scroll(ScrollEvent {
         dx: f64::from(dx),
@@ -305,10 +310,68 @@ fn axis_kind(axis: Axis, value: f32) -> Option<GamepadKind> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use pomme_mods::{ModStorage, SettingValue, discover};
+
     use super::*;
 
     fn key(code: KeyCode, pressed: bool, repeat: bool) -> RawInput {
         key_input(code, pressed, repeat, ModifiersState::empty())
+    }
+
+    const OBSERVER: &str = "observer";
+
+    /// The observer example, built for wasm32-wasip2 and loaded into a fresh
+    /// profile with its `answer` setting set to `answer`.
+    fn observer_host(answer: &str) -> (tempfile::TempDir, ModHost) {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pomme-sdk/examples");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/mod-examples/client");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--release", "--target", "wasm32-wasip2"])
+            .current_dir(examples.join(OBSERVER))
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "the observer example builds");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let package = dir.path().join("mods").join(OBSERVER);
+        std::fs::create_dir_all(&package).expect("package dir");
+        std::fs::copy(
+            target.join("wasm32-wasip2/release/observer.wasm"),
+            package.join("mod.wasm"),
+        )
+        .expect("wasm");
+        std::fs::copy(
+            examples.join(OBSERVER).join("pomme.mod.json"),
+            package.join("pomme.mod.json"),
+        )
+        .expect("manifest");
+        let discovery = discover(&dir.path().join("mods"));
+        let storage = ModStorage::new(dir.path().join("mod-data"), dir.path().join("config"));
+        let mut host = ModHost::new(discovery.mods, &storage);
+        host.set_setting(OBSERVER, "answer", SettingValue::Choice(answer.to_owned()))
+            .expect("setting");
+        (dir, host)
+    }
+
+    #[test]
+    #[ignore = "builds the observer example for wasm32-wasip2"]
+    fn a_loaded_mod_that_consumes_input_keeps_it_from_the_game_until_it_passes_again() {
+        let (_dir, mut host) = observer_host("consume");
+        let mut gate = RawInputGate::default();
+        assert!(host.wants(Hook::RawInput));
+        assert!(!gate.delivers(&mut host, &key(KeyCode::KeyG, true, false)));
+        assert!(!gate.delivers(&mut host, &key(KeyCode::KeyG, true, true)));
+        assert!(!gate.delivers(&mut host, &key(KeyCode::KeyG, false, false)));
+        let finger = |phase| touch_input(1, phase, PhysicalPosition::new(4.0, 5.0));
+        assert!(!gate.delivers(&mut host, &finger(WinitTouchPhase::Started)));
+        assert!(!gate.delivers(&mut host, &finger(WinitTouchPhase::Ended)));
+        host.set_setting(OBSERVER, "answer", SettingValue::Choice("pass".to_owned()))
+            .expect("setting");
+        assert!(gate.delivers(&mut host, &key(KeyCode::KeyG, true, false)));
+        assert!(gate.delivers(&mut host, &key(KeyCode::KeyG, false, false)));
+        assert!(gate.delivers_text(&mut host, "g"));
     }
 
     #[test]

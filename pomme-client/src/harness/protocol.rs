@@ -84,6 +84,9 @@ pub enum Command {
     MouseUp {
         button: Mouse,
     },
+    /// A finger on the touch screen, which the mods with the `raw_input` hook
+    /// are told of.
+    Touch(Touch),
     ChatLog,
     /// A PNG of the next presented frame, written to `path`. Chat is cleared
     /// first, as F3+D clears it, unless `keep_chat` is set.
@@ -111,6 +114,24 @@ pub enum Command {
     /// Binds a mod's menu to the server's menu id `id` and has the server
     /// open it with `slots` filled, through the real open-screen path.
     ModMenu(ModMenu),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Finger `id` at `at`, in window pixels.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Touch {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub at: [f64; 2],
 }
 
 /// A mod container opened as a server would, with the items of its own slots.
