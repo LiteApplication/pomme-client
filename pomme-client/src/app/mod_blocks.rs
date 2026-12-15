@@ -5,12 +5,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use pomme_item::dynamic::ModItems;
 use pomme_mods::{
     BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction, SoundEvents,
     StateShape as ModStateShape,
 };
 
 use crate::app::core::AppCore;
+use crate::app::mod_items;
 use crate::app::phases::in_game::GameState;
 use crate::physics::block_shape::LocalBox;
 use crate::resources::packs::{ModAssets, ModRepositorySource};
@@ -52,7 +54,7 @@ struct OwnedDefinition {
 
 fn block_pack_mods(mods: &ModHost) -> impl Iterator<Item = &ModPackage> {
     mods.enabled_packages()
-        .filter(|package| !package.blocks.blocks.is_empty())
+        .filter(|package| !package.blocks.blocks.is_empty() || !package.items.items.is_empty())
 }
 
 fn push_reaction(reaction: ModPushReaction) -> PushReaction {
@@ -99,6 +101,8 @@ fn assets_of(package: &ModPackage) -> ModAssets {
             files.push((path, model_blockstate(model)));
         }
     }
+    let item_files = mod_items::assets(package, &files);
+    files.extend(item_files);
     if let Some(tints) = tints_file(package) {
         files.push((BLOCK_TINTS_FILE.to_owned(), tints));
     }
@@ -326,6 +330,7 @@ impl ModBlocks {
         let wanted: Vec<(String, Vec<OwnedDefinition>)> = block_pack_mods(mods)
             .map(|package| (package.manifest.id.clone(), self.definitions(package)))
             .collect();
+        ModItems::register(&mod_items::definitions(block_pack_mods(mods)));
         let reload = self.register(definitions, wanted);
         let notice = reload.needs_rejoin();
         for (name, error) in &reload.rejected {

@@ -5,7 +5,6 @@
 //! never item dup/loss.
 
 use pomme_item::components::{BundleContents, EquipmentSlot, Equippable};
-use pomme_item::defaults::ItemKindExt;
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_mods::{INVENTORY_TARGET, SlotRule};
 use pomme_registry::builtin::ItemKind;
@@ -337,10 +336,10 @@ impl ContainerKind<'_> {
             (Self::Mod(rules), _) => rules
                 .get(s)
                 .and_then(|rule| rule.max_stack)
-                .map_or(item.kind.max_stack_size(), |limit| {
-                    item.kind.max_stack_size().min(i32::from(limit))
+                .map_or(item.default_max_stack_size(), |limit| {
+                    item.default_max_stack_size().min(i32::from(limit))
                 }),
-            _ => item.kind.max_stack_size(),
+            _ => item.default_max_stack_size(),
         }
     }
 
@@ -638,7 +637,7 @@ fn apply_op(
                 && let Some(ItemStack::Present(d)) = menu.get(c.slot as usize)
             {
                 let mut full = d.clone();
-                full.count = full.kind.max_stack_size();
+                full.count = full.default_max_stack_size();
                 *cursor = ItemStack::Present(full);
             }
         }
@@ -728,7 +727,7 @@ fn pickup_click(
         // `allowModification`).
         let room = carried
             .as_present()
-            .map_or(0, |c| c.kind.max_stack_size() - c.count);
+            .map_or(0, |c| c.default_max_stack_size() - c.count);
         if room >= slot_item.count() {
             merge_into(&mut carried, &mut slot_item);
         }
@@ -1204,7 +1203,7 @@ pub fn merchant_result_click(
                 if cursor.is_empty() {
                     *cursor = take(trade, &mut menu);
                 } else if same_item(cursor, &menu[s])
-                    && cursor.count() + menu[s].count() <= cursor.kind().max_stack_size()
+                    && cursor.count() + menu[s].count() <= cursor.default_max_stack_size()
                 {
                     let mut taken = take(trade, &mut menu);
                     merge_into(cursor, &mut taken);
@@ -1303,7 +1302,7 @@ fn merchant_fill_payment(menu: &mut Menu, slot: usize, cost: &crate::trade::Item
         if payment.is_present() && !same_item(&menu[from], &payment) {
             continue;
         }
-        let max = held.kind.max_stack_size();
+        let max = held.default_max_stack_size();
         let moved = (max - payment.count()).min(held.count);
         let filled = with_count(held.clone(), payment.count() + moved);
         shrink_slot(menu, from, moved);
@@ -1350,7 +1349,7 @@ fn move_item_stack_to(
 
     if moving
         .as_present()
-        .is_some_and(|d| d.kind.max_stack_size() > 1)
+        .is_some_and(|d| d.default_max_stack_size() > 1)
     {
         for &i in &indices {
             if moving.is_empty() {
@@ -1403,7 +1402,7 @@ fn pickup_all(kind: ContainerKind, menu: &mut Menu, cursor: &mut ItemStack, slot
     let Some(ItemStack::Empty) = menu.get(slot) else {
         return;
     };
-    let max = carried.kind.max_stack_size();
+    let max = carried.default_max_stack_size();
     for pass in 0..2 {
         for s in 0..menu.len() {
             if Some(s) == kind.crafting_result_slot() || kind.take_only(s) {
@@ -1430,7 +1429,7 @@ fn pickup_all(kind: ContainerKind, menu: &mut Menu, cursor: &mut ItemStack, slot
 
 fn merge_into(dst: &mut ItemStack, src: &mut ItemStack) {
     if let (ItemStack::Present(d), ItemStack::Present(s)) = (&mut *dst, &mut *src) {
-        let moved = (d.kind.max_stack_size() - d.count).max(0).min(s.count);
+        let moved = (d.default_max_stack_size() - d.count).max(0).min(s.count);
         d.count += moved;
         s.count -= moved;
     }

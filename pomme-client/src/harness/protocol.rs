@@ -114,6 +114,9 @@ pub enum Command {
     /// Binds a mod's menu to the server's menu id `id` and has the server
     /// open it with `slots` filled, through the real open-screen path.
     ModMenu(ModMenu),
+    /// Binds a mod item to a server id past the vanilla ones and puts `count`
+    /// of it in a slot of the player inventory, on the client only.
+    ModItem(ModItem),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -157,6 +160,16 @@ pub struct ModMenuSlot {
 
 fn one() -> i32 {
     1
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModItem {
+    pub name: String,
+    /// The vanilla `Inventory` slot: 0 to 8 the hotbar, 9 to 35 the rows.
+    pub slot: u32,
+    #[serde(default = "one")]
+    pub count: i32,
 }
 
 /// A mod block set on the client at `at`, with the given property values.

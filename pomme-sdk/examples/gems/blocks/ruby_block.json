@@ -1,0 +1,5 @@
+{
+  "id": "ruby_block",
+  "hardness": 3,
+  "model": "gems:block/ruby_block"
+}

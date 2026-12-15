@@ -1,10 +1,10 @@
 //! A bridge for a test server: it sends `bridge:sync` with one line per block,
-//! `<block>;<first state>;<property>=<value>,<value>|<property>=...`, and the
-//! bridge binds each. A loader's bridge does the same from its own registry
+//! `<block>;<first state>;<property>=<value>,<value>|<property>=...`, or per item,
+//! `item <item> <id>`, and the bridge binds each. A loader's bridge does the same from its own registry
 //! sync packets.
 
 use pomme_sdk::network::ClientPlayNetworking;
-use pomme_sdk::registry::bind_block;
+use pomme_sdk::registry::{bind_block, bind_item};
 use pomme_sdk::{lifecycle, mod_main, warn};
 
 mod_main!("pomme.mod.json");
@@ -13,6 +13,11 @@ struct Line<'a> {
     block: &'a str,
     first_state: u32,
     properties: Vec<(&'a str, Vec<&'a str>)>,
+}
+
+fn parse_item(line: &str) -> Option<(&str, u32)> {
+    let (item, id) = line.strip_prefix("item ")?.split_once(' ')?;
+    Some((item, id.parse().ok()?))
 }
 
 fn parse(line: &str) -> Option<Line<'_>> {
@@ -43,6 +48,17 @@ fn register() {
             return;
         };
         for line in text.lines() {
+            if line.starts_with("item ") {
+                match parse_item(line) {
+                    Some((item, id)) => {
+                        if let Err(error) = bind_item(item, id) {
+                            warn(&format!("{item} not bound: {error:?}"));
+                        }
+                    }
+                    None => warn(&format!("bad sync line {line:?}")),
+                }
+                continue;
+            }
             let Some(line) = parse(line) else {
                 warn(&format!("bad sync line {line:?}"));
                 continue;
@@ -61,7 +77,14 @@ fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, parse_item};
+
+    #[test]
+    fn an_item_line_has_an_item_and_an_id() {
+        assert_eq!(parse_item("item gems:ruby 1048576"), Some(("gems:ruby", 1_048_576)));
+        assert_eq!(parse_item("item gems:ruby"), None);
+        assert_eq!(parse_item("gems:ruby 5"), None);
+    }
 
     #[test]
     fn a_line_has_a_block_a_first_state_and_properties() {

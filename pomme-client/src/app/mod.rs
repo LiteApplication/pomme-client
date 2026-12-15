@@ -15,6 +15,7 @@ pub(crate) mod mod_examples;
 pub mod mod_host;
 pub(crate) mod mod_hud;
 pub(crate) mod mod_input;
+pub(crate) mod mod_items;
 pub(crate) mod mod_screens;
 pub(crate) mod mod_sound;
 pub(crate) mod phantom;
@@ -195,6 +196,7 @@ fn leave_world(
     core.forget_companion_check();
     mod_host::end_connection(&mut core.input, &mut core.mods);
     core.block_definitions.clear_block_bindings();
+    pomme_item::dynamic::ModItems::clear_bindings();
     core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;
