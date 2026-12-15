@@ -257,7 +257,9 @@ fn gamepad_kind(event: &EventType) -> Option<(GamepadKind, Option<(Button, bool)
         EventType::Connected => (GamepadKind::Connected(true), None),
         EventType::Disconnected => (GamepadKind::Connected(false), None),
         EventType::ButtonPressed(button, _) => (button_kind(button, true)?, Some((button, true))),
-        EventType::ButtonReleased(button, _) => (button_kind(button, false)?, Some((button, false))),
+        EventType::ButtonReleased(button, _) => {
+            (button_kind(button, false)?, Some((button, false)))
+        }
         EventType::AxisChanged(axis, value, _) => (axis_kind(axis, value)?, None),
         _ => return None,
     })
@@ -325,7 +327,10 @@ mod tests {
         .into_iter()
         .map(mouse_button_name)
         .collect();
-        assert_eq!(names, ["left", "right", "middle", "back", "forward", "other-7"]);
+        assert_eq!(
+            names,
+            ["left", "right", "middle", "back", "forward", "other-7"]
+        );
     }
 
     #[test]

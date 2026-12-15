@@ -25,11 +25,11 @@ use crate::app::input::{
 };
 use crate::app::level_load::ReadyInputs;
 use crate::app::mod_blocks::{ModBlocks, apply_block_bindings};
+use crate::app::mod_chat::{self, Outgoing};
 use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::mod_chat::{self, Outgoing};
 use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host, mod_screens};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};

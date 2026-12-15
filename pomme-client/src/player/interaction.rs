@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use glam::{DVec3, Vec3};
 use pomme_block::BlockState;
 use pomme_item::ItemStackData;
-use pomme_mods::{ActionResult, ModHost};
 use pomme_item::components::{
     BlocksAttacks, ChargedProjectiles, Consumable, EquipmentSlot, Equippable, Food,
     ItemUseAnimation, KineticWeapon, MinimumAttackCharge, UseEffects,
 };
+use pomme_mods::{ActionResult, ModHost};
 pub use pomme_protocol::serverbound::InteractionHand;
 use pomme_protocol::serverbound::{BlockHit, GamePacket, PlayerAction as Action};
 use pomme_protocol::wire;
@@ -599,27 +599,27 @@ impl InteractionState {
                         effects: &mut BreakEffects,
                         dirty_chunks: &mut Vec<BlockPos>| {
             let success = this.start_use_item(
-                    block_registry,
-                    mods,
-                    sender,
-                    audio,
-                    chunks,
-                    player_pos,
-                    player_aabb,
-                    eye_pos,
-                    look,
-                    hands,
-                    food,
-                    creative,
-                    input.performing_action(input::Action::Sneak),
-                    entity_use,
-                    effects,
-                    dirty_chunks,
-                );
-                if success {
-                    let _ = input.weak_rumble_for_instant();
-                }
-            };
+                block_registry,
+                mods,
+                sender,
+                audio,
+                chunks,
+                player_pos,
+                player_aabb,
+                eye_pos,
+                look,
+                hands,
+                food,
+                creative,
+                input.performing_action(input::Action::Sneak),
+                entity_use,
+                effects,
+                dirty_chunks,
+            );
+            if success {
+                let _ = input.weak_rumble_for_instant();
+            }
+        };
         // Vanilla `handleKeybinds`: while an item is in use, letting go of
         // use sends RELEASE_USE_ITEM (an early cancel; consumables finish on
         // the server's own timer) and the queued clicks are dropped.
