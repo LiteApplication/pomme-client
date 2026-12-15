@@ -348,6 +348,31 @@ interface screens {
     /// `<mod id>:<name>` of a screen its mod opened. The rectangle is the
     /// panel every returned coordinate is relative to; for the pause menu and
     /// a plain mod screen it is the whole gui area.
+    record slot-place {
+        index: u32,
+        x: s32,
+        y: s32,
+        inventory: bool,
+    }
+
+    record rect {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+    }
+
+    /// What a vanilla container's screen holds, relative to the panel: its
+    /// menu (`minecraft:chest`, `minecraft:furnace`, `minecraft:merchant`, ...),
+    /// the title, every slot with the menu slot index it shows (`inventory` is
+    /// the player's own rows and hotbar), and the rectangle those fill.
+    record container-layout {
+        menu: string,
+        title: string,
+        slots: list<slot-place>,
+        inventory: rect,
+    }
+
     record screen-frame {
         screen: string,
         width: s32,
@@ -359,6 +384,8 @@ interface screens {
         mouse-x: s32,
         mouse-y: s32,
         ticks: u64,
+        /// Set for a vanilla container's screen.
+        container: option<container-layout>,
     }
 
     record button {

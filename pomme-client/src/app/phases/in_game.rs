@@ -63,6 +63,8 @@ use crate::renderer::pipelines::sign_text::{SignFace, SignRenderInfo};
 use crate::renderer::{Renderer, SkyState, apply_look_delta, look_delta};
 use crate::resources::managers::ResourceManager;
 use crate::ui::chat::{ChatState, ChatUiAction};
+use crate::ui::container::panel_at;
+use crate::ui::container_geometry::geometry;
 use crate::ui::death::{self, DeathAction};
 use crate::ui::debug_entries::{self, DebugColumns, DebugEntryInput};
 use crate::ui::pause::{self, PauseAction, PauseScreen};
@@ -160,6 +162,29 @@ impl ContainerScreen {
             MenuKind::Stonecutter => Self::Stonecutter,
             MenuKind::Merchant => Self::Merchant,
             _ => return None,
+        })
+    }
+
+    /// The menu mods know this screen by; none for a mod's container.
+    pub fn menu_name(self) -> Option<&'static str> {
+        use crate::ui::furnace::FurnaceVariant;
+        Some(match self {
+            Self::CraftingTable => "minecraft:crafting",
+            Self::Furnace(FurnaceVariant::Furnace) => "minecraft:furnace",
+            Self::Furnace(FurnaceVariant::BlastFurnace) => "minecraft:blast_furnace",
+            Self::Furnace(FurnaceVariant::Smoker) => "minecraft:smoker",
+            Self::Chest { .. } => "minecraft:chest",
+            Self::ShulkerBox => "minecraft:shulker_box",
+            Self::Anvil => "minecraft:anvil",
+            Self::Enchantment => "minecraft:enchantment",
+            Self::Hopper => "minecraft:hopper",
+            Self::Dispenser => "minecraft:dispenser",
+            Self::BrewingStand => "minecraft:brewing_stand",
+            Self::Crafter => "minecraft:crafter",
+            Self::Smithing => "minecraft:smithing",
+            Self::Stonecutter => "minecraft:stonecutter",
+            Self::Merchant => "minecraft:merchant",
+            Self::Mod => return None,
         })
     }
 
@@ -4794,6 +4819,7 @@ pub fn update_game(
                 cursor,
                 pressed: clicked,
                 ticks: game.tick_count,
+                container: None,
             };
             mod_screens::widgets(core, &mut gfx.renderer, &spec)
         } else {
@@ -4825,6 +4851,7 @@ pub fn update_game(
             cursor: core.input.cursor_pos(),
             pressed: core.input.left_just_pressed(),
             ticks: game.tick_count,
+            container: None,
         };
         elements.push(MenuElement::BlurBackground);
         common::push_menu_background(&mut elements, sw, sh);
@@ -4908,11 +4935,40 @@ pub fn update_game(
                 cursor,
                 pressed: raw_left,
                 ticks: game.tick_count,
+                container: None,
             };
             let widgets = mod_screens::widgets(core, &mut gfx.renderer, &spec);
             let background = mod_screens::background(core, &mut gfx.renderer, &layout);
             (panel, background, widgets)
         });
+        let main_x_offset = recipe_frame.map_or(0.0, |frame| frame.main_x_offset);
+        let hide_main_for_book = recipe_frame.is_some_and(|frame| frame.visible && frame.narrow);
+        let vanilla_widgets = game
+            .open_container
+            .as_ref()
+            .filter(|_| !hide_main_for_book)
+            .and_then(|container| {
+                let menu = container.screen.menu_name()?;
+                let geometry = geometry(container.screen.click_kind())?;
+                let [width, height] = geometry.size.map(|side| side as f32);
+                let panel = panel_at(sw, sh, gs, width, height, main_x_offset);
+                let spec = mod_screens::WidgetSpec {
+                    screen: mod_screens::CONTAINER_SCREEN,
+                    screen_size: (sw, sh),
+                    origin: (panel.ox, panel.oy),
+                    size: (panel.w, panel.h),
+                    scale: panel.scale,
+                    cursor,
+                    pressed: raw_left,
+                    ticks: game.tick_count,
+                    container: Some(mod_screens::container_layout(
+                        menu,
+                        &container.title,
+                        &geometry,
+                    )),
+                };
+                Some(mod_screens::widgets(core, &mut gfx.renderer, &spec))
+            });
         let book_blocks_pointer = recipe_context
             .as_ref()
             .zip(recipe_frame.as_ref())
@@ -4930,7 +4986,10 @@ pub fn update_game(
             })
             || mod_screen_frame
                 .as_ref()
-                .is_some_and(|(_, _, widgets)| widgets.consumed);
+                .is_some_and(|(_, _, widgets)| widgets.consumed)
+            || vanilla_widgets
+                .as_ref()
+                .is_some_and(|widgets| widgets.consumed);
         // Key shortcuts stay quiet while a text field (anvil rename or recipe
         // search) types.
         let keys_live = !game.wants_text_input();
@@ -4972,12 +5031,10 @@ pub fn update_game(
         {
             connection.packet_tx.send(GamePacket::RenameItem { name });
         }
-        let main_x_offset = recipe_frame.map_or(0.0, |frame| frame.main_x_offset);
         let (mut effects, effect_tooltip) = game.screen_effects(sw, sh, gs, cursor, &|spans, s| {
             gfx.renderer.menu_spans_width(spans, s)
         });
         let recipe_book_visible = recipe_frame.is_some_and(|frame| frame.visible);
-        let hide_main_for_book = recipe_frame.is_some_and(|frame| frame.visible && frame.narrow);
         let mut deferred_recipe_cursor = pomme_item::ItemStack::Empty;
         let (clicked_outside, ops, hovered, pointer) = if hide_main_for_book {
             // `AbstractRecipeBookScreen`: a narrow screen with the book open
@@ -5338,6 +5395,10 @@ pub fn update_game(
             player_preview = Some(result.player_preview);
             (result.clicked_outside, result.ops, result.hovered, false)
         };
+
+        if let Some(widgets) = vanilla_widgets {
+            elements.extend(widgets.elements);
+        }
 
         if let Some((spec, _)) = recipe_context.as_ref()
             && ops
