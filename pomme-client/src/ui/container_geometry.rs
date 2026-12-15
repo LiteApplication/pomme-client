@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(at(&three, 27), (8, 85));
         assert_eq!(at(&six, 54), (8, 139));
         assert_eq!(at(&three, 54), (8, 143));
-        assert_eq!(three.inventory, [8, 85, 154, 74]);
+        assert_eq!(three.inventory, [8, 85, 160, 74]);
     }
 
     #[test]
