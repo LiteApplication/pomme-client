@@ -26,6 +26,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "test-harness")]
+use pomme_mods::Devices;
 use pomme_mods::WorldKey;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
@@ -538,7 +540,7 @@ impl App {
         if harness.is_some() {
             self.core.pause_on_lost_focus = false;
             self.core.test_window = true;
-            self.core.mods.set_devices(pomme_mods::Devices::default());
+            self.core.mods.set_devices(Devices::default());
         }
         self.harness = harness;
         self
