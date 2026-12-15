@@ -141,6 +141,14 @@ pub struct DimensionInfo {
 pub(crate) const PAINTING_VARIANT_REGISTRY: &str = "minecraft:painting_variant";
 pub(crate) const ENCHANTMENT_REGISTRY: &str = "minecraft:enchantment";
 
+/// The menu an open-screen packet names: one the game knows, or an id past
+/// its registry that a mod may have bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuId {
+    Vanilla(pomme_registry::builtin::MenuKind),
+    Wire(u32),
+}
+
 pub enum NetworkEvent {
     /// Ordered before login/configuration events on both transports.
     ProtocolSelected {
@@ -281,7 +289,7 @@ pub enum NetworkEvent {
     },
     OpenScreen {
         container_id: i32,
-        menu_type: pomme_registry::builtin::MenuKind,
+        menu: MenuId,
         title: String,
     },
     OpenSignEditor {

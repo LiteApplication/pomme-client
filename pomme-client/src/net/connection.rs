@@ -100,6 +100,9 @@ pub struct ConnectionHandle {
     pub event_rx: crossbeam_channel::Receiver<NetworkEvent>,
     pub packet_tx: PacketSender,
     pub task: tokio::task::JoinHandle<()>,
+    /// Lets the harness deliver an event as if the server had sent it.
+    #[cfg(feature = "test-harness")]
+    pub event_tx: crossbeam_channel::Sender<NetworkEvent>,
 }
 
 impl Drop for ConnectionHandle {
@@ -118,6 +121,8 @@ pub fn spawn_connection(rt: &tokio::runtime::Runtime, args: ConnectArgs) -> Conn
     let (packet_tx, packet_rx) = mpsc::unbounded_channel::<Outbound>();
     let game_packet_tx = packet_tx.clone();
     let packet_tx = PacketSender::new(packet_tx);
+    #[cfg(feature = "test-harness")]
+    let harness_event_tx = event_tx.clone();
     let task = rt.spawn(async move {
         if let Err(e) = connect_to_server(args, event_tx.clone(), game_packet_tx, packet_rx).await {
             tracing::error!("Network error: {e}");
@@ -129,6 +134,8 @@ pub fn spawn_connection(rt: &tokio::runtime::Runtime, args: ConnectArgs) -> Conn
         event_rx,
         packet_tx,
         task,
+        #[cfg(feature = "test-harness")]
+        event_tx: harness_event_tx,
     }
 }
 
