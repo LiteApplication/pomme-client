@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pomme_item::ItemStack;
+use pomme_item::dynamic::ModItems;
+use pomme_item::{ItemStack, ItemStackData};
 use pomme_mods::RawEvent;
 use pomme_registry::builtin::ItemKind;
 use serde_json::{Value, json};
@@ -113,6 +114,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         }
         Command::ModBlock(block) => set_mod_block(core, game, block),
         Command::ModMenu(menu) => open_mod_menu(core, game, connection, menu),
+        Command::ModItem(item) => give_mod_item(connection, item),
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Scroll { y } => {
             if game.gui_open() || game.options_from_game {
@@ -371,6 +373,28 @@ fn open_mod_menu(
             .try_send(event)
             .map_err(|error| error.to_string())?;
     }
+    Ok(Value::Null)
+}
+
+/// Server ids a mod item gets in the harness, past the vanilla ones.
+const HARNESS_ITEM_ID_BASE: u32 = 1 << 20;
+
+fn give_mod_item(connection: &ConnectionHandle, item: &protocol::ModItem) -> Result<Value, String> {
+    let id = ModItems::id_of(&item.name)
+        .ok_or_else(|| format!("{} is not a registered mod item", item.name))?;
+    if id.server_id().is_none() {
+        let server_id = HARNESS_ITEM_ID_BASE + ModItems::available().len() as u32;
+        ModItems::bind(&item.name, server_id)
+            .map_err(|error| format!("{}: {error:?}", item.name))?;
+    }
+    let stack = ItemStack::from(ItemStackData::of_mod(id, item.count));
+    connection
+        .event_tx
+        .try_send(NetworkEvent::PlayerInventorySlot {
+            index: item.slot,
+            item: stack,
+        })
+        .map_err(|error| error.to_string())?;
     Ok(Value::Null)
 }
 

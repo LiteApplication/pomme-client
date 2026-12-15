@@ -36,7 +36,7 @@ use crate::order::{
 use crate::overlay_control::{self, OverlayControl};
 use crate::payload::{self, ModPayloads, OutgoingPayload};
 use crate::player_control::{self, PlayerAction, PlayerControl};
-use crate::registry::{self, BlockBinding, MenuBinding, ModBindings};
+use crate::registry::{self, BlockBinding, ItemBinding, MenuBinding, ModBindings};
 use crate::screen_ui::{
     self, ScreenContribution, ScreenControl, ScreenFrame, ScreenRequest, ScreenUi, limit_screen,
 };
@@ -1192,6 +1192,8 @@ impl ModHost {
             .filter(|package| {
                 !package.blocks.blocks.is_empty()
                     || !package.blocks.problems.is_empty()
+                    || !package.items.items.is_empty()
+                    || !package.items.problems.is_empty()
                     || !package.screens.layouts.is_empty()
                     || !package.screens.problems.is_empty()
             })
@@ -2510,6 +2512,56 @@ impl ModHost {
             .collect()
     }
 
+    /// The item bindings the bridges made since the last call whose item an
+    /// enabled package of its mod declares, for the client to bind. The rest
+    /// are dropped: servers know items a client may not have.
+    pub fn take_item_bindings(&mut self) -> Vec<ItemBinding> {
+        let mut bindings = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            let taken = loaded.store.data_mut().bindings.take_items();
+            bindings.extend(
+                taken
+                    .into_iter()
+                    .map(|binding| (loaded.id().to_owned(), binding)),
+            );
+        });
+        bindings.retain(|(_, binding)| {
+            let known = self.declares_item(&binding.item);
+            if !known {
+                tracing::debug!("No mod declares the item {}", binding.item);
+            }
+            known
+        });
+        bindings
+            .into_iter()
+            .map(|(bridge, binding)| {
+                if let Some(loaded) = self.mods.iter().find(|loaded| loaded.id() == bridge) {
+                    loaded
+                        .store
+                        .data()
+                        .bindings
+                        .remember_items(std::slice::from_ref(&binding));
+                }
+                binding
+            })
+            .collect()
+    }
+
+    fn declares_item(&self, name: &str) -> bool {
+        name.split_once(':').is_some_and(|(mod_id, id)| {
+            self.enabled_packages()
+                .find(|package| package.manifest.id == mod_id)
+                .is_some_and(|package| package.items.items.iter().any(|item| item.id == id))
+        })
+    }
+
+    /// Notes that the connected server cannot give the mod's content what it
+    /// declares, for the Mods screen to say.
+    pub fn refuse_content(&mut self, mod_id: &str, reason: String) {
+        tracing::warn!("{reason}");
+        self.block_refusals.push((mod_id.to_owned(), reason));
+    }
+
     /// How many block states the server numbers, if a bridge declared it
     /// since the last call.
     pub fn take_state_count(&mut self) -> Option<u32> {
@@ -2757,6 +2809,7 @@ mod tests {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(root),
             blocks: BlockSet::default(),
+            items: crate::ItemSet::default(),
             screens: ScreenSet::default(),
         }
     }
@@ -4483,7 +4536,9 @@ mod tests {
                 "bound-blocks",
                 "declare-state-count",
                 "bound-state-count",
-                "bound-menus"
+                "bound-menus",
+                "bind-item",
+                "bound-items"
             ]
         );
         assert_eq!(functions("block-handler"), ["compute-cache"]);

@@ -5,7 +5,6 @@ use pomme_item::components::{
     self, Component as ItemComponent, CustomName, Damage, Dye, DyeColor, DyedColor, Enchantments,
     PotionContents, ProvidesTrimMaterial, Trim,
 };
-use pomme_item::defaults::ItemKindExt;
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_registry::builtin::{DataComponentKind, ItemKind, Potion};
 use pomme_registry::{DataRegistry, DataRegistryKey, Holder, Registry};
@@ -1394,7 +1393,7 @@ fn account_stack_data(data: &ItemStackData, counts: &mut HashMap<u32, u32>) {
     if data.count <= 0 {
         return;
     }
-    let count = data.count.min(data.kind.max_stack_size()) as u32;
+    let count = data.count.min(data.default_max_stack_size()) as u32;
     *counts.entry(data.kind.to_u32()).or_default() += count;
 }
 
@@ -1662,9 +1661,9 @@ fn slot_stacks(slot: &SlotDisplay, book: &RecipeBookState) -> Vec<ResolvedSlotSt
         SlotDisplay::ItemStack(template) => ItemKind::from_u32(template.item)
             .map(|kind| {
                 ResolvedSlotStack::plain(ItemStackData {
-                    kind,
                     count: template.count,
                     component_patch: template.components.clone(),
+                    ..ItemStackData::new(kind, 1)
                 })
             })
             .into_iter()
@@ -2694,9 +2693,9 @@ mod tests {
         let mut patch = pomme_item::ComponentPatch::default();
         patch.write(&Damage { amount: 1 });
         slots[9] = ItemStack::Present(ItemStackData {
-            kind: ItemKind::Diamond,
             count: 4,
             component_patch: patch,
+            ..ItemStackData::new(ItemKind::Diamond, 1)
         });
         assert!(!available_items(&slots, RecipeBookScreenSpec::player(0)).contains_key(&diamond));
 

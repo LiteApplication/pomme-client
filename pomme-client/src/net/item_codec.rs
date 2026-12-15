@@ -67,7 +67,7 @@ pub fn hashed_stack(
     let data = stack.as_present()?;
     let names = SessionNames(registries);
     let mut hashed = pomme_protocol::serverbound::HashedStack {
-        item: data.kind.to_u32(),
+        item: data.wire_item(),
         count: data.count,
         added: Vec::new(),
         removed: Vec::new(),

@@ -31,6 +31,7 @@ mod host;
 mod imports;
 #[cfg(feature = "host")]
 mod interaction;
+mod items;
 mod keys;
 mod manifest;
 mod order;
@@ -120,6 +121,7 @@ pub use interaction::{
     BlockTarget, EntityTarget, Hand, Interaction, PlaceBlockEvent, UseBlockEvent, UseEntityEvent,
     UseItemEvent,
 };
+pub use items::{ITEMS_DIR, ItemDef, ItemError, ItemProblem, ItemRarity, ItemSet, MAX_ITEMS};
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
 pub use manifest::{
     Capability, FRAMES_INSTANCE, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError,
@@ -142,7 +144,7 @@ pub use raw_input::{
     ScrollEvent, TouchEvent, TouchPhase,
 };
 #[cfg(feature = "host")]
-pub use registry::{BlockBinding, MenuBinding, layout_difference};
+pub use registry::{BlockBinding, ItemBinding, MenuBinding, layout_difference};
 #[cfg(feature = "host")]
 pub use screen_ui::{
     ContainerLayout, Rect, ScreenButton, ScreenContribution, ScreenFrame, ScreenRequest, ScreenUi,

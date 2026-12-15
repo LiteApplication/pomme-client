@@ -84,7 +84,7 @@ pub struct MerchantState {
 /// list replaced, which the container keeps until it next looks for one.
 enum ActiveOffer {
     Listed(usize),
-    Detached(Offer),
+    Detached(Box<Offer>),
 }
 
 impl MerchantState {
@@ -98,7 +98,7 @@ impl MerchantState {
         can_restock: bool,
     ) {
         if let Some(ActiveOffer::Listed(index)) = self.active_offer {
-            self.active_offer = Some(ActiveOffer::Detached(self.offers[index].clone()));
+            self.active_offer = Some(ActiveOffer::Detached(Box::new(self.offers[index].clone())));
         }
         self.offers = offers;
         self.level = level;

@@ -6,6 +6,7 @@ use simdnbt::owned::{NbtCompound, NbtTag};
 use simdnbt::{Mutf8Str, Mutf8String};
 
 use crate::components::{NbtComponent, nbt_component, nbt_int, parse_identifier};
+use crate::dynamic::ModItems;
 use crate::hash::Names;
 use crate::{ComponentPatch, ItemStack, ItemStackData};
 
@@ -25,14 +26,21 @@ impl ItemStack {
     }
 }
 
-/// An item by name; `None` for air, which no stack holds.
-pub(crate) fn item_kind(name: &Mutf8Str) -> Option<ItemKind> {
-    let kind = ItemKind::try_from(&parse_identifier(&name.to_str())?).ok()?;
-    (kind != ItemKind::Air).then_some(kind)
+/// A stack of one of an item by name; `None` for air, which no stack holds,
+/// and for an item nobody registered.
+fn item_base(name: &Mutf8Str) -> Option<ItemStackData> {
+    let identifier = parse_identifier(&name.to_str())?;
+    match ItemKind::try_from(&identifier) {
+        Ok(ItemKind::Air) => None,
+        Ok(kind) => Some(ItemStackData::new(kind, 1)),
+        Err(_) => {
+            ModItems::id_of(&identifier.to_string()).map(|item| ItemStackData::of_mod(item, 1))
+        }
+    }
 }
 
 pub(crate) fn current_stack(compound: &NbtCompound, names: &dyn Names) -> Option<ItemStack> {
-    let kind = item_kind(compound.get("id")?.string()?)?;
+    let base = item_base(compound.get("id")?.string()?)?;
     let count = match compound.get("count") {
         Some(tag) => nbt_int(tag).filter(|count| COUNT_RANGE.contains(count))?,
         None => 1,
@@ -43,19 +51,15 @@ pub(crate) fn current_stack(compound: &NbtCompound, names: &dyn Names) -> Option
         None => ComponentPatch::default(),
     };
     Some(ItemStack::from(ItemStackData {
-        kind,
         count,
         component_patch,
+        ..base
     }))
 }
 
 /// `ItemStackTemplate.CODEC`'s alternative: an item's name alone, as one.
 pub(crate) fn item_only_stack(name: &Mutf8String) -> Option<ItemStack> {
-    Some(ItemStack::from(ItemStackData {
-        kind: item_kind(name)?,
-        count: 1,
-        component_patch: ComponentPatch::default(),
-    }))
+    Some(ItemStack::from(item_base(name)?))
 }
 
 /// `DataComponentPatch.CODEC`: each component under its name, a removed one

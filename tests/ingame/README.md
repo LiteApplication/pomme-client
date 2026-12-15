@@ -93,7 +93,8 @@ an SDK example (`pomme-sdk/examples/<name>`): the runner copies its package and 
 wasm for wasip2 (`INGAME_TEST_NOBUILD=1` reuses a wasm already built). The `mod_menu` step
 (`menu`, `id`, `title`, `slots` as `{ slot, item, count }`) binds a mod's container
 to a menu id and delivers the open-menu and container-content events as a server would;
-`expect = { menu = "<mod>:<menu>" }` then names it, and a plain mod screen is named by its id.
+`expect = { menu = "<mod>:<menu>" }` then names it,
+`mod_item = { name, slot, count }` binds a mod item to a server id past the vanilla ones and puts it in a player inventory slot (0 to 8 the hotbar), on the client only; and a plain mod screen is named by its id.
 
 The harness feeds the mods' `raw_input` hook as a window does: `key_down`, `key_up`,
 `press`, `mouse_down`, `mouse_up`, `cursor`, `text`, `scroll` and `focus` go through it first, and a mod that

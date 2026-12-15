@@ -86,6 +86,7 @@ struct StepFile {
     chunk_arenas: Option<protocol::ChunkArenas>,
     mod_block: Option<protocol::ModBlock>,
     mod_menu: Option<protocol::ModMenu>,
+    mod_item: Option<protocol::ModItem>,
     hover: Option<protocol::Hover>,
     cursor: Option<[f32; 2]>,
     cursor_to_button: Option<String>,
@@ -515,6 +516,9 @@ impl StepFile {
         }
         if let Some(menu) = self.mod_menu {
             steps.push(Step::Run(Command::ModMenu(menu)));
+        }
+        if let Some(item) = self.mod_item {
+            steps.push(Step::Run(Command::ModItem(item)));
         }
         if let Some(arenas) = self.chunk_arenas {
             steps.push(Step::Run(Command::ChunkArenas(arenas)));
