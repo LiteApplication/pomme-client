@@ -2740,7 +2740,7 @@ impl AppCore {
 
     /// Runs `add` against a `ClientLevel` view of `game` that adds particles
     /// to the canonical engine.
-    fn add_level_particles(
+    pub(super) fn add_level_particles(
         &self,
         game: &GameState,
         renderer: &Renderer,

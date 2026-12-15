@@ -1,6 +1,8 @@
 //! The breeze's client tick from `Breeze.tick`: its ground and jump-trail
 //! block particles and the whirl it plays locally.
 
+use std::rc::Rc;
+
 use glam::DVec3;
 use pomme_block::BlockState;
 use pomme_registry::builtin::EntityKind;
@@ -9,8 +11,15 @@ use crate::app::phases::in_game::GameState;
 use crate::audio::{AudioEngine, CATEGORY_HOSTILE, SoundRef};
 use crate::entity::breeze::JUMP_TRAIL_PARTICLES_AMOUNT;
 use crate::physics::collision::CollisionWorld;
+use crate::particles::block_particle_option::BlockParticleOption;
+use crate::particles::particle_engine_access::ParticleEngineAccess;
+use crate::particles::types::ParticleType;
 use crate::physics::movement::on_pos_of;
 use crate::position::BlockPos;
+use crate::renderer::chunk::atlas::AtlasUVMap;
+use crate::world::block::block_colors::BlockColors;
+use crate::world::block::particle_appearance::BlockParticleAppearance;
+use crate::world::level::{LevelContext, ParticleStatus};
 
 /// `getOnPos`' nudge below the feet.
 const ON_POS_OFFSET: f32 = 1.0e-5;
@@ -35,28 +44,55 @@ fn ground_state(game: &GameState, feet: DVec3) -> BlockState {
     ))
 }
 
-fn add_block_particles(
-    game: &mut GameState,
-    pos: DVec3,
-    state: BlockState,
-    amount: u32,
+struct BlockParticles<'a> {
     camera_pos: DVec3,
-) {
-    for _ in 0..amount {
-        game.particle_store.add_block_particle(
-            pos,
-            state,
+    atlas: &'a AtlasUVMap,
+    engine_access: &'a dyn ParticleEngineAccess,
+    block_type: &'a Rc<ParticleType<BlockParticleOption>>,
+}
+
+impl BlockParticles<'_> {
+    fn add(&self, game: &GameState, pos: DVec3, state: BlockState, amount: u32) {
+        let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+        let colors = BlockColors::new(grass, foliage, dry);
+        let appearance = BlockParticleAppearance::new(
             game.block_registry.render_view(),
-            &game.chunk_store,
+            self.atlas,
+            &colors,
             &game.biome_climate,
-            camera_pos,
         );
+        let mut level = LevelContext::new(
+            &game.chunk_store,
+            &appearance,
+            game.block_registry.tags(),
+            self.camera_pos,
+            ParticleStatus::All,
+            game.level_runtime.get_random(),
+            self.engine_access,
+        );
+        let options = BlockParticleOption::new(Rc::clone(self.block_type), state);
+        for _ in 0..amount {
+            level.add_particle(&options, pos, DVec3::ZERO);
+        }
     }
 }
 
 /// Runs after the living entities tick: an age is the `tickCount`
 /// `Breeze.tick` sees, which `commonTick` has already counted up.
-pub(super) fn tick(audio: &mut AudioEngine, game: &mut GameState, camera_pos: DVec3) {
+pub(super) fn tick(
+    audio: &mut AudioEngine,
+    game: &mut GameState,
+    camera_pos: DVec3,
+    atlas: &AtlasUVMap,
+    engine_access: &dyn ParticleEngineAccess,
+    block_type: &Rc<ParticleType<BlockParticleOption>>,
+) {
+    let particles = BlockParticles {
+        camera_pos,
+        atlas,
+        engine_access,
+        block_type,
+    };
     let breezes: Vec<i32> = game
         .entity_store
         .living
@@ -78,17 +114,11 @@ pub(super) fn tick(audio: &mut AudioEngine, game: &mut GameState, camera_pos: DV
             && !is_passenger
             && !game.block_registry.block_state_data(state).is_invisible()
         {
-            add_block_particles(game, feet, state, out.ground_particles, camera_pos);
+            particles.add(game, feet, state, out.ground_particles);
         }
         if out.jump_trail {
             let centered = feet + velocity + DVec3::new(0.0, JUMP_TRAIL_LIFT, 0.0);
-            add_block_particles(
-                game,
-                centered,
-                state,
-                JUMP_TRAIL_PARTICLES_AMOUNT,
-                camera_pos,
-            );
+            particles.add(game, centered, state, JUMP_TRAIL_PARTICLES_AMOUNT);
         }
         if let Some(on_ground) = ambient {
             let event = if on_ground {

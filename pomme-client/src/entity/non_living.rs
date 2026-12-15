@@ -1930,6 +1930,10 @@ fn tick_firework(e: &mut NonLivingEntity, world: &TickWorld<'_>, trail: &mut Vec
     e.horizontal_collision = x_collision || z_collision;
     e.velocity = movement;
     update_rotation(e);
+    trail.push(FireworkTrail {
+        position: *e.position,
+        velocity_y: e.velocity.y,
+    });
 }
 
 /// `Projectile.updateRotation`.
@@ -1937,10 +1941,6 @@ fn update_rotation(e: &mut NonLivingEntity) {
     let (x_rot, y_rot) = movement_angles(e.velocity);
     e.x_rot = lerp_rotation(e.prev_x_rot, x_rot);
     e.y_rot = lerp_rotation(e.prev_y_rot, y_rot);
-    trail.push(FireworkTrail {
-        position: *e.position,
-        velocity_y: e.velocity.y,
-    });
 }
 
 /// `Entity.move`'s `xCollision` and `zCollision`: the asked `movement` was

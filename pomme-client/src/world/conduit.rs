@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use crate::entity::EntityStore;
 use crate::entity::dimensions::EntityDimensions;
-use crate::particle::{ParticleStore, ServerParticleKind};
 use crate::physics::movement::mth_sin;
 use crate::player::is_water_block;
 use crate::position::BlockPos;
@@ -184,15 +183,15 @@ impl ConduitTarget {
     }
 }
 
-/// `Level.tickBlockEntities` for the conduits the client has.
+/// `Level.tickBlockEntities` for the conduits the client has: the position and
+/// velocity of each `NAUTILUS` particle they add.
 pub fn tick_conduits(
     chunks: &mut ChunkStore,
     block_state_table: BlockStateTable,
     entities: &EntityStore,
-    particles: &mut ParticleStore,
     game_time: i64,
-    camera: DVec3,
-) {
+) -> Vec<(DVec3, DVec3)> {
+    let mut particles = Vec::new();
     for pos in chunks.block_entities.conduit_positions() {
         let shape = (game_time % ConduitState::SHAPE_PERIOD == 0).then(|| {
             let block_state = |at: BlockPos| chunks.get_block_state(at.x, at.y, at.z);
@@ -218,16 +217,9 @@ pub fn tick_conduits(
         let target = conduit
             .target
             .and_then(|uuid| ConduitTarget::of(entities, uuid));
-        conduit.tick(pos, shape, target, |at, velocity| {
-            particles.add_server_particle(
-                ServerParticleKind::Nautilus,
-                false,
-                at,
-                velocity,
-                camera,
-            );
-        });
+        conduit.tick(pos, shape, target, |at, velocity| particles.push((at, velocity)));
     }
+    particles
 }
 
 #[cfg(test)]
