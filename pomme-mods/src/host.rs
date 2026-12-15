@@ -21,7 +21,7 @@ use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
 use crate::disabled::{DISABLED_FILE, DisabledMods};
 use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
-    HudDrawn, HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
+    HudDrawn, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
 use crate::frames::FrameFilter;
