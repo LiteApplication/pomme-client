@@ -2904,6 +2904,7 @@ impl EntityStore {
             }
             (k, 16, Bool(b)) if is_baby_kind(k) => entity.is_baby = b,
             (k, 17, Bool(b)) if is_ageable_mob(k) => entity.age_locked = b,
+            (EntityKind::Tadpole, 17, Bool(b)) => entity.age_locked = b,
             (k, 20, Bool(b)) if is_nautilus(k) => entity.set_dashing(b),
             // Skeleton: powder-snow stray conversion; drives the vanilla
             // `isShaking` body jitter.
