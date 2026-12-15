@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use glam::{DVec3, Vec3};
 use pomme_block::BlockState;
 use pomme_item::ItemStackData;
+use pomme_mods::{ActionResult, ModHost};
 use pomme_item::components::{
     BlocksAttacks, ChargedProjectiles, Consumable, EquipmentSlot, Equippable, Food,
     ItemUseAnimation, KineticWeapon, MinimumAttackCharge, UseEffects,
@@ -37,6 +38,7 @@ use crate::world::block::sound::{BlockSounds, block_sounds_for_id};
 use crate::world::block::{BlockStateData, BlockStateTable};
 use crate::world::chunk::ChunkStore;
 
+mod mod_events;
 mod place_entity;
 use place_entity::{
     PlaceWorld, is_boat_item, is_item_frame_item, is_minecart_item, is_spawn_egg_item,
@@ -574,6 +576,7 @@ impl InteractionState {
         eyes_in_water: bool,
         legacy_mining: LegacyMiningEnchantments,
         entity_use: EntityUse,
+        mods: &mut ModHost,
         effects: &mut BreakEffects,
     ) -> Vec<BlockPos> {
         let mut dirty_chunks = Vec::new();
@@ -591,10 +594,13 @@ impl InteractionState {
             return dirty_chunks;
         }
 
-        let use_item =
-            |this: &mut Self, effects: &mut BreakEffects, dirty_chunks: &mut Vec<BlockPos>| {
-                let success = this.start_use_item(
+        let use_item = |this: &mut Self,
+                        mods: &mut ModHost,
+                        effects: &mut BreakEffects,
+                        dirty_chunks: &mut Vec<BlockPos>| {
+            let success = this.start_use_item(
                     block_registry,
+                    mods,
                     sender,
                     audio,
                     chunks,
@@ -626,6 +632,8 @@ impl InteractionState {
             for _ in 0..clicks.attack {
                 instant_attack |= self.start_attack(
                     block_registry,
+                    mods,
+                    entity_use,
                     chunks,
                     sender,
                     audio,
@@ -643,7 +651,7 @@ impl InteractionState {
                 );
             }
             for _ in 0..clicks.use_item {
-                use_item(self, effects, &mut dirty_chunks);
+                use_item(self, mods, effects, &mut dirty_chunks);
             }
             for _ in 0..clicks.pick {
                 self.pick_block_or_entity(sender, input.ctrl_held());
@@ -654,7 +662,7 @@ impl InteractionState {
             && self.use_delay == 0
             && self.using_item.is_none()
         {
-            use_item(self, effects, &mut dirty_chunks);
+            use_item(self, mods, effects, &mut dirty_chunks);
         }
 
         // Vanilla `continueAttack(!instantAttack && keyAttack.isDown())`.
@@ -666,6 +674,7 @@ impl InteractionState {
             if attack_down {
                 self.continue_attack(
                     block_registry,
+                    mods,
                     chunks,
                     sender,
                     audio,
@@ -779,6 +788,8 @@ impl InteractionState {
     fn start_attack(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
+        entity_use: EntityUse,
         chunks: &ChunkStore,
         sender: &PacketSender,
         audio: &AudioEngine,
@@ -811,6 +822,14 @@ impl InteractionState {
         };
         let hit = match self.target {
             Some(HitResult::Entity(hit)) => {
+                if let Some(result) = mod_events::cancelled(mods, || {
+                    mod_events::attack_entity(entity_use, hit.entity_id)
+                }) {
+                    if result == ActionResult::Success {
+                        self.swing(sender);
+                    }
+                    return false;
+                }
                 self.attack(sender, hit.entity_id, creative);
                 self.swing(sender);
                 let _ = input.weak_rumble_for_instant();
@@ -829,8 +848,9 @@ impl InteractionState {
             }
         };
 
-        self.start_destroy_block(
+        if let Some(result) = self.start_destroy_block(
             block_registry,
+            mods,
             hit,
             chunks,
             sender,
@@ -845,7 +865,12 @@ impl InteractionState {
             legacy_mining,
             effects,
             dirty_chunks,
-        );
+        ) {
+            if result == ActionResult::Success {
+                self.swing(sender);
+            }
+            return false;
+        }
         self.swing(sender);
         is_air(hit.block_pos)
     }
@@ -854,6 +879,7 @@ impl InteractionState {
     fn continue_attack(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         chunks: &ChunkStore,
         sender: &PacketSender,
         audio: &AudioEngine,
@@ -885,8 +911,9 @@ impl InteractionState {
             return;
         }
 
-        self.continue_destroy_block(
+        if let Some(result) = self.continue_destroy_block(
             block_registry,
+            mods,
             hit,
             chunks,
             sender,
@@ -901,7 +928,12 @@ impl InteractionState {
             legacy_mining,
             effects,
             dirty_chunks,
-        );
+        ) {
+            if result == ActionResult::Success {
+                self.swing(sender);
+            }
+            return;
+        }
         self.swing(sender);
     }
 
@@ -912,6 +944,7 @@ impl InteractionState {
     fn start_use_item(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         chunks: &ChunkStore,
@@ -948,7 +981,16 @@ impl InteractionState {
         // skips the block's own use.
         let suppress_block_use = sneaking && hands.iter().any(|h| h.stack.is_some());
         for (hand, held) in HANDS.into_iter().zip(hands) {
+            let vetoed = match self.target {
+                Some(HitResult::Entity(hit)) => mod_events::cancelled(mods, || {
+                    mod_events::use_entity(entity_use, hit.entity_id, hand)
+                }),
+                _ => None,
+            };
             let result = match self.target {
+                Some(HitResult::Entity(_)) if vetoed.is_some() => {
+                    vetoed.map_or(UseResult::Pass, mod_events::use_result)
+                }
                 // Vanilla `MultiPlayerGameMode.interact`: the packet goes
                 // out whatever the entity answers, and an entity that passes
                 // leaves the click to `useItem` (a shield raised at a zombie).
@@ -1004,6 +1046,7 @@ impl InteractionState {
                 }
                 Some(HitResult::Block(hit)) => self.use_item_on(
                     block_registry,
+                    mods,
                     sender,
                     audio,
                     &world,
@@ -1026,8 +1069,8 @@ impl InteractionState {
             let result = match (result, held.stack) {
                 (UseResult::Fail, _) => return false,
                 (UseResult::Pass, Some(stack)) if !entity_use.spectator => self.use_item(
-                    sender, audio, &world, player_pos, eye_pos, look, hand, stack, held, food,
-                    creative, effects,
+                    mods, sender, audio, &world, player_pos, eye_pos, look, hand, stack, held,
+                    food, creative, effects,
                 ),
                 (result, _) => result,
             };
@@ -1047,6 +1090,7 @@ impl InteractionState {
     fn use_item_on(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         world: &PlaceWorld,
@@ -1062,12 +1106,16 @@ impl InteractionState {
         look: LookDirection,
         dirty_chunks: &mut Vec<BlockPos>,
     ) -> UseResult {
+        if let Some(result) = mod_events::cancelled(mods, || {
+            mod_events::use_block(block_registry, world.chunks, hit, hand, held)
+        }) {
+            return mod_events::use_result(result);
+        }
         if !self.world_border.contains_block(hit.block_pos) {
             return UseResult::Fail;
         }
-        let chunks = world.chunks;
         self.seq += 1;
-        sender.send(GamePacket::UseItemOn {
+        let packet = GamePacket::UseItemOn {
             hand,
             hit: BlockHit {
                 pos: hit.block_pos.into(),
@@ -1079,7 +1127,58 @@ impl InteractionState {
                 world_border: false,
             },
             sequence: self.seq as i32,
-        });
+        };
+        let placed = self.use_or_place(
+            block_registry,
+            mods,
+            audio,
+            world,
+            hit,
+            hand,
+            place_block,
+            held,
+            item_tags,
+            suppress_block_use,
+            blocking_intent,
+            player_pos,
+            player_aabb,
+            look,
+            dirty_chunks,
+        );
+        match placed {
+            Ok(result) => {
+                sender.send(packet);
+                result
+            }
+            Err(result) => {
+                self.seq -= 1;
+                result
+            }
+        }
+    }
+
+    /// What a block click does locally, `Err` when a mod cancelled the
+    /// placement and the click's packet is not sent.
+    #[allow(clippy::too_many_arguments)]
+    fn use_or_place(
+        &mut self,
+        block_registry: &BlockRegistry,
+        mods: &mut ModHost,
+        audio: &AudioEngine,
+        world: &PlaceWorld,
+        hit: BlockHitResult,
+        hand: InteractionHand,
+        place_block: Option<BlockState>,
+        held: Option<&ItemStackData>,
+        item_tags: &ItemTags,
+        suppress_block_use: bool,
+        blocking_intent: bool,
+        player_pos: DVec3,
+        player_aabb: Aabb,
+        look: LookDirection,
+        dirty_chunks: &mut Vec<BlockPos>,
+    ) -> Result<UseResult, UseResult> {
+        let chunks = world.chunks;
         let table = block_registry.block_state_table();
         let target = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         let data = block_registry.block_state_data(target);
@@ -1088,11 +1187,11 @@ impl InteractionState {
             if id == "lectern"
                 && let Some(result) = lectern_use(data, hand, held, item_tags)
             {
-                return result;
+                return Ok(result);
             }
             let main_hand = hand == InteractionHand::MainHand;
             if main_hand && use_succeeds(id) {
-                return UseResult::Success { swing: true };
+                return Ok(UseResult::Success { swing: true });
             }
             if main_hand
                 && opens_by_hand(id)
@@ -1129,19 +1228,19 @@ impl InteractionState {
                     1.0,
                     fastrand::f32() * 0.1 + 0.9,
                 );
-                return UseResult::Success { swing: true };
+                return Ok(UseResult::Success { swing: true });
             }
             // Vanilla `AbstractBedBlock.useWithoutItem`: `SUCCESS_SERVER` on
             // the client, which ends the click unswung, so no item use or
             // off-hand packet follows the server's teleport into the bed.
             if main_hand && id.ends_with("_bed") {
-                return UseResult::Success { swing: false };
+                return Ok(UseResult::Success { swing: false });
             }
         }
         // Vanilla `performUseItemOn`: an item on cooldown passes before
         // `useOn`.
         if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
-            return UseResult::Pass;
+            return Ok(UseResult::Pass);
         }
         // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
         // bone meal, paintings, ...) pass here and fall through to `useItem`.
@@ -1157,10 +1256,17 @@ impl InteractionState {
                 dirty_chunks,
             )
         {
-            return result;
+            return Ok(result);
         }
         if place_block.is_none() {
-            return UseResult::Pass;
+            return Ok(UseResult::Pass);
+        }
+        if let Some(stack) = held
+            && let Some(result) = mod_events::cancelled(mods, || {
+                mod_events::place_block(placement_pos(hit), hit, hand, stack)
+            })
+        {
+            return Err(mod_events::use_result(result));
         }
         self.predict_place(
             block_registry.block_state_table(),
@@ -1173,7 +1279,7 @@ impl InteractionState {
             look,
             dirty_chunks,
         );
-        UseResult::Success { swing: true }
+        Ok(UseResult::Success { swing: true })
     }
 
     /// The clicks that fuelled a furnace minecart since the last call.
@@ -1287,6 +1393,7 @@ impl InteractionState {
     #[allow(clippy::too_many_arguments)]
     fn use_item(
         &mut self,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         world: &PlaceWorld,
@@ -1300,6 +1407,9 @@ impl InteractionState {
         creative: bool,
         effects: &mut BreakEffects,
     ) -> UseResult {
+        if let Some(result) = mod_events::cancelled(mods, || mod_events::use_item(hand, stack)) {
+            return mod_events::use_result(result);
+        }
         self.seq += 1;
         sender.send(GamePacket::UseItem {
             hand,
@@ -1657,7 +1767,7 @@ impl InteractionState {
         let Some(mut state) = place_block else {
             return;
         };
-        let pos = hit.block_pos.relative(hit.face);
+        let pos = placement_pos(hit);
         if let Some(wall) = wall_torch(block_state_table.block_state_data(state).id()) {
             let directions = nearest_looking_directions(look, hit.face);
             let Some(placed) =
@@ -1703,6 +1813,7 @@ impl InteractionState {
     fn start_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -1717,15 +1828,20 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> Option<ActionResult> {
+        if let Some(result) = mod_events::cancelled(mods, || {
+            mod_events::attack_block(block_registry, chunks, hit)
+        }) {
+            return Some(result);
+        }
         if !self.world_border.contains_block(hit.block_pos) {
-            return;
+            return None;
         }
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
 
         let block_state_data = block_registry.block_state_data(state);
         if block_state_data.is_air() {
-            return;
+            return None;
         }
 
         // Vanilla `Item.canDestroyBlock`.
@@ -1743,7 +1859,7 @@ impl InteractionState {
                 self.seq,
             );
             self.destroy_delay = DESTROY_COOLDOWN;
-            return;
+            return None;
         }
 
         let progress = destroy_progress(
@@ -1791,11 +1907,11 @@ impl InteractionState {
             if creative {
                 self.destroy_delay = DESTROY_COOLDOWN;
             }
-            return;
+            return None;
         }
 
         if self.is_destroying && self.same_destroy_target(hit.block_pos, held_stack) {
-            return;
+            return None;
         }
 
         if self.is_destroying {
@@ -1823,12 +1939,14 @@ impl InteractionState {
         self.destroying_item = held_stack.cloned();
         self.destroy_progress = 0.0;
         self.destroy_ticks = 0.0;
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
     fn continue_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -1843,15 +1961,16 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> Option<ActionResult> {
         if self.destroy_delay > 0 {
             self.destroy_delay -= 1;
-            return;
+            return None;
         }
 
         if !self.same_destroy_target(hit.block_pos, held_stack) {
-            self.start_destroy_block(
+            return self.start_destroy_block(
                 block_registry,
+                mods,
                 hit,
                 chunks,
                 sender,
@@ -1867,14 +1986,13 @@ impl InteractionState {
                 effects,
                 dirty_chunks,
             );
-            return;
         }
 
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         let block_state_data = block_registry.block_state_data(state);
         if block_state_data.is_air() {
             self.is_destroying = false;
-            return;
+            return None;
         }
 
         self.destroy_progress += destroy_progress(
@@ -1923,6 +2041,7 @@ impl InteractionState {
             self.destroy_progress = 0.0;
             self.destroy_ticks = 0.0;
         }
+        None
     }
 
     /// Ports vanilla `MultiPlayerGameMode.ensureHasSentCarriedItem`: tell the
@@ -2646,6 +2765,13 @@ fn face_direction(face: Face) -> Direction {
     }
 }
 
+/// Where a block placed on `hit` goes.
+// TODO: vanilla `BlockPlaceContext.getClickedPos` replaces a replaceable block
+// the click lands on (grass, snow layers) instead of going beside it.
+fn placement_pos(hit: BlockHitResult) -> BlockPos {
+    hit.block_pos.relative(hit.face)
+}
+
 fn send_action(
     sender: &PacketSender,
     action: Action,
@@ -3333,6 +3459,7 @@ mod tests {
         };
         let result = state.use_item_on(
             &block_registry,
+            &mut ModHost::default(),
             &PacketSender::new(tx),
             &AudioEngine::silent(),
             &world,
