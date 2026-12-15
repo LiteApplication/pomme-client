@@ -148,7 +148,7 @@ fn every_capability_is_denied_until_granted_and_the_player_is_asked() {
     assert_eq!(line(&lines, "camera"), "denied");
     assert_eq!(line(&lines, "server"), "unavailable");
     assert_eq!(line(&lines, "playback"), "ok");
-    assert_eq!(line(&lines, "pick"), "ok");
+    assert_eq!(line(&lines, "pick"), "unavailable");
     assert_eq!(
         asked(&installed.host),
         [
