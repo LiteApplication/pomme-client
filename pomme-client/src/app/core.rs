@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
-use pomme_item::components::Fireworks;
 use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
+use pomme_item::components::Fireworks;
 use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey, discover};
 #[cfg(not(mobile))]
 use pomme_mods::{PackageWatcher, QUIET_PERIOD};
@@ -2856,8 +2856,8 @@ impl AppCore {
     }
 
     /// `Ravager.handleEntityEvent(69)`: the roar's poof cloud at the ravager's
-    /// centre and `applyRoarKnockbackClient` on the local player, the one entity
-    /// the client is authoritative for.
+    /// centre and `applyRoarKnockbackClient` on the local player, the one
+    /// entity the client is authoritative for.
     // TODO: a boat or mount the local player rides is authoritative too
     // (`LivingEntity.isLocalInstanceAuthoritative`).
     fn ravager_roar(&self, game: &mut GameState, renderer: &Renderer, id: i32) {

@@ -164,9 +164,7 @@ pub struct Worn<'a> {
 /// `SwingSource.CLIENT` success.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UseResult {
-    Success {
-        swing: bool,
-    },
+    Success { swing: bool },
     Pass,
     Fail,
 }

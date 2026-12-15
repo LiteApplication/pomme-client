@@ -217,7 +217,9 @@ pub fn tick_conduits(
         let target = conduit
             .target
             .and_then(|uuid| ConduitTarget::of(entities, uuid));
-        conduit.tick(pos, shape, target, |at, velocity| particles.push((at, velocity)));
+        conduit.tick(pos, shape, target, |at, velocity| {
+            particles.push((at, velocity))
+        });
     }
     particles
 }

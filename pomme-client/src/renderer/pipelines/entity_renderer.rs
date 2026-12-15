@@ -3145,7 +3145,8 @@ fn mob_definitions() -> Vec<MobDef> {
             AnimationType::Static,
             opaque(entity_model::bake_cushion_model(), CUSHION_TEX, 64),
         ),
-        // `ShulkerBulletRenderer`: the core, and the glow `entityTranslucent` over it.
+        // `ShulkerBulletRenderer`: the core, and the glow `entityTranslucent`
+        // over it.
         MobDef {
             kind: EntityKind::ShulkerBullet,
             anim: AnimationType::Static,

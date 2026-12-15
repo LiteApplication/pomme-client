@@ -1614,13 +1614,15 @@ mod tests {
             at("creeper_head", vec![("rotation", "0")], up),
             Vec3::new(0.5, -1.0, 0.5)
         );
-        // Rotation 4 is a quarter turn, which carries the model's front from +Z to -X.
+        // Rotation 4 is a quarter turn, which carries the model's front from +Z
+        // to -X.
         let turned = at("creeper_head", vec![("rotation", "4")], front);
         assert!(
             (turned - Vec3::new(-0.5, 0.0, 0.5)).length() < 1.0e-6,
             "{turned}"
         );
-        // A wall head sits a quarter block off the wall it hangs on, its face out.
+        // A wall head sits a quarter block off the wall it hangs on, its face
+        // out.
         assert_eq!(
             at("creeper_wall_head", vec![("facing", "south")], Vec3::ZERO),
             Vec3::new(0.5, 0.25, 0.25)
