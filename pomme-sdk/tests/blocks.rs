@@ -76,6 +76,31 @@ fn the_handler_counts_pipe_neighbours_and_reads_the_lamp_above() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
+fn the_rotor_tilts_toward_pipes_and_spins_fast_over_a_lit_lamp() {
+    let found = values(
+        "pipes:rotor",
+        [
+            neighbour("redstone_lamp", &[("lit", "true")]),
+            None,
+            neighbour(PIPE, &[]),
+            neighbour(PIPE, &[]),
+            None,
+            neighbour("stone", &[]),
+        ],
+    );
+    assert!(matches!(
+        found.as_slice(),
+        [CacheValue::Number(2), CacheValue::Number(4)]
+    ));
+    let idle = values("pipes:rotor", [None, None, None, None, None, None]);
+    assert!(matches!(
+        idle.as_slice(),
+        [CacheValue::Number(0), CacheValue::Number(1)]
+    ));
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
 fn a_lone_pipe_gets_the_default_looking_state() {
     let found = values(PIPE, [None, None, None, None, None, None]);
     assert!(matches!(
