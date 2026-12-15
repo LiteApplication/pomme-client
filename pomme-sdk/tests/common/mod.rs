@@ -78,7 +78,7 @@ pub fn put(dir: &TempDir, example: &str, wasm: &Path) {
         package.join("pomme.mod.json"),
     )
     .expect("copy manifest");
-    for folder in ["assets", "blocks"] {
+    for folder in ["assets", "blocks", "screens"] {
         let source = Path::new(EXAMPLES).join(example).join(folder);
         if source.is_dir() {
             copy_dir(&source, &package.join(folder));

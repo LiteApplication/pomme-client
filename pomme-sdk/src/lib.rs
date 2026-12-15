@@ -14,11 +14,13 @@ pub mod bindings {
 }
 
 pub mod blocks;
+pub mod canvas;
 pub mod capabilities;
 pub mod events;
 pub mod hud;
 pub mod network;
 pub mod registry;
+pub mod screens;
 pub mod state;
 pub mod tooltip;
 pub mod worker;
@@ -60,6 +62,8 @@ pub mod hooks {
     pub trait DeclaresLocalPlayer {}
 
     pub trait DeclaresItemTooltip {}
+
+    pub trait DeclaresScreens {}
 
     #[diagnostic::on_unimplemented(
         message = "#[block] is used but pomme.mod.json does not declare the hook",

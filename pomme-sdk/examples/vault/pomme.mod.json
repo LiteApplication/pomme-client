@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "vault",
+  "version": "1.0.0",
+  "name": "Vault",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["events", "screens"],
+  "bridge": true,
+  "server": { "requires": false, "namespace": "vault", "channels": ["sync", "sort"] }
+}

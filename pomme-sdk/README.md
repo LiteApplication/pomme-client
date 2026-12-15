@@ -156,6 +156,7 @@ handler or a listener (see Events); when it has neither, loading fails, see Regi
   status, see Events.
 - `draw_hud`, `item_tooltip` and `local_player` are used through registries, see HUD,
   tooltips and the player.
+- `screens`: the mod adds widgets to screens through `ScreenEvents`, see Screens.
 
 `#[lifecycle(event)]` marks the handler of a lifecycle event: `register`, `unload`,
 `tick_start`, `tick_end`, `join`, `disconnect`, `resources_reloaded` or
@@ -197,6 +198,8 @@ ordering that contradicts an earlier one fails registration.
   dimension_changed}`. A mod only observes them: it cannot change or cancel an event, and
   it is told before the client applies it. Block names and entity kinds are namespaced
   ids such as `minecraft:stone`.
+- Hook `events`, for screens: `ClientScreenEvents::{opened, closed}` get the name of the
+  screen, see Screens.
 - Hook `build_view`: `WorldRenderEvents::build_view`. Hook `filter_input`:
   `ClientInputEvents::filter_input`. They run after the `#[hook]` handler, if there is one.
 
@@ -253,6 +256,67 @@ change the player.
 A call draws at most 64 elements, 2048 operations in all, texts of 256 bytes, and a tooltip
 gets 32 lines of 16 spans. The rest is dropped. The `appleskin` example (food values on
 the bars and tooltips) uses all of it.
+
+## Screens
+
+A package may ship container layouts in `screens/<name>.json`, one menu per file. The
+server opens the menu with its own screen packet; the client builds the screen from the
+layout, so a mod needs no code for the slots:
+
+```json
+{
+  "menu": "vault",
+  "size": [176, 166],
+  "title": [8, 6],
+  "background": { "color": "#C6C6C6" },
+  "slots": [
+    { "x": 8, "y": 18, "columns": 9, "rows": 2 },
+    { "x": 80, "y": 54, "take_only": true, "max_stack": 16 }
+  ],
+  "inventory": { "x": 8, "y": 84, "label": [8, 72] }
+}
+```
+
+`menu` is `<mod id>:<name>` (the namespace may be left out). The container slots are
+numbered group by group, row by row, from 0; the player's 27 main slots and then the
+hotbar follow, as in a chest menu. `size` defaults to `[176, 166]`, `title` to `[8, 6]`
+(`null` hides it) and `background` to the game's grey container panel; a background is
+a `color` (`#RRGGBB` or `#AARRGGBB`) or a `texture` of `namespace:path` with a `uv`
+region `[u, v, width, height]` and its `texture_size` (256 by 256 unless given). A slot
+group may be `take_only` (nothing can be placed, like a result slot) and clamp its stacks
+with `max_stack` (1 to 99). Unknown fields, a menu of another namespace, a layout
+without `inventory` and more than 256 container slots are refused, and the Mods screen
+lists the file with the reason; the mod's other screens keep working. A bridge tells the
+client which menu type the server numbered for the menu with
+`registry::bind_menu("vault:vault", id)`, as `bind_block` does for blocks.
+
+A mod with the `screens` hook adds to any screen, its own or the game's:
+
+```rust,ignore
+ScreenEvents::draw().register(|frame, ui| {
+    if frame.is(screens::PAUSE_SCREEN) {
+        ui.button("help", 4, 4, 80, 20, "Help");
+    }
+});
+ScreenEvents::button_clicked().register(|screen, button| {
+    if button == "help" {
+        let _ = screens::open(Identifier::new(ids::MOD_ID, "help"));
+    }
+});
+```
+
+`frame.screen` names the screen: `minecraft:pause`, `minecraft:container` for the
+game's own menus, the menu of a mod (`vault:vault`), or a screen the mod opened with
+`screens::open`. A plain screen of a mod is the dimmed game with what the mod draws, so
+the mod draws all of it; only its owner may open it (`ScreenError::NotYours`
+otherwise) and `screens::close()` closes it. Coordinates are relative to the panel
+`(frame.x, frame.y)` of `frame.w` by `frame.h`, which is the whole gui area for the pause
+menu and plain screens. `ScreenUi` has `fill`, `blit`, `blit_region`, `draw_text` and
+`button`; the game draws the buttons and reports a press by the id the mod gave. Every mod
+with the hook is asked in chain order, each adding on top of the previous, and a call may
+return 2048 operations in all and 64 buttons. `ClientScreenEvents::{opened, closed}` (hook
+`events`) tell which screen opened and closed. `examples/vault` is a container with a
+Sort button, a pause menu button and a screen of its own.
 
 ## Keybinds, settings and logging
 
@@ -464,7 +528,7 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `bridge`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `bridge`, `vault`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, the `run` loop against a fake client, and `tests/reload.rs`, which reloads the counter and freecam examples.
 
