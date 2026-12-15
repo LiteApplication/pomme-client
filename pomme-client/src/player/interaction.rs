@@ -35,11 +35,11 @@ use crate::renderer::pipelines::held_item::{EatAnim, HandRenderSelection, UseAni
 use crate::tool::{LegacyMiningEnchantments, stack_tool, sword_instantly_mines_legacy};
 use crate::world::block::block_registry::BlockRegistry;
 use crate::world::block::model::Direction;
-use crate::world::block::render_assets::BlockRenderView;
 use crate::world::block::sound::{BlockSounds, block_sounds_for_id};
 use crate::world::block::{BlockStateData, BlockStateTable};
 use crate::world::block_entity::{ShelfDisplay, is_shelf};
 use crate::world::chunk::ChunkStore;
+use crate::world::level::LevelContext;
 
 mod place_entity;
 use place_entity::{
@@ -62,8 +62,7 @@ const MAX_FOOD_LEVEL: u32 = 20;
 /// break particles alongside the sound).
 pub struct BreakEffects<'a> {
     pub particles: &'a mut ParticleStore,
-    pub registry: BlockRenderView<'a>,
-    pub biome_climate: &'a HashMap<u32, crate::renderer::chunk::mesher::BiomeClimate>,
+    pub level: LevelContext<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,7 +147,9 @@ pub struct Worn<'a> {
 /// `SwingSource.CLIENT` success.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UseResult {
-    Success { swing: bool },
+    Success {
+        swing: bool,
+    },
     Pass,
     Fail,
 }
@@ -385,13 +386,7 @@ impl InteractionState {
             return;
         }
         play_break_sound_for_id(audio, table, id, pos);
-        effects.particles.add_destroy_block_effect(
-            pos,
-            state,
-            effects.registry,
-            chunks,
-            effects.biome_climate,
-        );
+        effects.level.add_destroy_block_effect(pos, state);
     }
 
     /// Vanilla `endPredictionsUpTo` + `ClientLevel.syncBlockState`: resolves
@@ -581,6 +576,7 @@ impl InteractionState {
         look: LookDirection,
         on_ground: bool,
         creative: bool,
+        may_build: bool,
         food: u32,
         selected_slot: u8,
         hands: [HandItem; 2],
@@ -620,6 +616,7 @@ impl InteractionState {
                     hands,
                     food,
                     creative,
+                    may_build,
                     input.performing_action(input::Action::Sneak),
                     entity_use,
                     effects,
@@ -937,6 +934,7 @@ impl InteractionState {
         hands: [HandItem; 2],
         food: u32,
         creative: bool,
+        may_build: bool,
         sneaking: bool,
         entity_use: EntityUse,
         effects: &mut BreakEffects,
@@ -1028,6 +1026,7 @@ impl InteractionState {
                     held.stack,
                     entity_use.item_tags,
                     sneaking,
+                    may_build,
                     suppress_block_use,
                     blocking_intent(hand, hands[1].stack, sneaking),
                     player_pos,
@@ -1078,7 +1077,7 @@ impl InteractionState {
     }
 
     /// Vanilla `MultiPlayerGameMode.useItemOn`: the block's own use (main
-    /// hand only, as `useWithoutItem`) and then the item's placement.
+    /// hand only, as `useWithoutItem`) and then the item's block use.
     #[allow(clippy::too_many_arguments)]
     fn use_item_on(
         &mut self,
@@ -1092,6 +1091,7 @@ impl InteractionState {
         held: Option<&ItemStackData>,
         item_tags: &ItemTags,
         sneaking: bool,
+        may_build: bool,
         suppress_block_use: bool,
         blocking_intent: bool,
         player_pos: DVec3,
@@ -1184,12 +1184,13 @@ impl InteractionState {
         }
         // Vanilla `performUseItemOn`: an item on cooldown passes before
         // `useOn`.
-        if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
+        let Some(stack) = held.filter(|stack| !stack.is_empty()) else {
+            return UseResult::Pass;
+        };
+        if self.item_cooldowns.is_on_cooldown(stack) {
             return UseResult::Pass;
         }
-        if let Some(stack) = held
-            && let Some(fire) = FireItem::of(stack.kind)
-        {
+        if may_build && let Some(fire) = FireItem::of(stack.kind) {
             let table = block_registry.block_state_table();
             return if use_fire_item(fire, table, chunks, audio, hit) {
                 UseResult::Success { swing: true }
@@ -1197,19 +1198,18 @@ impl InteractionState {
                 UseResult::Fail
             };
         }
-        // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
-        // bone meal, paintings, ...) pass here and fall through to `useItem`.
-        if let Some(stack) = held
-            && let Some(result) = self.item_use_on(
-                world,
-                audio,
-                hit,
-                stack,
-                id,
-                blocking_intent,
-                player_pos,
-                dirty_chunks,
-            )
+        // TODO: other `Item.useOn` successes (axes, shovels, bone meal,
+        // paintings, ...) pass here and fall through to `useItem`.
+        if let Some(result) = self.item_use_on(
+            world,
+            audio,
+            hit,
+            stack,
+            id,
+            blocking_intent,
+            player_pos,
+            dirty_chunks,
+        )
         {
             return result;
         }
@@ -1516,7 +1516,7 @@ impl InteractionState {
         player_pos: DVec3,
         eye_pos: DVec3,
         look: LookDirection,
-        effects: &mut BreakEffects,
+        particles: &mut ParticleStore,
     ) {
         self.update_using_item(
             hand_stacks,
@@ -1525,7 +1525,7 @@ impl InteractionState {
             player_pos,
             eye_pos,
             look,
-            effects,
+            particles,
         );
     }
 
@@ -1559,7 +1559,7 @@ impl InteractionState {
         player_pos: DVec3,
         eye_pos: DVec3,
         look: LookDirection,
-        effects: &mut BreakEffects,
+        particles: &mut ParticleStore,
     ) {
         let Some(active) = &self.using_item else {
             return;
@@ -1603,15 +1603,7 @@ impl InteractionState {
             && elapsed > wait
             && active.remaining % CONSUME_EFFECTS_INTERVAL == 0
         {
-            emit_consume_effects(
-                consume,
-                5,
-                audio,
-                effects.particles,
-                player_pos,
-                eye_pos,
-                look,
-            );
+            emit_consume_effects(consume, 5, audio, particles, player_pos, eye_pos, look);
         }
         if let Some(active) = &mut self.using_item {
             active.remaining -= 1;
@@ -1683,6 +1675,14 @@ impl InteractionState {
             .as_ref()
             .map(|active| (active.hand, active.kind));
         hand_render_selection(main, off, using)
+    }
+
+    /// `Player.isScoping`: using a spyglass.
+    // TODO: `SpyglassItem.use` never starts a use here, so this stays false.
+    pub fn is_scoping(&self) -> bool {
+        self.using_item
+            .as_ref()
+            .is_some_and(|active| active.kind == ItemKind::Spyglass)
     }
 
     /// The use of `hand`'s stack, as its item model reads it.
@@ -3833,6 +3833,7 @@ mod tests {
             None,
             held.map(|kind| ItemStackData::new(kind, 1)).as_ref(),
             &ItemTags::default(),
+            true,
             false,
             false,
             false,

@@ -27,6 +27,8 @@ use crate::entity::components::{LookDirection, Position};
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::{entity_light, is_on_fire};
 use crate::entity::minecart::is_minecart;
+use crate::entity::non_living::EntityParticleKind;
+use crate::entity::positions::{ClientEntities, LocalPlayerState};
 use crate::entity::ridden::attribute;
 use crate::entity::{
     EntityStore, ItemEntityStore, LivingEntity, is_camel, is_container_entity, is_equine,
@@ -34,7 +36,9 @@ use crate::entity::{
 };
 use crate::net::connection::ConnectionHandle;
 use crate::net::user_properties;
-use crate::particle::ServerParticleKind;
+use crate::particles::render::{ParticleView, ParticlesRenderState};
+use crate::particles::types::SimpleParticleType;
+use crate::particles::{FireworkSounds, ParticleTypes, take_due_sounds};
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, play_block_sound, send_use_swing,
 };
@@ -71,13 +75,17 @@ use crate::ui::death::{self, DeathAction};
 use crate::ui::debug_entries::{self, DebugColumns, DebugEntryInput};
 use crate::ui::pause::{self, PauseAction, PauseScreen};
 use crate::ui::{common, hud};
+use crate::util::next_gaussian_from;
 use crate::world::block::BedDirection;
+use crate::world::block::block_colors::BlockColors;
 use crate::world::block::block_registry::{BlockDefinitions, BlockRegistry};
 use crate::world::block::item_model::{DisplayContext, ItemContext};
 use crate::world::block::model::{CardinalLightType, Direction};
+use crate::world::block::particle_appearance::BlockParticleAppearance;
 use crate::world::block_entity::{decorated_pot_patterns, decorated_pot_transformation};
 use crate::world::block_entity_anim::BlockEntityAnimStore;
 use crate::world::chunk::ChunkStore;
+use crate::world::level::{LevelContext, ParticleStatus};
 use crate::world::tick_rate::TickRateManager;
 use crate::world::spawner::TrialSpawnerState;
 
@@ -229,6 +237,9 @@ pub struct GameState {
     pub entity_kinds: HashMap<i32, EntityKind>,
     /// Entity ids whose shared `DATA_SILENT` flag is currently true.
     pub silent_entities: HashSet<i32>,
+    /// The sounds firework starters asked for, played after the particle
+    /// tick.
+    pub firework_sounds: FireworkSounds,
     /// The local player's playing `ElytraOnPlayerSoundInstance`s.
     pub elytra_winds: Vec<crate::audio::elytra_wind::ElytraWind>,
     /// Each minecart's rumble, by entity id.
@@ -621,6 +632,7 @@ impl GameState {
             entity_positions: HashMap::new(),
             entity_kinds: HashMap::new(),
             silent_entities: HashSet::new(),
+            firework_sounds: FireworkSounds::default(),
             elytra_winds: Vec::new(),
             minecart_sounds: HashMap::new(),
             riding_minecart_sounds: Vec::new(),
@@ -639,15 +651,7 @@ impl GameState {
             tick_rate: TickRateManager::default(),
             item_entity_store: ItemEntityStore::new(),
             non_living_store: crate::entity::non_living::NonLivingStore::new(),
-            particle_store: {
-                let (grass, foliage, dry_foliage) = mesh_dispatcher.colormaps();
-                crate::particle::ParticleStore::new(
-                    mesh_source.uv_map().clone(),
-                    grass,
-                    foliage,
-                    dry_foliage,
-                )
-            },
+            particle_store: crate::particle::ParticleStore::new(mesh_source.uv_map().clone()),
             block_entity_anim: BlockEntityAnimStore::default(),
             level_runtime: crate::world::level::LevelRuntime::new(),
             player: LocalPlayer::new(),
@@ -3484,16 +3488,6 @@ fn run_ticks(
         core.remove_entities(&mut gfx.renderer, game, &discarded);
         game.position_non_living_riders();
         let camera_pos = gfx.renderer.camera_render_position();
-        // The particles entities add during `tickEntities`.
-        for particle in game.non_living_store.take_particles() {
-            game.particle_store.add_server_particle(
-                particle.kind,
-                false,
-                particle.pos,
-                particle.velocity,
-                camera_pos,
-            );
-        }
         // `LightningBolt.tick`'s sounds and `setSkyFlashTime(2)`.
         for at in game.non_living_store.take_strikes() {
             for (event, volume, pitch_base, pitch_range) in [
@@ -3526,34 +3520,94 @@ fn run_ticks(
             game.sample_biomes(camera_pos);
             game.environment_probe.tick(game.resolve_environment());
         }
-        game.particle_store.tick_explosions(
-            &game.chunk_store,
-            game.block_registry.block_state_table(),
-            camera_pos,
-        );
-        if running {
-            if !game.deterministic {
-                game.level_runtime.animate_tick(
-                    &game.block_registry,
-                    &game.chunk_store,
-                    *game.player.position,
+        {
+            let level_random = game.level_runtime.get_random().clone();
+            let engine_access = core.particle_engine.engine_access();
+            let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+            let colors = BlockColors::new(grass, foliage, dry);
+            let appearance = BlockParticleAppearance::new(
+                game.block_registry.render_view(),
+                gfx.renderer.uv_map(),
+                &colors,
+                &game.biome_climate,
+            );
+            let mut level = LevelContext::new(
+                &game.chunk_store,
+                &appearance,
+                game.block_registry.tags(),
+                camera_pos,
+                // The client currently advertises ParticleStatus::All; no
+                // quality setting exists.
+                ParticleStatus::All,
+                &level_random,
+                engine_access.as_ref(),
+            );
+            // The particles entities add during `tickEntities`.
+            for particle in game.non_living_store.take_particles() {
+                let particle_type = entity_particle_type(&core.particle_types, particle.kind);
+                level.add_particle(&particle_type, particle.pos, particle.velocity);
+            }
+            // `FireworkRocketEntity.tick`'s `FIREWORK` trail.
+            let firework = SimpleParticleType::new(Rc::clone(&core.particle_types.firework));
+            let random = level.get_random().clone();
+            for spark in game.non_living_store.take_firework_trail() {
+                let xd = next_gaussian_from(|| random.next_double()) * 0.05;
+                let zd = next_gaussian_from(|| random.next_double()) * 0.05;
+                level.add_particle(
+                    &firework,
+                    spark.position,
+                    DVec3::new(xd, -spark.velocity_y * 0.5, zd),
                 );
             }
+            // `ClientLevel.tick`'s explosion tracker, after the entities.
+            game.level_runtime.tick_explosions(&mut level);
+            if running {
+                if !game.deterministic {
+                    core.tick_campfires(&mut level);
+                    core.tick_potent_sulfur(&mut level, game.sky_state.game_time as i64);
+                    core.animate_level(
+                        &mut game.level_runtime,
+                        &game.block_registry,
+                        *game.player.position,
+                        &mut level,
+                    );
+                }
+                let entities = client_entities(game, gfx.renderer.is_first_person());
+                let mut level = level.with_entity_positions(&entities);
+                core.particle_engine.tick(&mut level);
+            }
+        }
+        for sound in take_due_sounds(&game.firework_sounds) {
+            core.audio.play_world_sound(
+                &SoundRef::event(sound.event),
+                CATEGORY_AMBIENT,
+                sound.position.into(),
+                sound.volume,
+                sound.pitch,
+                fastrand::u64(..),
+            );
+        }
+        if running {
             game.particle_store
                 .tick(&game.chunk_store, game.block_registry.block_state_table());
             game.item_entity_store.tick_pickups();
             game.block_entity_anim.tick();
-            game.chunk_store.block_entities.tick_client();
+            game.chunk_store
+                .block_entities
+                .tick_client(game.sky_state.game_time as i64);
             tick_spawners(game, gfx.renderer.camera_render_position());
-            tick_campfires(game, gfx.renderer.camera_render_position());
-            crate::world::conduit::tick_conduits(
+            let conduit_particles = crate::world::conduit::tick_conduits(
                 &mut game.chunk_store,
                 game.block_registry.block_state_table(),
                 &game.entity_store,
-                &mut game.particle_store,
                 game.sky_state.game_time as i64,
-                camera_pos,
             );
+            let nautilus = SimpleParticleType::new(Rc::clone(&core.particle_types.nautilus));
+            core.add_level_particles(game, &gfx.renderer, |level| {
+                for (position, velocity) in conduit_particles {
+                    level.add_particle(&nautilus, position, velocity);
+                }
+            });
             tick_skulls(game);
             play_trial_spawner_ambience(&core.audio, game);
             crate::app::core::tick_moving_pistons(game);
@@ -5699,6 +5753,7 @@ pub fn update_game(
                     relax_state_one_amount: extras.relax_state_one_amount,
                     hop_elapsed_secs: extras.hop_elapsed_secs,
                     base_tint: extras.base_tint.unwrap_or(WHITE_TINT),
+                    body_translucent: false,
                     eat_anim: extras.eat_anim,
                     stand_anim: extras.stand_anim,
                     feeding_anim: extras.feeding_anim,
@@ -6329,6 +6384,13 @@ pub fn update_game(
         )
     };
 
+    let effective_rd = if game.server_render_distance > 0 {
+        core.menu.render_distance.min(game.server_render_distance)
+    } else {
+        core.menu.render_distance
+    };
+    gfx.renderer.set_render_distance(effective_rd);
+
     if game.deterministic {
         game.particle_store.clear();
     }
@@ -6344,11 +6406,6 @@ pub fn update_game(
         )
     };
 
-    let effective_rd = if game.server_render_distance > 0 {
-        core.menu.render_distance.min(game.server_render_distance)
-    } else {
-        core.menu.render_distance
-    };
     // `EntityRenderer.extractNameTags` with the living renderers'
     // `shouldShowName`.
     // TODO: an entity carrying passengers hides its name (Pomme doesn't link
@@ -6501,55 +6558,94 @@ pub fn update_game(
         game.rebuild_meshes();
     }
     gfx.renderer.set_skin_parts(game.player.skin_parts);
-    if let Err(e) = gfx.renderer.render_world(
-        game.block_registry.render_view(),
-        &gfx.window,
-        hide_cursor,
-        elements,
-        swing_progress,
-        use_anim,
-        held_items,
-        HANDS.map(|hand| game.interaction.item_use(hand)),
-        core.menu.main_hand_right(),
-        player_light,
-        shown_hands,
-        game.scoreboard.member_team_color(&core.user.username),
-        renders_first_person_hand(game),
-        destroy_info,
-        block_outline,
-        game.show_chunk_borders,
-        sky,
-        ShadowScene {
-            casters: &shadow_casters,
-            chunks: &game.chunk_store,
-            block_state_table: game.block_registry.block_state_table(),
-            sky_darken: game.sky_darken(),
-            ambient_light: game.ambient_light,
-        },
-        &moving_block_renders,
-        &entity_renders,
-        &item_renders,
-        crate::renderer::BlockEntityList {
-            items: &block_entity_renders,
-            camera_len: camera_block_entities,
-        },
-        &particle_quads,
-        &nameplate_renders,
-        &sign_renders,
-        &weather_columns,
-        &game.world_border.render_state(sky_partial_tick(core, game)),
-        if no_ambience {
-            crate::renderer::CloudMode::Off
+    let result = gfx.renderer.prepare_swapchain().and_then(|()| {
+        let frustum = gfx.renderer.camera_frustum();
+        let engine_particles = if no_ambience {
+            ParticlesRenderState::default()
         } else {
-            core.menu.cloud_mode
-        },
-        effective_rd,
-        distant_terrain,
-        player_preview,
-        book_preview,
-        entity_preview,
-        game.player.eyes_in_water,
-    ) {
+            let eye = frustum.origin();
+            let view = ParticleView {
+                position: eye,
+                rotation: gfx.renderer.camera_billboard_rotation(),
+                partial_tick,
+                frustum: &frustum,
+            };
+            let level_random = game.level_runtime.get_random().clone();
+            let engine_access = core.particle_engine.engine_access();
+            let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+            let colors = BlockColors::new(grass, foliage, dry);
+            let appearance = BlockParticleAppearance::new(
+                game.block_registry.render_view(),
+                gfx.renderer.uv_map(),
+                &colors,
+                &game.biome_climate,
+            );
+            let level = LevelContext::new(
+                &game.chunk_store,
+                &appearance,
+                game.block_registry.tags(),
+                eye,
+                ParticleStatus::All,
+                &level_random,
+                engine_access.as_ref(),
+            );
+            let entities = client_entities(game, gfx.renderer.is_first_person());
+            let level = level.with_entity_positions(&entities);
+            core.particle_engine.extract(&level, &view)
+        };
+        gfx.renderer.render_world(
+            game.block_registry.render_view(),
+            &gfx.window,
+            hide_cursor,
+            elements,
+            swing_progress,
+            use_anim,
+            held_items,
+            HANDS.map(|hand| game.interaction.item_use(hand)),
+            core.menu.main_hand_right(),
+            player_light,
+            shown_hands,
+            game.scoreboard.member_team_color(&core.user.username),
+            renders_first_person_hand(game),
+            destroy_info,
+            block_outline,
+            game.show_chunk_borders,
+            sky,
+            ShadowScene {
+                casters: &shadow_casters,
+                chunks: &game.chunk_store,
+                block_state_table: game.block_registry.block_state_table(),
+                sky_darken: game.sky_darken(),
+                ambient_light: game.ambient_light,
+            },
+            &moving_block_renders,
+            &entity_renders,
+            &item_renders,
+            crate::renderer::BlockEntityList {
+                items: &block_entity_renders,
+                camera_len: camera_block_entities,
+            },
+            &particle_quads,
+            &nameplate_renders,
+            &sign_renders,
+            &engine_particles,
+            &frustum,
+            &weather_columns,
+            &game.world_border.render_state(sky_partial_tick(core, game)),
+            if no_ambience {
+                crate::renderer::CloudMode::Off
+            } else {
+                core.menu.cloud_mode
+            },
+            effective_rd,
+            distant_terrain,
+            player_preview,
+            book_preview,
+            entity_preview,
+            game.player.eyes_in_water,
+        )
+    });
+    if let Err(e) = result {
         tracing::error!("Render error: {e}");
     }
     // Whole-frame wall time (incl. render), read next frame to align with
@@ -7404,6 +7500,19 @@ fn slot0_overlay(id: u32) -> ([Option<[f32; 4]>; MAX_OVERLAYS], [u32; MAX_OVERLA
     (slot0_tints(id != 0), [id.saturating_sub(1), 0, 0, 0, 0])
 }
 
+/// The entities particles look up, with `Player.isScoping` seen through a
+/// first-person camera.
+pub(crate) fn client_entities(game: &GameState, first_person: bool) -> ClientEntities<'_> {
+    ClientEntities {
+        local: LocalPlayerState::new(&game.player, first_person && game.interaction.is_scoping()),
+        living: &game.entity_store,
+        non_living: &game.non_living_store,
+        items: &game.item_entity_store,
+        tracked: &game.entity_positions,
+        tab_list: &game.tab_list,
+    }
+}
+
 /// `EntityGetter.hasNearbyAlivePlayer`'s players.
 fn spawner_players(game: &GameState) -> Vec<DVec3> {
     let local = (!game.dead && !is_spectator(game.player.game_mode)).then(|| *game.player.position);
@@ -7545,43 +7654,16 @@ fn play_trial_spawner_ambience(audio: &crate::audio::AudioEngine, game: &GameSta
     }
 }
 
-/// `CampfireBlockEntity.particleTick`'s smoke over each cooking item of a
-/// lit campfire.
-// TODO: the `CampfireBlock.makeParticles` cosy smoke, 11% a tick, waits on
-// `CampfireCosySmokeParticle`.
-fn tick_campfires(game: &mut GameState, camera_pos: DVec3) {
-    const DISTANCE_FROM_CENTER: f64 = 0.3125;
-    let mut smoke = Vec::new();
-    for (pos, items) in game.chunk_store.block_entities.campfires() {
-        let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
-        let data = game.block_registry.block_state_data(state);
-        let props = data.properties();
-        if !is_campfire(data.id()) || props.get("lit") != Some("true") {
-            continue;
-        }
-        let Some(facing) = props.get("facing").and_then(Direction::from_str) else {
-            continue;
-        };
-        for (slot, item) in items.0.iter().enumerate() {
-            if item.is_none() || fastrand::f32() >= 0.2 {
-                continue;
-            }
-            let direction = Direction::from_2d(slot as i32 + facing.data_2d());
-            let (step, side) = (direction.step(), direction.clockwise().step());
-            smoke.push(pos.corner() + dvec3(0.5, 0.5, 0.5) + (side - step) * DISTANCE_FROM_CENTER);
-        }
-    }
-    for at in smoke {
-        for _ in 0..4 {
-            game.particle_store.add_server_particle(
-                ServerParticleKind::Smoke,
-                false,
-                at,
-                dvec3(0.0, 5.0E-4, 0.0),
-                camera_pos,
-            );
-        }
-    }
+/// The `ParticleTypes` an entity's tick added.
+fn entity_particle_type(types: &ParticleTypes, kind: EntityParticleKind) -> SimpleParticleType {
+    let particle_type = match kind {
+        EntityParticleKind::Smoke => &types.smoke,
+        EntityParticleKind::LargeSmoke => &types.large_smoke,
+        EntityParticleKind::EndRod => &types.end_rod,
+        EntityParticleKind::Bubble => &types.bubble,
+        EntityParticleKind::Portal => &types.portal,
+    };
+    SimpleParticleType::new(Rc::clone(particle_type))
 }
 
 fn is_campfire(id: &str) -> bool {

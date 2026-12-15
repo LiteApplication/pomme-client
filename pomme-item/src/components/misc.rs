@@ -94,6 +94,53 @@ impl Component for FireworkExplosion {
     }
 }
 
+/// Vanilla `Fireworks.MAX_EXPLOSIONS`.
+const MAX_FIREWORK_EXPLOSIONS: usize = 256;
+
+/// Vanilla `Fireworks`: a rocket's flight duration and its bursts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fireworks {
+    pub flight_duration: i32,
+    pub explosions: Vec<FireworkExplosion>,
+}
+
+impl Component for Fireworks {
+    const KIND: DataComponentKind = DataComponentKind::Fireworks;
+
+    fn read(r: &mut Reader) -> DecodeResult<Self> {
+        Ok(Self {
+            flight_duration: r.var_i32()?,
+            explosions: r.list(MAX_FIREWORK_EXPLOSIONS, FireworkExplosion::read)?,
+        })
+    }
+
+    fn write(&self, buf: &mut Vec<u8>) {
+        write_var_i32(buf, self.flight_duration);
+        write_list(buf, &self.explosions, |buf, explosion| {
+            explosion.write(buf);
+        });
+    }
+
+    fn value(&self, names: &dyn Names) -> Option<Value> {
+        let explosions = self
+            .explosions
+            .iter()
+            .map(|explosion| explosion.value(names))
+            .collect::<Option<Vec<_>>>()?;
+        Some(
+            Record::new()
+                // `ExtraCodecs.UNSIGNED_BYTE`.
+                .unless("flight_duration", self.flight_duration == 0, || {
+                    Value::Byte(self.flight_duration as i8)
+                })
+                .unless("explosions", explosions.is_empty(), || {
+                    Value::List(explosions)
+                })
+                .build(),
+        )
+    }
+}
+
 /// Vanilla `BeehiveBlockEntity.Occupant`: a bee inside a hive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeehiveOccupant {

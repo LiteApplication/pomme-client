@@ -19,7 +19,10 @@ use pomme_registry::identifier::Identifier;
 use super::RawRead;
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
-use crate::particle::ServerParticleKind;
+use crate::particles::server_particle::{
+    ParticleBurst, ParticleRandomization, ParticleWireOptions, ServerParticle,
+};
+use crate::world::explosion_tracker::ExplosionParticleInfo;
 
 fn table_id(phase: Phase, dir: Direction, name: &str) -> u32 {
     PacketTable::native().id(phase, dir, name).unwrap()
@@ -1077,6 +1080,12 @@ fn translate_explode_772() {
     assert_eq!(&translated[..], &expected[..]);
 }
 
+fn block_particle_name(
+    info: &ExplosionParticleInfo<Option<ServerParticle>>,
+) -> Option<&'static str> {
+    info.particle.as_ref()?.name()
+}
+
 /// `handleExplosion` on a TNT's explosion as the game encodes it: the sound,
 /// the particle at the center with a speed of `(1, 0, 0)`, the block
 /// particles to track, then the knockback.
@@ -1102,31 +1111,31 @@ fn explode_plays_spawns_tracks_then_knocks_back() {
     // (1 + (-1..1) * 0.2) * 0.7
     assert!((0.56..=0.84).contains(&pitch), "{pitch}");
     let Some(NetworkEvent::LevelParticles {
-        kind: ServerParticleKind::ExplosionEmitter,
+        particle,
         override_limiter: false,
-        pos,
-        x_dist,
-        y_dist,
-        z_dist,
-        max_speed,
-        count: 0,
+        always_show: false,
+        burst,
     }) = events.next()
     else {
         panic!("expected the particle second");
     };
-    assert_eq!(pos, center);
-    assert_eq!((x_dist, y_dist, z_dist, max_speed), (1.0, 0.0, 0.0, 1.0));
+    assert_eq!(particle.name(), Some("explosion_emitter"));
+    assert_eq!(burst.position, center);
+    assert_eq!(
+        (burst.dist, burst.max_speed, burst.count),
+        ([1.0, 0.0, 0.0], [1.0; 3], 0)
+    );
     let Some(NetworkEvent::TrackExplosion(explosion)) = events.next() else {
         panic!("expected the block particles third");
     };
     assert_eq!(explosion.center, center);
     assert_eq!((explosion.radius, explosion.block_count), (4.0, 7));
-    let [poof, smoke] = &explosion.particles[..] else {
+    let [poof, smoke] = &explosion.block_particles[..] else {
         panic!("two block particles");
     };
-    assert!(matches!(poof.kind, Some(ServerParticleKind::Poof)));
+    assert_eq!(block_particle_name(poof), Some("poof"));
     assert_eq!((poof.scaling, poof.speed, poof.weight), (0.5, 1.0, 2));
-    assert!(matches!(smoke.kind, Some(ServerParticleKind::Smoke)));
+    assert_eq!(block_particle_name(smoke), Some("smoke"));
     assert_eq!((smoke.scaling, smoke.speed, smoke.weight), (1.0, 0.75, 3));
     assert!(matches!(
         events.next(),
@@ -1136,24 +1145,22 @@ fn explode_plays_spawns_tracks_then_knocks_back() {
 }
 
 /// A silent explosion plays nothing, and a block particle with options is
-/// read past and kept as one pomme doesn't draw.
+/// decoded with them.
 #[test]
 fn silent_explode_skips_its_sound() {
     let events: Vec<_> = fixture_events("explode", "explode/silent").collect();
     let [
-        NetworkEvent::LevelParticles {
-            kind: ServerParticleKind::Explosion,
-            ..
-        },
+        NetworkEvent::LevelParticles { particle, .. },
         NetworkEvent::TrackExplosion(explosion),
     ] = &events[..]
     else {
         panic!("expected the particle and the block particles alone");
     };
-    let [dust] = &explosion.particles[..] else {
+    assert_eq!(particle.name(), Some("explosion"));
+    let [dust] = &explosion.block_particles[..] else {
         panic!("one block particle");
     };
-    assert!(dust.kind.is_none());
+    assert!(dust.particle.is_some());
 }
 
 /// Every version on 26.2's `explode` layout reaches the handler with its
@@ -1198,20 +1205,18 @@ fn translated_explode_plays_the_explosion_sound() {
         let events: Vec<_> = rx.try_iter().collect();
         let [
             NetworkEvent::PlaySound { sound, .. },
-            NetworkEvent::LevelParticles {
-                kind: ServerParticleKind::ExplosionEmitter,
-                ..
-            },
+            NetworkEvent::LevelParticles { particle, .. },
             NetworkEvent::TrackExplosion(explosion),
         ] = &events[..]
         else {
             panic!("{protocol}: the sound, particle and block particles");
         };
+        assert_eq!(particle.name(), Some("explosion_emitter"), "{protocol}");
         assert_eq!(sound.event_name(), "entity.generic.explode", "{protocol}");
-        assert!(
-            matches!(explosion.particles[..], [ref smoke] if matches!(smoke.kind, Some(ServerParticleKind::Smoke))),
-            "{protocol}"
-        );
+        let [smoke] = &explosion.block_particles[..] else {
+            panic!("{protocol}: one block particle");
+        };
+        assert_eq!(block_particle_name(smoke), Some("smoke"), "{protocol}");
     }
 }
 
@@ -4207,32 +4212,104 @@ fn player_and_world_fixtures_land_as_events() {
     );
 }
 
-/// The game's own `level_particles` reads past its particle's options to the
-/// fields after them, and a particle pomme draws nothing for is taken
-/// without an event.
+/// The game's own `level_particles` read to the fields after the particle's
+/// options, with a speed per axis.
 #[test]
 fn level_particles_fixtures_read() {
     let NetworkEvent::LevelParticles {
-        kind: crate::particle::ServerParticleKind::EndRod,
+        particle,
         override_limiter: true,
-        pos,
-        x_dist,
-        y_dist,
-        z_dist,
-        max_speed,
-        count: 7,
+        always_show: false,
+        burst,
     } = fixture_event("level_particles", "level_particles/end_rod")
     else {
         panic!("expected end rod particles");
     };
-    assert_eq!(pos, DVec3::new(1.5, 64.0, -2.25));
-    assert_eq!((x_dist, y_dist, z_dist, max_speed), (0.5, 0.25, 0.125, 0.1));
-
-    assert!(
-        fixture_events("level_particles", "level_particles/dust")
-            .next()
-            .is_none()
+    assert_eq!(particle.name(), Some("end_rod"));
+    assert_eq!(particle.options, ParticleWireOptions::None);
+    assert_eq!(
+        burst,
+        ParticleBurst {
+            position: DVec3::new(1.5, 64.0, -2.25),
+            dist: [0.5, 0.25, 0.125],
+            max_speed: [0.1, 0.2, 0.3],
+            count: 7,
+            randomization: ParticleRandomization::Default,
+        }
     );
+}
+
+/// A particle with options keeps them: the game's dust is a color and a scale.
+#[test]
+fn level_particles_dust_fixture_keeps_its_options() {
+    let NetworkEvent::LevelParticles {
+        particle,
+        override_limiter: false,
+        burst,
+        ..
+    } = fixture_event("level_particles", "level_particles/dust")
+    else {
+        panic!("expected dust particles");
+    };
+    assert_eq!(particle.name(), Some("dust"));
+    assert_eq!(
+        particle.options,
+        ParticleWireOptions::Dust {
+            color: 0x00FF_0000,
+            scale: 2.0
+        }
+    );
+    assert_eq!(burst.count, 3);
+    assert_eq!(burst.max_speed, [0.1; 3]);
+}
+
+/// A 26.2 server's `level_particles` ends with its particle, whose options
+/// reach the handler in native numbering.
+#[test]
+fn translated_level_particles_keep_their_options() {
+    use pomme_protocol::{ClientRegistry, RegistryTable};
+
+    let protocol = 776;
+    let table = RegistryTable::for_protocol(protocol).unwrap();
+    let mut old = Vec::new();
+    wire::write_varint(
+        &mut old,
+        old_id(protocol, Direction::Clientbound, "level_particles"),
+    );
+    old.extend_from_slice(&[0, 0]); // override limiter, always show
+    old.extend_from_slice(&level_particles_fields());
+    wire::write_varint(
+        &mut old,
+        registry_id(table, ClientRegistry::ParticleType, "dust"),
+    );
+    old.extend_from_slice(&0x0000_FF00i32.to_be_bytes());
+    old.extend_from_slice(&0.5f32.to_be_bytes());
+
+    let translated = translation_for(protocol)
+        .translate_game_frame(old.into_boxed_slice())
+        .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (took, _) = crate::net::handler::handle_raw_for_test(
+        &translated,
+        crate::world::block::BlockStateTable::native(),
+        &tx,
+    );
+    assert!(took);
+    let Some(NetworkEvent::LevelParticles {
+        particle, burst, ..
+    }) = rx.try_iter().next()
+    else {
+        panic!("expected the dust particles");
+    };
+    assert_eq!(particle.name(), Some("dust"));
+    assert_eq!(
+        particle.options,
+        ParticleWireOptions::Dust {
+            color: 0x0000_FF00,
+            scale: 0.5
+        }
+    );
+    assert_eq!((burst.count, burst.max_speed), (7, [0.1; 3]));
 }
 
 /// The game's own command tree lands as an event through pomme's raw handler.

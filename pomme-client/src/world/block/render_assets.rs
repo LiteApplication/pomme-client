@@ -105,6 +105,7 @@ pub struct BlockRenderAssets {
     item_models: HashMap<String, BakedModel>,
     flat_item_textures: std::collections::HashSet<String>,
     flat_item_texture_keys: HashMap<String, Vec<Option<String>>>,
+    item_particle_textures: HashMap<String, Vec<Option<String>>>,
     item_gui_transforms: HashMap<String, model::DisplayTransform>,
     item_ground_transforms: HashMap<String, glam::Mat4>,
     item_tint_sources: HashMap<String, Vec<model::ItemTintSource>>,
@@ -270,6 +271,7 @@ impl BlockRenderAssets {
         let item_models = baked_items.models;
         let flat_item_textures = baked_items.generated_textures;
         let flat_item_texture_keys = baked_items.flat_texture_keys;
+        let item_particle_textures = baked_items.particle_textures;
         let item_gui_transforms = baked_items.gui_transforms;
         let item_ground_transforms = baked_items.ground_transforms;
         let item_tint_sources = baked_items.tint_sources;
@@ -284,6 +286,7 @@ impl BlockRenderAssets {
             item_models,
             flat_item_textures,
             flat_item_texture_keys,
+            item_particle_textures,
             item_gui_transforms,
             item_ground_transforms,
             item_tint_sources,
@@ -359,6 +362,22 @@ impl BlockRenderAssets {
             (None, Ok(kind)) => self.stack_model_key(&ItemStackData::new(kind, 1), context),
             (None, Err(())) => Some(name.to_owned()),
         }
+    }
+
+    /// The `particle` texture of each layer `stack` draws with in
+    /// `context`, which `ItemStackRenderState.pickParticleMaterial` picks
+    /// from; `None` for a layer whose model has none.
+    pub fn item_particle_textures(
+        &self,
+        stack: &ItemStackData,
+        context: &ItemContext,
+    ) -> &[Option<String>] {
+        self.resolve_item(stack, context)
+            .and_then(|resolved| {
+                self.item_particle_textures
+                    .get(model::pot_item_base(&resolved.model))
+            })
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Whether `definition` composes a selected bundle's stack between its
@@ -534,14 +553,32 @@ impl BlockRenderAssets {
         let quad_textures =
             models.flat_map(|model| model.quads.iter().map(|quad| quad.texture.name()));
         let pot_patterns = model::POT_PATTERN_TEXTURES.iter().map(String::as_str);
+        let particle_textures = self
+            .item_particle_textures
+            .values()
+            .flatten()
+            .flatten()
+            .map(String::as_str);
 
-        face_textures.chain(quad_textures).chain(pot_patterns)
+        face_textures
+            .chain(quad_textures)
+            .chain(pot_patterns)
+            .chain(particle_textures)
     }
 }
 
 impl<'a> BlockRenderView<'a> {
     pub(crate) fn block_state_table(self) -> BlockStateTable {
         self.block_state_table
+    }
+
+    /// `BlockRenderAssets::item_particle_textures`.
+    pub(crate) fn item_particle_textures(
+        self,
+        stack: &ItemStackData,
+        context: &ItemContext,
+    ) -> &'a [Option<String>] {
+        self.assets.item_particle_textures(stack, context)
     }
 
     pub(crate) fn get_textures(self, state: BlockState) -> Option<&'a FaceTextures> {
@@ -964,6 +1001,7 @@ mod tint_tests {
             item_models: HashMap::new(),
             flat_item_textures: Default::default(),
             flat_item_texture_keys: HashMap::new(),
+            item_particle_textures: HashMap::new(),
             item_gui_transforms: HashMap::new(),
             item_ground_transforms: HashMap::new(),
             item_tint_sources: HashMap::new(),
@@ -992,6 +1030,30 @@ mod tint_tests {
         };
         assert_eq!(display(ItemKind::Trident), None);
         assert_eq!(display(ItemKind::Shield).as_deref(), Some("item/shield"));
+    }
+
+    #[test]
+    fn item_particle_textures_follow_the_resolved_mesh() {
+        use serde_json::json;
+
+        use crate::world::block::item_model::DisplayContext;
+        let mut assets = BlockRenderAssets::default();
+        let definition = json!({"model": {"type": "model", "model": "item/stick"}});
+        assets.item_trees.insert(
+            "stick".to_owned(),
+            ItemModelTree::parse("stick", &definition).unwrap(),
+        );
+        assets
+            .item_particle_textures
+            .insert("stick".to_owned(), vec![Some("item/stick".to_owned())]);
+        let context = ItemContext::new(DisplayContext::Ground, None);
+        let stick = ItemStackData::new(ItemKind::Stick, 1);
+        assert_eq!(
+            assets.item_particle_textures(&stick, &context),
+            [Some("item/stick".to_owned())]
+        );
+        let unknown = ItemStackData::new(ItemKind::Dirt, 1);
+        assert!(assets.item_particle_textures(&unknown, &context).is_empty());
     }
 
     #[test]

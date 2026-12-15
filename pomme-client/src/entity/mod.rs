@@ -19,6 +19,7 @@ pub mod light;
 pub mod minecart;
 pub mod minecart_lerp;
 pub mod non_living;
+pub(crate) mod positions;
 pub mod ravager;
 pub mod ridden;
 pub mod shadow;
@@ -2518,6 +2519,10 @@ impl ItemEntityStore {
             items: HashMap::new(),
             pickups: Vec::new(),
         }
+    }
+
+    pub fn position(&self, id: i32) -> Option<DVec3> {
+        self.items.get(&id).map(|item| *item.position)
     }
 
     pub fn spawn_item(&mut self, id: i32, uuid: uuid::Uuid, position: Position, velocity: DVec3) {

@@ -183,8 +183,6 @@ fn event(packet: EntityPacket) -> Option<NetworkEvent> {
 /// `Entity.handleEntityEvent`'s ids the client acts on.
 // TODO: event 60 (`makePoofParticles`) when a mob's death clock hits 20.
 // TODO: event 20 (`Mob.spawnAnim`), the poof around a mob a spawner made.
-// TODO: event 17, a firework's burst (`FireworkRocketEntity.handleEntityEvent`:
-// `createFireworks`' particles and blast sounds).
 fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
     Some(match event {
         1 => NetworkEvent::RabbitJump { id },
@@ -194,6 +192,7 @@ fn entity_event(id: i32, event: i8) -> Option<NetworkEvent> {
         9 => NetworkEvent::FinishUseItem { id },
         10 => NetworkEvent::SheepEatStart { id },
         11 => NetworkEvent::GolemOfferFlower { id, offering: true },
+        17 => NetworkEvent::FireworkExplode { id },
         19 => NetworkEvent::SquidTentacleReset { id },
         32 => NetworkEvent::ArmorStandHit { id },
         24..=28 => NetworkEvent::PermissionLevel {

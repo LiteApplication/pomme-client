@@ -1,0 +1,46 @@
+# The elder guardian curse's model early in its fade and at its peak
+# (alpha 0.05 + 0.5 * sin(age / 30 * pi)), in front of an empty sky.
+
+deterministic = false
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode creative"
+
+[[step]]
+chat = "/tp @s 1500.5 -20 60.5 0 0"
+
+[[step]]
+expect = { player = { position = [1500.5, -20.0, 60.5] } }
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+chat = "/particle minecraft:elder_guardian ~ ~ ~ 0 0 0 0 1 force"
+
+[[step]]
+wait_ticks = 8
+
+[[step]]
+screenshot = "rising"
+
+[[step]]
+wait_ticks = 7
+
+[[step]]
+screenshot = "peak"
+
+[[step]]
+wait_ticks = 20
+
+[[step]]
+press = { action = "key.toggleGui" }
+
+[[step]]
+chat = "/gamemode survival"

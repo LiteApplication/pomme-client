@@ -20,10 +20,11 @@ use super::components::Position;
 use super::dimensions::EntityDimensions;
 use super::minecart::{MinecartState, PRIME_FUSE_EVENT, PRIMED_FUSE, is_minecart, is_on_rails};
 use super::minecart_lerp::MinecartLerp;
-use crate::particle::ServerParticleKind;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::CollisionContext;
-use crate::physics::collision::{CollisionWorld, resolve_collision};
+use crate::physics::collision::{
+    CollisionWorld, clip_blocks as clip_collision_blocks, resolve_collision,
+};
 use crate::physics::movement::mth_equal;
 use crate::position::BlockPos;
 pub use crate::world::block::model::Direction;
@@ -827,18 +828,38 @@ pub struct NonLivingStore {
     strikes: Vec<Position>,
     /// A bolt flashed the sky this tick, until [`Self::take_sky_flash`].
     sky_flash: bool,
+    /// Where and how fast (`-yd * 0.5`'s `yd`) a firework rocket asked for a
+    /// `FIREWORK` particle this tick, until [`Self::take_firework_trail`]
+    /// drains them.
+    firework_trail: Vec<FireworkTrail>,
+}
+
+/// One `FireworkRocketEntity.tick` trail particle.
+pub struct FireworkTrail {
+    pub position: DVec3,
+    pub velocity_y: f64,
+}
+
+/// The particle types an entity's tick adds to the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityParticleKind {
+    Smoke,
+    LargeSmoke,
+    EndRod,
+    Bubble,
+    Portal,
 }
 
 /// A particle an entity's tick adds to the level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EntityParticle {
-    pub kind: ServerParticleKind,
+    pub kind: EntityParticleKind,
     pub pos: DVec3,
     pub velocity: DVec3,
 }
 
 impl EntityParticle {
-    fn above(kind: ServerParticleKind, pos: DVec3, lift: f64) -> Self {
+    fn above(kind: EntityParticleKind, pos: DVec3, lift: f64) -> Self {
         Self {
             kind,
             pos: pos + DVec3::Y * lift,
@@ -846,7 +867,7 @@ impl EntityParticle {
         }
     }
 
-    fn at_rest(kind: ServerParticleKind, pos: DVec3) -> Self {
+    fn at_rest(kind: EntityParticleKind, pos: DVec3) -> Self {
         Self {
             kind,
             pos,
@@ -932,6 +953,11 @@ impl NonLivingStore {
     /// Whether a bolt's `setSkyFlashTime(2)` ran since the last call.
     pub fn take_sky_flash(&mut self) -> bool {
         std::mem::take(&mut self.sky_flash)
+    }
+
+    /// The `FIREWORK` particles rockets asked for since the last call.
+    pub fn take_firework_trail(&mut self) -> Vec<FireworkTrail> {
+        std::mem::take(&mut self.firework_trail)
     }
 
     pub fn get(&self, id: i32) -> Option<&NonLivingEntity> {
@@ -1254,6 +1280,7 @@ impl NonLivingStore {
         let mut discarded = Vec::new();
         let particles = &mut self.particles;
         let (strikes, sky_flash) = (&mut self.strikes, &mut self.sky_flash);
+        let firework_trail = &mut self.firework_trail;
         self.entities.retain(|&id, e| {
             // Entities outside loaded chunks don't tick.
             if !super::chunk_loaded(world.chunks, *e.position) || (world.is_frozen)(id) {
@@ -1291,7 +1318,7 @@ impl NonLivingStore {
                     true
                 }
                 EntityKind::FireworkRocket => {
-                    tick_firework(e, world);
+                    tick_firework(e, world, firework_trail);
                     true
                 }
                 EntityKind::LlamaSpit => tick_llama_spit(e, id, world),
@@ -1349,24 +1376,13 @@ impl TickWorld<'_> {
     }
 }
 
-/// `Level.clip` with `ClipContext.Block.COLLIDER`: where the segment first
-/// enters a block's collision shape, or the start if it's already inside.
 fn clip_blocks(
     world: &TickWorld<'_>,
     from: DVec3,
     to: DVec3,
     ctx: &CollisionContext,
 ) -> Option<DVec3> {
-    let collision = world.collision();
-    crate::physics::collision::traverse_blocks(from, to, |pos| {
-        // World-space boxes, as local ones at no offset.
-        let boxes: Vec<_> = collision
-            .block_boxes(pos, ctx)
-            .iter()
-            .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
-            .collect();
-        crate::player::interaction::clip_shape(from, to, DVec3::ZERO, &boxes).map(|(hit, _)| hit)
-    })
+    clip_collision_blocks(&world.collision(), from, to, ctx)
 }
 
 /// Whether `pos` lies inside a collision box of the block it's in
@@ -1730,7 +1746,7 @@ fn tick_thrown(
         let trail = *e.position - e.velocity * 0.25;
         for _ in 0..BUBBLES_IN_WATER {
             particles.push(EntityParticle {
-                kind: ServerParticleKind::Bubble,
+                kind: EntityParticleKind::Bubble,
                 pos: trail,
                 velocity: e.velocity,
             });
@@ -1783,7 +1799,7 @@ fn tick_thrown(
     // `AbstractHurtingProjectile.createParticleTrail`: smoke half a block up.
     if is_hurting_projectile(e.kind) && e.kind != EntityKind::DragonFireball {
         particles.push(EntityParticle::at_rest(
-            ServerParticleKind::Smoke,
+            EntityParticleKind::Smoke,
             *e.position + DVec3::Y * 0.5,
         ));
     }
@@ -1800,14 +1816,14 @@ fn spawn_eye_particles(
     let origin = position - movement * 0.25;
     if in_water {
         particles.extend((0..BUBBLES_IN_WATER).map(|_| EntityParticle {
-            kind: ServerParticleKind::Bubble,
+            kind: EntityParticleKind::Bubble,
             pos: origin,
             velocity: movement,
         }));
     } else {
         let scatter = || fastrand::f64() * 0.6 - 0.3;
         particles.push(EntityParticle {
-            kind: ServerParticleKind::Portal,
+            kind: EntityParticleKind::Portal,
             pos: DVec3::new(origin.x + scatter(), origin.y - 0.5, origin.z + scatter()),
             velocity: movement,
         });
@@ -1822,7 +1838,7 @@ fn tick_shulker_bullet(e: &mut NonLivingEntity, particles: &mut Vec<EntityPartic
     e.position += movement;
     rotate_towards_movement(e, 0.5);
     particles.push(EntityParticle::at_rest(
-        ServerParticleKind::EndRod,
+        EntityParticleKind::EndRod,
         *e.position - movement + DVec3::Y * 0.15,
     ));
 }
@@ -1887,8 +1903,9 @@ fn tick_evoker_fangs(e: &mut NonLivingEntity) {
 }
 
 /// `FireworkRocketEntity.tick`'s free flight; an attached rocket isn't drawn.
-// TODO: its FIREWORK spark trail.
-fn tick_firework(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
+// TODO: an attached rocket's trail, which needs the glider's position, motion
+// and `getHandHoldingItemAngle`.
+fn tick_firework(e: &mut NonLivingEntity, world: &TickWorld<'_>, trail: &mut Vec<FireworkTrail>) {
     // `baseTick` runs first.
     update_in_water(e, world, true);
     if e.attached_to.is_some() {
@@ -1920,6 +1937,10 @@ fn update_rotation(e: &mut NonLivingEntity) {
     let (x_rot, y_rot) = movement_angles(e.velocity);
     e.x_rot = lerp_rotation(e.prev_x_rot, x_rot);
     e.y_rot = lerp_rotation(e.prev_y_rot, y_rot);
+    trail.push(FireworkTrail {
+        position: *e.position,
+        velocity_y: e.velocity.y,
+    });
 }
 
 /// `Entity.move`'s `xCollision` and `zCollision`: the asked `movement` was
@@ -2032,7 +2053,7 @@ fn tick_tnt(
     }
     update_in_water(e, world, true);
     particles.push(EntityParticle::above(
-        ServerParticleKind::Smoke,
+        EntityParticleKind::Smoke,
         *e.position,
         0.5,
     ));
@@ -2066,14 +2087,14 @@ fn tick_minecart(
     match e.kind {
         EntityKind::FurnaceMinecart if e.minecart.has_fuel && fastrand::i32(0..4) == 0 => {
             particles.push(EntityParticle::at_rest(
-                ServerParticleKind::LargeSmoke,
+                EntityParticleKind::LargeSmoke,
                 at(FURNACE_SMOKE_HEIGHT),
             ));
         }
         EntityKind::TntMinecart if e.fuse > 0 => {
             e.fuse -= 1;
             particles.push(EntityParticle::at_rest(
-                ServerParticleKind::Smoke,
+                EntityParticleKind::Smoke,
                 at(TNT_SMOKE_HEIGHT),
             ));
         }
@@ -2304,7 +2325,7 @@ mod tests {
             let at = store.get(1).unwrap().position;
             assert_eq!(
                 store.take_particles(),
-                [EntityParticle::above(ServerParticleKind::Smoke, *at, 0.5)]
+                [EntityParticle::above(EntityParticleKind::Smoke, *at, 0.5)]
             );
         }
         assert_eq!(store.tick(&world), [1]);
@@ -2322,7 +2343,7 @@ mod tests {
         let at = store.get(1).unwrap().position;
         assert_eq!(
             store.take_particles(),
-            [EntityParticle::above(ServerParticleKind::Smoke, *at, 0.5)]
+            [EntityParticle::above(EntityParticleKind::Smoke, *at, 0.5)]
         );
         let mut store = spawn(EntityKind::WindCharge, DVec3::new(0.5, 70.0, 0.5), 0);
         store.tick(&world);
@@ -2344,7 +2365,7 @@ mod tests {
         store.tick(&world);
         let bubbles = store.take_particles();
         assert_eq!(bubbles.len(), BUBBLES_IN_WATER);
-        assert!(bubbles.iter().all(|p| p.kind == ServerParticleKind::Bubble));
+        assert!(bubbles.iter().all(|p| p.kind == EntityParticleKind::Bubble));
     }
 
     /// `hitTargetsOrDeflectSelf`: an arrow that meets a breeze is deflected
@@ -2402,7 +2423,7 @@ mod tests {
         assert_eq!(store.get(1).unwrap().fuse, PRIMED_FUSE - 1);
         assert_eq!(
             store.take_particles(),
-            [EntityParticle::above(ServerParticleKind::Smoke, *at, 0.5)]
+            [EntityParticle::above(EntityParticleKind::Smoke, *at, 0.5)]
         );
     }
 
@@ -2424,7 +2445,7 @@ mod tests {
         let puffs = store.take_particles();
         assert!(!puffs.is_empty() && puffs.len() < 200);
         let at = store.get(1).unwrap().position;
-        let puff = EntityParticle::above(ServerParticleKind::LargeSmoke, *at, 0.8);
+        let puff = EntityParticle::above(EntityParticleKind::LargeSmoke, *at, 0.8);
         assert!(puffs.iter().all(|p| *p == puff));
     }
 
@@ -2489,7 +2510,7 @@ mod tests {
         assert_eq!(
             store.take_particles(),
             [EntityParticle::above(
-                ServerParticleKind::EndRod,
+                EntityParticleKind::EndRod,
                 start,
                 0.15
             )]
@@ -2509,7 +2530,7 @@ mod tests {
         let trail = store.take_particles();
         assert_eq!(trail.len(), 1);
         let particle = &trail[0];
-        assert_eq!(particle.kind, ServerParticleKind::Portal);
+        assert_eq!(particle.kind, EntityParticleKind::Portal);
         assert_eq!(particle.velocity, movement);
         assert!((0.7 - 0.3..0.7 + 0.3).contains(&particle.pos.x));
         assert_eq!(particle.pos.y, 63.5);
@@ -2524,7 +2545,7 @@ mod tests {
         spawn_eye_particles(true, DVec3::new(1.0, 64.0, 1.0), movement, &mut trail);
         assert_eq!(trail.len(), 4);
         for particle in &trail {
-            assert_eq!(particle.kind, ServerParticleKind::Bubble);
+            assert_eq!(particle.kind, EntityParticleKind::Bubble);
             assert_eq!(particle.pos, DVec3::new(0.95, 64.0, 1.0));
             assert_eq!(particle.velocity, movement);
         }
@@ -2580,6 +2601,22 @@ mod tests {
             teams_allow_damage: &|_, _| true,
             is_frozen: &|_| false,
         }
+    }
+
+    #[test]
+    fn a_free_rocket_leaves_a_spark_each_tick() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::FireworkRocket, DVec3::new(0.5, 64.0, 0.5), 0);
+        store.set_motion(1, DVec3::new(0.0, 0.1, 0.0));
+        store.tick(&world);
+        store.tick(&world);
+        let trail = store.take_firework_trail();
+        assert_eq!(trail.len(), 2);
+        let rocket = store.get(1).unwrap();
+        assert_eq!(trail[1].position, *rocket.position);
+        assert_eq!(trail[1].velocity_y, rocket.velocity.y);
+        assert!(store.take_firework_trail().is_empty());
     }
 
     /// A pig-sized target standing at `x`, 64, 0.5.

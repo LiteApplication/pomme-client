@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use glam::{DVec3, Mat4, Vec3};
 use pomme_item::ItemStack;
 use pomme_item::components::{DyedColor, EquipmentSlot, Equippable};
 use pomme_registry::builtin::{EntityKind, ItemKind};
@@ -9,10 +10,11 @@ use serde::Deserialize;
 use crate::entity::components::Position;
 use crate::entity::minecart::MINECART_KINDS;
 use crate::entity::{dimensions, is_camel};
+use crate::particles::render::ElderGuardianParticleRenderState;
 use crate::player::default_skin;
 use crate::renderer::camera::CameraUniform;
 use crate::renderer::chunk::block_lighter::{LightLevels, NO_CARDINAL_LIGHTING, UNLIT_LANE};
-use crate::renderer::entity_model::{BakedEntityModel, EntityVertex};
+use crate::renderer::entity_model::{BakedEntityModel, EntityVertex, MODEL_REBASE_Y};
 use crate::renderer::pipelines::held_item;
 use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::pipelines::shaderpack::PackGeometry;
@@ -348,6 +350,8 @@ pub struct EntityRenderInfo {
     /// Skip frustum/distance culling: the 3rd-person self entity, which sits at
     /// the camera and must never blink out, and the dragon.
     pub skip_cull: bool,
+    /// Draws the base model `entityTranslucent`, tinted by `base_tint`.
+    pub body_translucent: bool,
     pub shadow: super::entity_shadow::ShadowCaster,
     /// The glowing outline's colour (vanilla `EntityRenderState.outlineColor`),
     /// when the entity draws one.
@@ -478,6 +482,7 @@ impl Default for EntityRenderInfo {
             age_in_ticks: 0.0,
             attack_time: 0.0,
             skip_cull: false,
+            body_translucent: false,
             outline_color: None,
             visibility: Visibility::Visible,
             shadow: Default::default(),
@@ -485,6 +490,35 @@ impl Default for EntityRenderInfo {
             flame: None,
             pack_shadow: PackShadow::Entity,
         }
+    }
+}
+
+/// `ElderGuardianParticleGroup.State.submit`: the elder guardian model at its
+/// rest pose, in front of the camera at `eye`, as `entityTranslucent`
+/// full-bright and without overlay.
+pub fn elder_guardian_particle(
+    state: &ElderGuardianParticleRenderState,
+    eye: DVec3,
+) -> EntityRenderInfo {
+    // The renderer's entity chain already carries `LivingEntityRenderer`'s
+    // `scale(-1, -1, 1)` and model offset, which the particle's pose lacks.
+    let unrebase = Mat4::from_translation(Vec3::new(0.0, MODEL_REBASE_Y / 16.0, 0.0))
+        * Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0));
+    EntityRenderInfo {
+        position: Position::new(eye.x, eye.y, eye.z),
+        entity_kind: EntityKind::ElderGuardian,
+        body_y_rot_deg: UNROTATED_YAW_DEGREES,
+        head_y_rot_deg: UNROTATED_YAW_DEGREES,
+        body_transform: Some(state.pose * unrebase),
+        base_tint: state.tint(),
+        guardian: entity_model::GuardianAnims {
+            spikes: 1.0,
+            ..Default::default()
+        },
+        body_translucent: true,
+        skip_cull: true,
+        pack_shadow: PackShadow::Particle,
+        ..Default::default()
     }
 }
 
@@ -502,6 +536,8 @@ pub enum PackShadow {
     FirstPersonPlayer,
     /// A spectator player, which casts none.
     Spectator,
+    /// A particle's model, which casts none.
+    Particle,
 }
 
 /// Vanilla `isInvisible` with `isInvisibleToPlayer`.
@@ -524,6 +560,9 @@ pub enum DrawTarget {
     Shadow(super::shaderpack::ShadowCasters),
     Gui,
 }
+
+/// The body yaw at which `entity_matrix` adds no rotation.
+const UNROTATED_YAW_DEGREES: f32 = 180.0;
 
 /// Vanilla's `0x26` alpha on a `Seen` mob's body.
 const SEEN_ALPHA: f32 = 38.0 / 255.0;
@@ -4512,7 +4551,10 @@ impl EntityRenderer {
                     Route::Draw if base.overlay_kind == OverlayKind::OpaqueCulled => {
                         culled.add(base, texture_set, member);
                     }
-                    Route::Draw if base.overlay_kind == OverlayKind::BodyTranslucent => {
+                    Route::Draw
+                        if base.overlay_kind == OverlayKind::BodyTranslucent
+                            || v.info.body_translucent =>
+                    {
                         translucent_bodies.push((base, texture_set, member));
                     }
                     Route::Draw if base.overlay_kind == OverlayKind::BreezeWind => {
@@ -5620,14 +5662,76 @@ pub(super) fn create_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use glam::{DVec3, Mat4, Vec3};
     use pomme_item::ItemStack;
     use pomme_item::components::{DyedColor, EquipmentSlot, Equippable};
     use pomme_registry::builtin::ItemKind;
 
     use super::{
-        ArmorDye, EquipmentClientInfoJson, OverlayKind, Route, Visibility, armor_layer_defs,
-        armor_render_info, body_route, layer_route,
+        ArmorDye, ElderGuardianParticleRenderState, EntityRenderer, EquipmentClientInfoJson,
+        MODEL_REBASE_Y, OverlayKind, PackShadow, Route, Visibility, armor_layer_defs,
+        armor_render_info, body_route, elder_guardian_particle, entity_model, layer_route,
     };
+
+    fn assert_close(actual: Vec3, expected: Vec3) {
+        assert!(
+            (actual - expected).length() < 1.0e-4,
+            "{actual:?} != {expected:?}"
+        );
+    }
+
+    /// The model is posed as `ElderGuardianParticleGroup` poses it: the
+    /// particle's pose, scaled by the elder's 2.35, on a model whose y runs
+    /// down.
+    #[test]
+    fn elder_guardian_particle_poses_the_model_from_the_particle_pose() {
+        let pose = Mat4::from_rotation_x(0.7)
+            * Mat4::from_scale(Vec3::new(0.4, -0.4, -0.4))
+            * Mat4::from_translation(Vec3::new(0.0, -0.56, 3.5));
+        let eye = DVec3::new(100.0, 64.0, -20.0);
+        let anchor = DVec3::new(96.0, 60.0, -16.0);
+        let state = ElderGuardianParticleRenderState {
+            pose,
+            color: 0x8000_FF00,
+        };
+        let info = elder_guardian_particle(&state, eye);
+        assert!(info.body_translucent && info.skip_cull);
+        assert_eq!(info.pack_shadow, PackShadow::Particle);
+        assert_eq!(info.base_tint, [0.0, 1.0, 0.0, 128.0 / 255.0]);
+
+        let model = entity_model::bake_guardian_model(true);
+        let anim = entity_model::compute_guardian_anim(
+            &model,
+            &entity_model::GuardianState {
+                head_x_rot_deg: info.head_x_rot_deg,
+                local_head_y_rot_deg: crate::entity::wrap_degrees(
+                    info.head_y_rot_deg - info.body_y_rot_deg,
+                ),
+                age_in_ticks: info.age_in_ticks,
+                guardian: info.guardian,
+            },
+        );
+        let head = model
+            .parts
+            .iter()
+            .position(|part| part.name == "head")
+            .expect("the guardian has a head");
+        let drawn = EntityRenderer::entity_matrix(&info, anchor)
+            * model.compute_part_transforms(&anim)[head];
+        let expected = Mat4::from_translation((eye - anchor).as_vec3()) * pose;
+        let scale = 2.35;
+        let pivot = Vec3::new(0.0, MODEL_REBASE_Y * (1.0 - scale) / 16.0, 0.0);
+        assert_close(
+            drawn.transform_point3(Vec3::ZERO),
+            expected.transform_point3(pivot),
+        );
+        for (axis, model_axis) in [(Vec3::X, Vec3::X), (Vec3::Y, -Vec3::Y), (Vec3::Z, Vec3::Z)] {
+            assert_close(
+                drawn.transform_vector3(axis),
+                expected.transform_vector3(model_axis * scale),
+            );
+        }
+    }
 
     /// `LlamaDecorLayer` takes any equippable asset, whatever its slot.
     #[test]
@@ -5785,7 +5889,7 @@ mod tests {
 
     use pomme_registry::builtin::EntityKind;
 
-    use super::{EntityRenderInfo, EntityRenderer, FallFlyingPose, PLAYER_MODEL_SCALE};
+    use super::{EntityRenderInfo, FallFlyingPose, PLAYER_MODEL_SCALE};
 
     #[test]
     fn the_overlay_reads_the_hurt_row_then_the_white_row() {

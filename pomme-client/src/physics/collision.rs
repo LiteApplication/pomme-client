@@ -4,6 +4,7 @@ use pomme_block::BlockState;
 use super::aabb::Aabb;
 use super::block_shape::{self, CollisionContext};
 use crate::entity::components::Velocity;
+use crate::player::interaction::clip_shape;
 use crate::position::BlockPos;
 use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateData, BlockStateTable, SpecialCollision};
@@ -374,6 +375,25 @@ fn collect_candidate_step_up_heights(
 
     candidates.sort_unstable_by(f32::total_cmp);
     candidates.into_iter().map(f64::from).collect()
+}
+
+/// `Level.clip` with `ClipContext.Block.COLLIDER`: where the segment first
+/// enters a block's collision shape, or the start if it's already inside.
+pub(crate) fn clip_blocks(
+    collision: &CollisionWorld<'_>,
+    from: DVec3,
+    to: DVec3,
+    ctx: &CollisionContext,
+) -> Option<DVec3> {
+    traverse_blocks(from, to, |pos| {
+        // World-space boxes, as local ones at no offset.
+        let boxes: Vec<_> = collision
+            .block_boxes(pos, ctx)
+            .iter()
+            .map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
+            .collect();
+        clip_shape(from, to, DVec3::ZERO, &boxes).map(|(hit, _)| hit)
+    })
 }
 
 /// Vanilla `BlockGetter.traverseBlocks`: the blocks the segment `from -> to`

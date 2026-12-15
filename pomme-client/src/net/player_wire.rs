@@ -21,6 +21,7 @@ const CHANGE_GAME_MODE: u8 = 3;
 const WIN_GAME: u8 = 4;
 const RAIN_LEVEL_CHANGE: u8 = 7;
 const THUNDER_LEVEL_CHANGE: u8 = 8;
+const GUARDIAN_ELDER_EFFECT: u8 = 10;
 const LEVEL_CHUNKS_LOAD_START: u8 = 13;
 
 /// Decodes a player-state packet; `None` for any other packet.
@@ -102,6 +103,9 @@ fn event(packet: PlayerPacket) -> Option<NetworkEvent> {
             STOP_RAINING => NetworkEvent::WeatherUpdate(Weather::StopRaining),
             RAIN_LEVEL_CHANGE => NetworkEvent::WeatherUpdate(Weather::RainLevel(param)),
             THUNDER_LEVEL_CHANGE => NetworkEvent::WeatherUpdate(Weather::ThunderLevel(param)),
+            GUARDIAN_ELDER_EFFECT => NetworkEvent::GuardianElderEffect {
+                play_sound: (param + 0.5).floor() as i32 == 1,
+            },
             _ => return None,
         },
         PlayerPacket::CombatKill { player, message } => {
@@ -225,5 +229,27 @@ mod tests {
     fn unknown_attributes_are_skipped() {
         let snapshots = attribute_snapshots(vec![snapshot(999, &[])]).unwrap();
         assert!(snapshots.is_empty());
+    }
+
+    #[test]
+    fn elder_guardian_effect_curses_with_sound_only_for_parameter_one() {
+        let curse = |param| {
+            event(PlayerPacket::GameEvent {
+                event: GUARDIAN_ELDER_EFFECT,
+                param,
+            })
+        };
+        assert!(matches!(
+            curse(1.0),
+            Some(NetworkEvent::GuardianElderEffect { play_sound: true })
+        ));
+        assert!(matches!(
+            curse(0.0),
+            Some(NetworkEvent::GuardianElderEffect { play_sound: false })
+        ));
+        assert!(matches!(
+            curse(0.6),
+            Some(NetworkEvent::GuardianElderEffect { play_sound: true })
+        ));
     }
 }

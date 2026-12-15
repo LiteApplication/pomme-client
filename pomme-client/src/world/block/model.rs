@@ -808,6 +808,9 @@ pub struct BakedItemModels {
     pub models: HashMap<String, BakedModel>,
     pub generated_textures: HashSet<String>,
     pub flat_texture_keys: HashMap<String, Vec<Option<String>>>,
+    /// Each mesh key's `particle` texture per part, in part order: the
+    /// materials `ItemStackRenderState.pickParticleMaterial` draws from.
+    pub particle_textures: HashMap<String, Vec<Option<String>>>,
     pub(crate) gui_transforms: HashMap<String, DisplayTransform>,
     pub ground_transforms: HashMap<String, Mat4>,
     pub tint_sources: HashMap<String, Vec<ItemTintSource>>,
@@ -964,6 +967,7 @@ pub fn bake_item_models(
     let mut item_models: HashMap<String, BakedModel> = HashMap::new();
     let mut flat_item_textures: HashSet<String> = HashSet::new();
     let mut flat_keys: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    let mut particle_textures: HashMap<String, Vec<Option<String>>> = HashMap::new();
     let mut gui_transforms: HashMap<String, DisplayTransform> = HashMap::new();
     let mut ground_transforms: HashMap<String, Mat4> = HashMap::new();
     let mut tint_sources: HashMap<String, Vec<ItemTintSource>> = HashMap::new();
@@ -988,8 +992,15 @@ pub fn bake_item_models(
         let mut ground_transform: Option<Mat4> = None;
         let mut gui_transform: Option<DisplayTransform> = None;
         let mut gui_light: Option<GuiLight> = None;
+        let mut part_particles = Vec::new();
         for part in parts {
             let resolved = resolve_model(&part.path, inputs, &mut model_cache);
+            part_particles.push(
+                resolved
+                    .textures
+                    .get("particle")
+                    .and_then(|texture| texture_to_name(texture)),
+            );
             match ground_transform {
                 None => ground_transform = Some(resolved.ground_transform),
                 Some(existing) if existing.abs_diff_eq(resolved.ground_transform, 1.0e-6) => {}
@@ -1065,6 +1076,7 @@ pub fn bake_item_models(
                 }
             });
         }
+        particle_textures.insert(name.to_string(), part_particles);
         if let Some(transform) = ground_transform {
             ground_transforms.insert(name.to_string(), transform);
         }
@@ -1245,6 +1257,7 @@ pub fn bake_item_models(
         models: item_models,
         generated_textures: flat_item_textures,
         flat_texture_keys: flat_keys,
+        particle_textures,
         gui_transforms,
         ground_transforms,
         tint_sources,

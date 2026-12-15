@@ -189,7 +189,7 @@ impl ShadowCasters {
         match role {
             PackShadow::Entity => self.entities,
             PackShadow::Player | PackShadow::FirstPersonPlayer => self.entities || self.player,
-            PackShadow::Spectator => false,
+            PackShadow::Spectator | PackShadow::Particle => false,
         }
     }
 

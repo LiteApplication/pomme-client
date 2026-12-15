@@ -47,6 +47,9 @@ pub struct StoredBlockEntity {
     pub shelf: Option<ShelfDisplay>,
     /// A campfire's cooking items.
     pub campfire: Option<CampfireItems>,
+    /// `PotentSulfurBlockEntity.eruptionTick`: the game time of its creation
+    /// or last eruption block event, unset until the first client tick.
+    pub eruption_tick: Option<i64>,
 }
 
 impl StoredBlockEntity {
@@ -88,6 +91,7 @@ impl StoredBlockEntity {
             owner,
             shelf,
             campfire,
+            eruption_tick: None,
         }
     }
 
@@ -111,6 +115,7 @@ impl StoredBlockEntity {
             trial.keep_from(old);
         }
         self.pot_wobble = old.and_then(|old| old.pot_wobble);
+        self.eruption_tick = old.and_then(|old| old.eruption_tick);
         if let (Some(vault), Some(old)) = (&mut self.vault, old.and_then(|old| old.vault.as_ref()))
         {
             vault.spin = old.spin;
@@ -390,10 +395,15 @@ pub fn drawn_by_pipeline(kind: BlockEntityKind, has_block_model: bool) -> bool {
 
 /// The block entity a block gets the moment it's placed, before (or without)
 /// any data from the server: [`rendered_kind`]'s, and signs, whose editor
-/// opens on the empty sign the placement made.
+/// opens on the empty sign the placement made, and client-ticked campfires and
+/// potent sulfur.
 fn synthesized_kind(name: &str) -> Option<BlockEntityKind> {
     rendered_kind(name).or_else(|| {
-        if name.ends_with("_hanging_sign") {
+        if matches!(name, "campfire" | "soul_campfire") {
+            Some(BlockEntityKind::Campfire)
+        } else if name == "potent_sulfur" {
+            Some(BlockEntityKind::PotentSulfur)
+        } else if name.ends_with("_hanging_sign") {
             Some(BlockEntityKind::HangingSign)
         } else {
             name.ends_with("_sign").then_some(BlockEntityKind::Sign)
@@ -417,6 +427,8 @@ fn is_synthesized(kind: BlockEntityKind) -> bool {
             | BlockEntityKind::Lectern
             | BlockEntityKind::Sign
             | BlockEntityKind::HangingSign
+            | BlockEntityKind::Campfire
+            | BlockEntityKind::PotentSulfur
     )
 }
 
@@ -455,6 +467,10 @@ impl BlockEntities {
         self.columns.get(&ChunkPos::containing(*pos))?.get(pos)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&BlockPos, &StoredBlockEntity)> {
+        self.columns.values().flat_map(|column| column.iter())
+    }
+
     pub fn get_mut(&mut self, pos: &BlockPos) -> Option<&mut StoredBlockEntity> {
         self.columns
             .get_mut(&ChunkPos::containing(*pos))?
@@ -479,11 +495,15 @@ impl BlockEntities {
     }
 
     /// `Level.tickBlockEntities` for the end gateways and vaults, the only
-    /// ones the client ticks here.
+    /// ones the client ticks here, and `BlockEntity.setLevel` stamping a
+    /// potent sulfur's `eruptionTick`.
     // TODO: `VaultBlockEntity.Client.tick` also emits the idle flame and
     // connection particles and plays the ambient sound.
-    pub fn tick_client(&mut self) {
+    pub fn tick_client(&mut self, game_time: i64) {
         for entity in self.columns.values_mut().flat_map(HashMap::values_mut) {
+            if entity.kind == BlockEntityKind::PotentSulfur {
+                entity.eruption_tick.get_or_insert(game_time);
+            }
             if let Some(gateway) = &mut entity.gateway {
                 gateway.tick();
             }
@@ -1628,6 +1648,26 @@ mod tests {
         let entry = map.get(&pos).unwrap();
         assert_eq!(entry.kind, BlockEntityKind::Sign);
         assert!(entry.sign.is_some());
+    }
+
+    #[test]
+    fn a_potent_sulfur_block_gets_an_entry_that_keeps_its_eruption_tick() {
+        let table = crate::world::block::BlockStateTable::native();
+        let mut map = BlockEntities::default();
+        let pos = BlockPos::new(0, 0, 0);
+        let state = table.find_state("potent_sulfur", &[("potent_sulfur_state", "wet")]);
+        sync_block_entity(&mut map, pos, table.block_state_data(state));
+        assert_eq!(map.get(&pos).unwrap().kind, BlockEntityKind::PotentSulfur);
+        map.tick_client(40);
+        map.tick_client(41);
+        assert_eq!(map.get(&pos).unwrap().eruption_tick, Some(40));
+
+        let erupting = table.find_state("potent_sulfur", &[("potent_sulfur_state", "erupting")]);
+        sync_block_entity(&mut map, pos, table.block_state_data(erupting));
+        assert_eq!(map.get(&pos).unwrap().eruption_tick, Some(40));
+        let loaded = StoredBlockEntity::new(BlockEntityKind::PotentSulfur, NbtCompound::default())
+            .load_over(map.get(&pos));
+        assert_eq!(loaded.eruption_tick, Some(40));
     }
 
     #[test]

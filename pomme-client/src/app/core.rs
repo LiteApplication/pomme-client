@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
+use pomme_item::components::Fireworks;
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, Input, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -15,11 +16,12 @@ use winit::window::{CursorGrabMode, Fullscreen, Window};
 
 use crate::app::input::{Action, InputState, STICK_MOVEMENT_THRESHOLD};
 use crate::app::level_load::ReadyInputs;
-use crate::app::phases::in_game::{GameState, root_vehicle};
+use crate::app::phases::in_game::{GameState, client_entities, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
 use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
+use crate::audio::{CATEGORY_HOSTILE, SoundRef};
 use crate::chat_component::{Argument, Component, ComponentText, Content};
 use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
@@ -31,7 +33,12 @@ use crate::entity::ridden::Rider;
 use crate::entity::{camel, horse, is_camel, is_equine};
 use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, NetworkEvent};
-use crate::particle::{ServerParticleKind, next_gaussian};
+use crate::particle::next_gaussian;
+use crate::particles::types::SimpleParticleType;
+use crate::particles::{
+    MappedParticleResources, ParticleAtlasSprites, ParticleEngine, ParticleResources,
+    ParticleTypes, PreparedParticleDescriptions, create_fireworks, register_builtin_providers,
+};
 use crate::physics::collision::CollisionWorld;
 use crate::physics::movement;
 use crate::player::LocalPlayer;
@@ -39,9 +46,10 @@ use crate::player::interaction::play_block_sound;
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::renderer::Renderer;
+use crate::renderer::chunk::atlas::AtlasCpu;
+use crate::renderer::chunk::atlas_sources::{SpriteSourceList, SpriteSources};
 use crate::renderer::chunk::mesh_source::MeshSource;
 use crate::renderer::chunk::occlusion_graph::Update as VisUpdate;
-use crate::resources::ResourceManager;
 use crate::resources::managers::ReloadableResourceManager;
 use crate::resources::pack_resources::{FileResourcesSupplier, PackType};
 use crate::resources::packs::{
@@ -49,6 +57,7 @@ use crate::resources::packs::{
     PackLocationInfo, PackPosition, PackRepository, PhysicalPack, RegisteredRepositorySource,
     ServerPackRequest, SymlinkPolicy, ThemeSpecification, download_server_pack, pack_url,
 };
+use crate::resources::{ResourceManager, resource_id};
 use crate::ui::common::HeadProfile;
 use crate::ui::menu::{
     CREDITS_KEY_CTRL_L, CREDITS_KEY_CTRL_R, CREDITS_KEY_SPACE, CREDITS_KEY_UP, MainMenu, MenuInput,
@@ -58,10 +67,13 @@ use crate::ui::pack_prompt::PackPrompt;
 use crate::ui::server_list::{JoinedServer, ServerPackStatus};
 use crate::ui::text::InlineObject;
 use crate::user::UserData;
+use crate::world::block::block_colors::BlockColors;
 use crate::world::block::block_registry::BlockDefinitions;
+use crate::world::block::particle_appearance::BlockParticleAppearance;
 use crate::world::block_entity::PotWobble;
 use crate::world::chunk::ChunkStore;
 use crate::world::environment::EnvironmentProbe;
+use crate::world::level::{LevelContext, ParticleStatus};
 use crate::world::spawner::trial_spawner_event_sound;
 
 /// A server pack's status, as `ServerboundResourcePackPacket`.
@@ -409,44 +421,6 @@ fn panda_eating_particles(game: &mut GameState, camera_pos: glam::DVec3) {
     }
 }
 
-/// `Ravager.handleEntityEvent(69)`: the roar's poof cloud at the ravager's
-/// centre and `applyRoarKnockbackClient` on the local player, the one entity
-/// the client is authoritative for.
-// TODO: a boat or mount the local player rides is authoritative too
-// (`LivingEntity.isLocalInstanceAuthoritative`).
-fn ravager_roar(game: &mut GameState, id: i32, camera_pos: glam::DVec3) {
-    let Some(ravager) = game.entity_store.living.get(&id) else {
-        return;
-    };
-    let pos = glam::DVec3::from(ravager.position);
-    let hull = EntityDimensions::of(ravager.entity_type).make_bounding_box(pos);
-    let center = hull.center();
-    for _ in 0..ravager::ROAR_PARTICLES {
-        let vel = dvec3(
-            next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
-            next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
-            next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
-        );
-        game.particle_store.add_server_particle(
-            ServerParticleKind::Poof,
-            false,
-            center,
-            vel,
-            camera_pos,
-        );
-    }
-    if game.player.health > 0.0
-        && let Some(kick) = ravager::roar_knockback(
-            pos,
-            hull,
-            game.player.position.into(),
-            &game.player.bounding_box(),
-        )
-    {
-        *game.player.velocity += kick;
-    }
-}
-
 /// A sound following an entity, skipped while it's silent (vanilla
 /// `EntityBoundSoundInstance.canPlaySound`); the playing instance's id.
 #[allow(clippy::too_many_arguments)]
@@ -552,59 +526,27 @@ pub(crate) fn tick_minecart_sounds(audio: &crate::audio::AudioEngine, game: &mut
     });
 }
 
-/// `LevelEventHandler` case 2004, a spawner's spawn.
-const MOB_SPAWN_PARTICLES_EVENT: u32 = 2004;
-const MOB_SPAWN_PARTICLE_PAIRS: usize = 20;
-
+// COMPAT: Vanilla's LevelEventHandler delegates block destruction to
+// ClientLevel. Keep this sound/particle handling here; reorganizing network
+// packet handling is outside the particle port's scope.
 /// Vanilla `LevelEventHandler` case 2001: a broken block's sound and
 /// particles.
 fn block_break_effect(
     audio: &crate::audio::AudioEngine,
-    game: &mut GameState,
+    level: &mut LevelContext<'_>,
     pos: crate::position::BlockPos,
     state: pomme_block::BlockState,
 ) {
-    let block_state_data = game.block_registry.block_state_data(state);
+    let block_state_data = level.block_state_table().block_state_data(state);
     if !block_state_data.is_air() {
         crate::player::interaction::play_break_sound_for_id(
             audio,
-            game.block_registry.block_state_table(),
+            level.block_state_table(),
             block_state_data.id(),
             pos,
         );
     }
-    game.particle_store.add_destroy_block_effect(
-        pos,
-        state,
-        game.block_registry.render_view(),
-        &game.chunk_store,
-        &game.biome_climate,
-    );
-}
-
-/// Vanilla `LevelEventHandler` case 1503: the fill sound and sixteen smoke
-/// puffs over the eye.
-fn end_portal_frame_fill_effect(
-    audio: &crate::audio::AudioEngine,
-    game: &mut GameState,
-    pos: crate::position::BlockPos,
-    camera_pos: glam::DVec3,
-) {
-    crate::player::interaction::play_end_portal_frame_fill(audio, pos);
-    for _ in 0..16 {
-        let at = glam::dvec3(
-            pos.x as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
-            pos.y as f64 + 0.8125,
-            pos.z as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
-        );
-        game.particle_store.add_server_particle(
-            ServerParticleKind::Smoke,
-            false,
-            at,
-            glam::DVec3::ZERO,
-            camera_pos,
-        );
-    }
+    level.add_destroy_block_effect(pos, state);
 }
 
 /// The local player's box as a push target, gated on `LivingEntity.isPushable`
@@ -1221,6 +1163,17 @@ impl RepeatStepper {
     }
 }
 
+pub(super) struct PreparedParticleAssets {
+    pub(super) descriptions: PreparedParticleDescriptions,
+    pub(super) cpu: AtlasCpu,
+    pub(super) sprites: ParticleAtlasSprites,
+}
+
+struct PreparedPackAssets {
+    renderer: crate::renderer::PreparedResources,
+    particles: PreparedParticleAssets,
+}
+
 pub struct AppCore {
     pub user: UserData,
     pub presence: Option<DiscordPresence>,
@@ -1251,6 +1204,12 @@ pub struct AppCore {
     asset_reload_revision: u64,
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
+    /// Canonical client-lifetime engine; world changes and reloads clear it in
+    /// place.
+    pub(crate) particle_engine: ParticleEngine<MappedParticleResources>,
+    particle_resources: Rc<MappedParticleResources>,
+    sprite_sources: SpriteSources,
+    pub(super) particle_types: ParticleTypes,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
     /// Vanilla `ClientCommonPacketListenerImpl.serverData`; `None` in a world.
@@ -1383,7 +1342,7 @@ impl AppCore {
         presence: Option<DiscordPresence>,
         user: UserData,
         window_size: winit::dpi::LogicalSize<u32>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let pack_type = PackType::ClientResources;
         let builtin_resources = BuiltinRepositorySource::new(None);
         let folder_resources = FolderRepositorySource::new(Vec::new(), None, pack_type, None);
@@ -1412,6 +1371,12 @@ impl AppCore {
         let (player_skin_tx, player_skin_rx) = crossbeam_channel::unbounded();
         let (head_tx, head_rx) = crossbeam_channel::unbounded();
 
+        let particle_types = ParticleTypes::new()?;
+        let sprite_sources = SpriteSources::bootstrap();
+        let mut particle_resources = MappedParticleResources::new();
+        register_builtin_providers(&particle_types, &mut particle_resources);
+        let particle_resources = Rc::new(particle_resources);
+        let particle_engine = ParticleEngine::new(Rc::clone(&particle_resources));
         let mut core = Self {
             user,
             presence,
@@ -1436,7 +1401,11 @@ impl AppCore {
             server_resource_ids: HashMap::new(),
             resource_repository,
             resources,
-            block_definitions: Rc::new(BlockDefinitions::new()),
+            block_definitions: Rc::new(BlockDefinitions::new(&particle_types)),
+            particle_engine,
+            particle_resources,
+            sprite_sources,
+            particle_types,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
             joined_server: None,
@@ -1468,7 +1437,7 @@ impl AppCore {
             game_dynamic_atlas_keys: HashSet::new(),
         };
         core.configure_resources();
-        core
+        Ok(core)
     }
 
     fn configure_resources(&mut self) {
@@ -1538,7 +1507,7 @@ impl AppCore {
 
     /// Activates the selection with nothing to prepare.
     fn reload_resources(&mut self) {
-        self.activate_resource_selection(None, |_| Ok(()))
+        self.activate_resource_selection(None, |_, _, _| Ok(()))
             .expect("activation with nothing to prepare can't fail");
     }
 
@@ -1547,7 +1516,11 @@ impl AppCore {
     fn activate_resource_selection<T>(
         &mut self,
         toggle: Option<(PackId, bool)>,
-        prepare: impl FnOnce(&dyn crate::resources::ResourceManager) -> std::io::Result<T>,
+        prepare: impl FnOnce(
+            &dyn ResourceManager,
+            &MappedParticleResources,
+            &SpriteSources,
+        ) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         self.resource_repository.reload();
         self.resource_repository
@@ -1562,13 +1535,17 @@ impl AppCore {
         let opened = self.resource_repository.open_all_enabled();
         let menu = &mut self.menu;
         let audio = &mut self.audio;
-        let prepared = self
-            .resources
-            .reload_with_preparation(opened, prepare, |resources| {
+        let particle_resources = &*self.particle_resources;
+        let sprite_sources = &self.sprite_sources;
+        let prepared = self.resources.reload_with_preparation(
+            opened,
+            |resources| prepare(resources, particle_resources, sprite_sources),
+            |resources| {
                 crate::lang::load(resources);
                 menu.load_splashes(resources);
                 audio.reload_assets(resources);
-            })?;
+            },
+        )?;
         self.asset_head_skins.clear();
         self.asset_head_skins_stale = true;
         self.head_skins_dirty = true;
@@ -1639,7 +1616,7 @@ impl AppCore {
         renderer: &mut Renderer,
         game: Option<&mut GameState>,
     ) -> std::io::Result<()> {
-        let prepared = self.activate_resource_selection(toggle, Renderer::prepare_resources)?;
+        let prepared = self.activate_resource_selection(toggle, Self::prepare_pack_assets)?;
         match game {
             Some(game) => self.reload_live_resource_assets(game, renderer, prepared),
             None => self.reload_pack_assets(renderer, prepared),
@@ -1772,6 +1749,7 @@ impl AppCore {
     /// Every return from a world or server, before the title screen shows.
     /// Vanilla builds a fresh `TitleScreen` here, which rolls a new splash.
     pub fn return_to_menu(&mut self, gfx: &mut Gfx) {
+        self.particle_engine.set_level();
         self.menu.restore_bench_render_distance();
         self.clear_server_resource_packs(&mut gfx.renderer);
         // Leaving the world still retires it if resource preparation failed.
@@ -2329,7 +2307,7 @@ impl AppCore {
         &mut self,
         game: &mut GameState,
         renderer: &mut Renderer,
-        prepared: crate::renderer::PreparedResources,
+        prepared: PreparedPackAssets,
     ) {
         // The shared atlas bakes UVs into chunk vertices, so a live pack swap
         // must retire chunk geometry before repacking the atlas. Recreate the
@@ -2346,15 +2324,9 @@ impl AppCore {
             self.resources(),
             game.cardinal_light,
         );
-        let (grass, foliage, dry_foliage) = mesh_dispatcher.colormaps();
         game.mesh_dispatcher = mesh_dispatcher;
         game.sync_distant_colors();
-        game.particle_store = crate::particle::ParticleStore::new(
-            renderer.uv_map().clone(),
-            grass,
-            foliage,
-            dry_foliage,
-        );
+        game.particle_store = crate::particle::ParticleStore::new(renderer.uv_map().clone());
 
         game.rebuild_meshes();
     }
@@ -2380,7 +2352,7 @@ impl AppCore {
     }
 
     pub fn clear_server_resource_packs(&mut self, renderer: &mut Renderer) {
-        match self.remove_server_resource_packs(None, Renderer::prepare_resources) {
+        match self.remove_server_resource_packs(None, Self::prepare_pack_assets) {
             Ok(Some(prepared)) => {
                 renderer.clear_chunk_meshes();
                 self.reload_pack_assets(renderer, prepared);
@@ -2503,7 +2475,11 @@ impl AppCore {
     fn remove_server_resource_packs<T>(
         &mut self,
         uuid: Option<uuid::Uuid>,
-        prepare: impl FnOnce(&dyn crate::resources::ResourceManager) -> std::io::Result<T>,
+        prepare: impl FnOnce(
+            &dyn ResourceManager,
+            &MappedParticleResources,
+            &SpriteSources,
+        ) -> std::io::Result<T>,
     ) -> std::io::Result<Option<T>> {
         self.cancel_server_pack_requests(uuid);
         let ids: Vec<_> = match uuid {
@@ -2547,7 +2523,7 @@ impl AppCore {
         game: &mut GameState,
         renderer: &mut Renderer,
     ) {
-        match self.remove_server_resource_packs(uuid, Renderer::prepare_resources) {
+        match self.remove_server_resource_packs(uuid, Self::prepare_pack_assets) {
             Ok(Some(prepared)) => self.reload_live_resource_assets(game, renderer, prepared),
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "Failed to pop server resource assets"),
@@ -2559,7 +2535,11 @@ impl AppCore {
         uuid: uuid::Uuid,
         hash: &str,
         path: std::path::PathBuf,
-        prepare: impl FnOnce(&dyn crate::resources::ResourceManager) -> std::io::Result<T>,
+        prepare: impl FnOnce(
+            &dyn ResourceManager,
+            &MappedParticleResources,
+            &SpriteSources,
+        ) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         let location = PackLocationInfo {
             id: uuid.to_string(),
@@ -2643,12 +2623,13 @@ impl AppCore {
         self.active_custom_resource_ids.is_empty()
     }
 
-    fn reload_pack_assets(
-        &mut self,
-        renderer: &mut Renderer,
-        prepared: crate::renderer::PreparedResources,
-    ) {
-        renderer.reload_assets(self.font_sources(), prepared);
+    fn reload_pack_assets(&mut self, renderer: &mut Renderer, prepared: PreparedPackAssets) {
+        renderer.reload_assets(
+            self.font_sources(),
+            prepared.renderer,
+            prepared.particles.cpu,
+        );
+        self.apply_particle_assets(prepared.particles.descriptions, prepared.particles.sprites);
         // A pack swap changes what the sprites look like, so they reload.
         self.inline_objects
             .retain(|_, entry| matches!(entry.content, InlineObjectContent::Head { .. }));
@@ -2657,12 +2638,166 @@ impl AppCore {
         self.complete_resource_selection();
     }
 
+    fn prepare_pack_assets(
+        resources: &dyn ResourceManager,
+        particle_resources: &MappedParticleResources,
+        sprite_sources: &SpriteSources,
+    ) -> std::io::Result<PreparedPackAssets> {
+        Ok(PreparedPackAssets {
+            renderer: Renderer::prepare_resources(resources)?,
+            particles: Self::prepare_particle_assets(
+                resources,
+                particle_resources,
+                sprite_sources,
+            )?,
+        })
+    }
+
+    pub(super) fn prepare_initial_particle_assets(
+        &self,
+    ) -> std::io::Result<PreparedParticleAssets> {
+        Self::prepare_particle_assets(
+            &self.resources,
+            &self.particle_resources,
+            &self.sprite_sources,
+        )
+    }
+
+    fn prepare_particle_assets(
+        resources: &dyn ResourceManager,
+        particle_resources: &MappedParticleResources,
+        sprite_sources: &SpriteSources,
+    ) -> std::io::Result<PreparedParticleAssets> {
+        let descriptions = particle_resources.prepare(resources)?;
+        let prepared = SpriteSourceList::load(
+            resources,
+            &resource_id!("minecraft:particles"),
+            sprite_sources,
+        )?
+        .prepare(resources, 0)?;
+        let sprites =
+            ParticleAtlasSprites::new(prepared.sprites, prepared.cpu.uv_map.missing_region());
+        Ok(PreparedParticleAssets {
+            descriptions,
+            cpu: prepared.cpu,
+            sprites,
+        })
+    }
+
+    pub(super) fn apply_particle_assets(
+        &mut self,
+        descriptions: PreparedParticleDescriptions,
+        sprites: ParticleAtlasSprites,
+    ) {
+        self.particle_resources
+            .apply(descriptions, &sprites, &mut || {
+                self.particle_engine.clear_particles();
+            });
+    }
+
     /// Vanilla `Options.updateFontOptions`: a Font Settings toggle applies at
     /// once, from the title screen or in game.
     pub fn apply_font_options(&mut self, renderer: &mut Renderer) {
         if std::mem::take(&mut self.menu.reload_fonts) {
             renderer.reload_fonts(self.font_sources());
         }
+    }
+
+    /// `Ravager.handleEntityEvent(69)`: the roar's poof cloud at the ravager's
+    /// centre and `applyRoarKnockbackClient` on the local player, the one entity
+    /// the client is authoritative for.
+    // TODO: a boat or mount the local player rides is authoritative too
+    // (`LivingEntity.isLocalInstanceAuthoritative`).
+    fn ravager_roar(&self, game: &mut GameState, renderer: &Renderer, id: i32) {
+        let Some(ravager) = game.entity_store.living.get(&id) else {
+            return;
+        };
+        let pos = glam::DVec3::from(ravager.position);
+        let hull = EntityDimensions::of(ravager.entity_type).make_bounding_box(pos);
+        let center = hull.center();
+        let poof = SimpleParticleType::new(Rc::clone(&self.particle_types.poof));
+        self.add_level_particles(game, renderer, |level| {
+            for _ in 0..ravager::ROAR_PARTICLES {
+                let vel = dvec3(
+                    next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
+                    next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
+                    next_gaussian() * ravager::ROAR_PARTICLE_SPREAD,
+                );
+                level.add_particle(&poof, center, vel);
+            }
+        });
+        if game.player.health > 0.0
+            && let Some(kick) = ravager::roar_knockback(
+                pos,
+                hull,
+                game.player.position.into(),
+                &game.player.bounding_box(),
+            )
+        {
+            *game.player.velocity += kick;
+        }
+    }
+
+    /// Runs `add` against a `ClientLevel` view of `game` that adds particles
+    /// to the canonical engine.
+    fn add_level_particles(
+        &self,
+        game: &GameState,
+        renderer: &Renderer,
+        add: impl FnOnce(&mut LevelContext<'_>),
+    ) {
+        let level_random = game.level_runtime.get_random().clone();
+        let engine_access = self.particle_engine.engine_access();
+        let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+        let colors = BlockColors::new(grass, foliage, dry);
+        let appearance = BlockParticleAppearance::new(
+            game.block_registry.render_view(),
+            renderer.uv_map(),
+            &colors,
+            &game.biome_climate,
+        );
+        let level = LevelContext::new(
+            &game.chunk_store,
+            &appearance,
+            game.block_registry.tags(),
+            renderer.camera_render_position(),
+            ParticleStatus::All,
+            &level_random,
+            engine_access.as_ref(),
+        );
+        let entities = client_entities(game, renderer.is_first_person());
+        let mut level = level.with_entity_positions(&entities);
+        add(&mut level);
+    }
+
+    /// `FireworkRocketEntity.handleEntityEvent(17)`.
+    fn explode_firework(&self, game: &GameState, renderer: &Renderer, id: i32) {
+        let Some(rocket) = game
+            .non_living_store
+            .get(id)
+            .filter(|rocket| rocket.kind == EntityKind::FireworkRocket)
+        else {
+            return;
+        };
+        let explosions = rocket
+            .item
+            .as_ref()
+            .and_then(|item| item.component::<Fireworks>())
+            .map(|fireworks| fireworks.explosions)
+            .unwrap_or_default();
+        let (position, velocity) = (*rocket.position, rocket.velocity);
+        let play_sound = !game.silent_entities.contains(&id);
+        self.add_level_particles(game, renderer, |level| {
+            create_fireworks(
+                level,
+                &self.particle_types,
+                &game.firework_sounds,
+                position,
+                velocity,
+                explosions,
+                play_sound,
+            );
+        });
     }
 
     pub fn drain_network_events(
@@ -2736,6 +2871,7 @@ impl AppCore {
                 NetworkEvent::WinGame => self.open_win_screen(connection, window, game),
                 NetworkEvent::BiomeColors { colors } => game.set_biome_climate(colors),
                 NetworkEvent::DimensionInfo(dim) => {
+                    self.particle_engine.set_level();
                     game.enter_dimension(
                         dim,
                         self.menu.render_distance,
@@ -3504,15 +3640,37 @@ impl AppCore {
                         game.block_registry.block_state_table(),
                         state,
                     ) {
-                        let mut level = ClientPistonLevel::new(game, &mut priority_remesh);
-                        crate::world::piston::trigger_event(
-                            &mut level,
-                            pos,
-                            action_id,
-                            action_parameter,
+                        let destroyed = {
+                            let mut level = ClientPistonLevel::new(game, &mut priority_remesh);
+                            crate::world::piston::trigger_event(
+                                &mut level,
+                                pos,
+                                action_id,
+                                action_parameter,
+                            );
+                            std::mem::take(&mut level.destroyed)
+                        };
+                        let level_random = game.level_runtime.get_random().clone();
+                        let engine_access = self.particle_engine.engine_access();
+                        let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+                        let colors = BlockColors::new(grass, foliage, dry);
+                        let appearance = BlockParticleAppearance::new(
+                            game.block_registry.render_view(),
+                            renderer.uv_map(),
+                            &colors,
+                            &game.biome_climate,
                         );
-                        for (pos, state) in std::mem::take(&mut level.destroyed) {
-                            block_break_effect(&self.audio, game, pos, state);
+                        let mut level = LevelContext::new(
+                            &game.chunk_store,
+                            &appearance,
+                            game.block_registry.tags(),
+                            renderer.camera_render_position(),
+                            ParticleStatus::All,
+                            &level_random,
+                            engine_access.as_ref(),
+                        );
+                        for (pos, state) in destroyed {
+                            block_break_effect(&self.audio, &mut level, pos, state);
                         }
                     } else if let Some(gateway) = game
                         .chunk_store
@@ -3540,6 +3698,13 @@ impl AppCore {
                             game.sky_state.game_time as i64,
                         )
                         .or(entity.pot_wobble);
+                    } else if let Some(entity) = game
+                        .chunk_store
+                        .block_entities
+                        .get_mut(&pos)
+                        .filter(|entity| entity.kind == BlockEntityKind::PotentSulfur)
+                    {
+                        entity.eruption_tick = Some(game.sky_state.game_time as i64);
                     } else if action_id == 1 {
                         // Chest/shulker: the open-viewer count.
                         game.block_entity_anim.set_open_count(pos, action_parameter);
@@ -3924,25 +4089,15 @@ impl AppCore {
                     pos,
                     data,
                 } => {
-                    // Vanilla `LevelEventHandler` case 2001 (block break) and 1009
-                    // (fire extinguished). The server excludes the breaking player from the
+                    use crate::world::level_event;
+
+                    // Vanilla `LevelEventHandler` particle cases.
+                    // The server excludes the breaking player from the
                     // broadcast; the local break's effects come from
-                    // `predict_destroy`. TODO: the other level events.
-                    // 1010/1011 (jukebox start/stop) only notify nearby
+                    // `predict_destroy`. TODO: the remaining level events.
+                    // Jukebox start/stop only notify nearby
                     // entities so far. TODO: the song itself and the
                     // now-playing HUD line.
-                    if event_type == 1010 || event_type == 1011 {
-                        game.entity_store
-                            .set_record_playing_nearby(pos, event_type == 1010);
-                    }
-                    if event_type == MOB_SPAWN_PARTICLES_EVENT {
-                        for _ in 0..MOB_SPAWN_PARTICLE_PAIRS {
-                            let offset = || (fastrand::f64() - 0.5) * 2.0;
-                            let at = pos.center() + dvec3(offset(), offset(), offset());
-                            game.particle_store
-                                .add_spawner_particles(at, renderer.camera_render_position());
-                        }
-                    }
                     if event_type == 1009 {
                         crate::player::interaction::play_fire_extinguish_sound(
                             &self.audio,
@@ -3956,42 +4111,299 @@ impl AppCore {
                         let pitch = (fastrand::f32() - fastrand::f32()) * 0.2 + 1.0;
                         play_block_sound(&self.audio, sound, pos, volume, pitch);
                     }
-                    if event_type == 2001
-                        && let Some(state) = game.block_registry.block_state_table().try_state(data)
+                    if event_type == level_event::SOUND_PLAY_JUKEBOX_SONG
+                        || event_type == level_event::SOUND_STOP_JUKEBOX_SONG
                     {
-                        block_break_effect(&self.audio, game, pos, state);
+                        game.entity_store.set_record_playing_nearby(
+                            pos,
+                            event_type == level_event::SOUND_PLAY_JUKEBOX_SONG,
+                        );
+                    }
+                    let break_state = if matches!(
+                        event_type,
+                        level_event::PARTICLES_AND_SOUND_DESTROY_BLOCK
+                            | level_event::PARTICLES_DESTROY_BLOCK
+                    ) {
+                        game.block_registry.block_state_table().try_state(data)
+                    } else {
+                        None
+                    };
+                    if break_state.is_some()
+                        || event_type == level_event::PARTICLES_SHOOT_SMOKE
+                        || event_type == level_event::PARTICLES_MOBBLOCK_SPAWN
+                        || event_type == level_event::PARTICLES_BEE_GROWTH
+                        || event_type == level_event::PARTICLES_TURTLE_EGG_PLACEMENT
+                        || event_type == level_event::COMPOSTER_FILL
+                        || event_type == level_event::PARTICLES_SHOOT_WHITE_SMOKE
+                        || event_type == level_event::PARTICLES_WAX_ON
+                        || event_type == level_event::PARTICLES_WAX_OFF
+                        || event_type == level_event::PARTICLES_SCRAPE
+                        || event_type == level_event::PARTICLES_ELECTRIC_SPARK
+                        || event_type == level_event::PARTICLES_SMASH_ATTACK
+                        || event_type == level_event::PARTICLES_DRAGON_EGG_TELEPORT
+                        || event_type == level_event::PARTICLES_SHULKER_TELEPORT
+                        || event_type == level_event::PARTICLES_CONSUME_EFFECT_TELEPORT
+                        || event_type == level_event::PARTICLES_ENDERMAN_TELEPORT
+                        || event_type == level_event::PARTICLES_DESTROY_PROGRESS
+                        || event_type == level_event::PARTICLES_AND_SOUND_DESTROY_PROGRESS
+                        || event_type == level_event::PARTICLES_EGG_CRACK
+                        || event_type == level_event::PARTICLES_DRAGON_BLOCK_BREAK
+                        || event_type == level_event::ANIMATION_END_GATEWAY_SPAWN
+                        || event_type == level_event::PARTICLES_DRAGON_FIREBALL_SPLASH
+                        || event_type == level_event::LAVA_FIZZ
+                        || event_type == level_event::REDSTONE_TORCH_BURNOUT
+                        || event_type == level_event::END_PORTAL_FRAME_FILL
+                    {
+                        let level_random = game.level_runtime.get_random().clone();
+                        let engine_access = self.particle_engine.engine_access();
+                        let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+                        let colors = BlockColors::new(grass, foliage, dry);
+                        let appearance = BlockParticleAppearance::new(
+                            game.block_registry.render_view(),
+                            renderer.uv_map(),
+                            &colors,
+                            &game.biome_climate,
+                        );
+                        let mut level = LevelContext::new(
+                            &game.chunk_store,
+                            &appearance,
+                            game.block_registry.tags(),
+                            renderer.camera_render_position(),
+                            ParticleStatus::All,
+                            &level_random,
+                            engine_access.as_ref(),
+                        );
+                        if let Some(state) = break_state {
+                            if event_type == level_event::PARTICLES_AND_SOUND_DESTROY_BLOCK {
+                                block_break_effect(&self.audio, &mut level, pos, state);
+                            } else {
+                                level.add_destroy_block_effect(pos, state);
+                            }
+                        } else if event_type == level_event::PARTICLES_SHOOT_SMOKE {
+                            let smoke =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.smoke));
+                            crate::world::level_event_handler::shoot_particles(
+                                &mut level, pos, data, &smoke,
+                            );
+                        } else if event_type == level_event::PARTICLES_MOBBLOCK_SPAWN {
+                            let smoke =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.smoke));
+                            let flame =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.flame));
+                            crate::world::level_event_handler::spawner_particles(
+                                &mut level, pos, &smoke, &flame,
+                            );
+                        } else if event_type == level_event::PARTICLES_BEE_GROWTH
+                            || event_type == level_event::PARTICLES_TURTLE_EGG_PLACEMENT
+                        {
+                            let happy_villager = SimpleParticleType::new(Rc::clone(
+                                &self.particle_types.happy_villager,
+                            ));
+                            crate::world::level_event_handler::spawn_particle_in_block(
+                                &mut level,
+                                pos,
+                                data as i32,
+                                &happy_villager,
+                            );
+                        } else if event_type == level_event::COMPOSTER_FILL {
+                            let composter =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.composter));
+                            crate::world::level_event_handler::composter_fill_particles(
+                                &mut level, pos, &composter,
+                            );
+                        } else if event_type == level_event::PARTICLES_SHOOT_WHITE_SMOKE {
+                            let white_smoke = SimpleParticleType::new(Rc::clone(
+                                &self.particle_types.white_smoke,
+                            ));
+                            crate::world::level_event_handler::shoot_particles(
+                                &mut level,
+                                pos,
+                                data,
+                                &white_smoke,
+                            );
+                        } else if event_type == level_event::PARTICLES_WAX_ON {
+                            let wax_on =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.wax_on));
+                            crate::world::level_event_handler::spawn_particles_on_block_faces(
+                                &mut level,
+                                pos,
+                                &wax_on,
+                                3..=5,
+                            );
+                        } else if event_type == level_event::PARTICLES_WAX_OFF {
+                            let wax_off =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.wax_off));
+                            crate::world::level_event_handler::spawn_particles_on_block_faces(
+                                &mut level,
+                                pos,
+                                &wax_off,
+                                3..=5,
+                            );
+                        } else if event_type == level_event::PARTICLES_SCRAPE {
+                            let scrape =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.scrape));
+                            crate::world::level_event_handler::spawn_particles_on_block_faces(
+                                &mut level,
+                                pos,
+                                &scrape,
+                                3..=5,
+                            );
+                        } else if event_type == level_event::PARTICLES_ELECTRIC_SPARK {
+                            let electric_spark = SimpleParticleType::new(Rc::clone(
+                                &self.particle_types.electric_spark,
+                            ));
+                            crate::world::level_event_handler::electric_spark_particles(
+                                &mut level,
+                                pos,
+                                data,
+                                &electric_spark,
+                            );
+                        } else if event_type == level_event::PARTICLES_SMASH_ATTACK {
+                            crate::world::level_event_handler::spawn_smash_attack_particles(
+                                &mut level,
+                                pos,
+                                data as i32,
+                                &self.particle_types.dust_pillar,
+                            );
+                        } else if matches!(
+                            event_type,
+                            level_event::PARTICLES_DRAGON_EGG_TELEPORT
+                                | level_event::PARTICLES_SHULKER_TELEPORT
+                                | level_event::PARTICLES_CONSUME_EFFECT_TELEPORT
+                        ) {
+                            let radii = match event_type {
+                                level_event::PARTICLES_DRAGON_EGG_TELEPORT => [16, 8, 16],
+                                level_event::PARTICLES_SHULKER_TELEPORT => [8; 3],
+                                _ => [127; 3],
+                            };
+                            let portal =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.portal));
+                            crate::world::level_event_handler::single_block_teleportation_particles(
+                                &mut level, pos, data, radii, &portal,
+                            );
+                        } else if event_type == level_event::PARTICLES_ENDERMAN_TELEPORT {
+                            let portal =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.portal));
+                            crate::world::level_event_handler::enderman_teleportation_particles(
+                                &mut level, pos, data, &portal,
+                            );
+                        } else if matches!(
+                            event_type,
+                            level_event::PARTICLES_DESTROY_PROGRESS
+                                | level_event::PARTICLES_AND_SOUND_DESTROY_PROGRESS
+                        ) {
+                            // Source broadcasts progress to the miner too.
+                            // COMPAT: 2020's hit sound is deferred; Source uses
+                            // independent sound RNG, never a LEVEL seed draw.
+                            let direction = crate::world::block::model::Direction::VALUES
+                                [(data as i32).clamp(0, 5) as usize];
+                            let state = level.get_block_state(pos);
+                            level.add_breaking_block_effect(pos, state, direction);
+                        } else if event_type == level_event::PARTICLES_EGG_CRACK {
+                            let egg_crack =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.egg_crack));
+                            crate::world::level_event_handler::spawn_particles_on_block_faces(
+                                &mut level,
+                                pos,
+                                &egg_crack,
+                                3..=6,
+                            );
+                        } else if event_type == level_event::PARTICLES_DRAGON_BLOCK_BREAK {
+                            let explosion =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.explosion));
+                            let center = dvec3(
+                                f64::from(pos.x) + 0.5,
+                                f64::from(pos.y) + 0.5,
+                                f64::from(pos.z) + 0.5,
+                            );
+                            level.add_particle(&explosion, center, dvec3(0.0, 0.0, 0.0));
+                        } else if event_type == level_event::ANIMATION_END_GATEWAY_SPAWN {
+                            let explosion_emitter = SimpleParticleType::new(Rc::clone(
+                                &self.particle_types.explosion_emitter,
+                            ));
+                            crate::world::level_event_handler::end_gateway_spawn_particles(
+                                &mut level,
+                                pos,
+                                &explosion_emitter,
+                            );
+                        } else if event_type == level_event::PARTICLES_DRAGON_FIREBALL_SPLASH {
+                            crate::world::level_event_handler::dragon_fireball_splash_particles(
+                                &mut level,
+                                pos,
+                                data,
+                                Rc::clone(&self.particle_types.dragon_breath),
+                            );
+                        } else if event_type == level_event::LAVA_FIZZ {
+                            let large_smoke = SimpleParticleType::new(Rc::clone(
+                                &self.particle_types.large_smoke,
+                            ));
+                            crate::world::level_event_handler::lava_fizz_particles(
+                                &mut level,
+                                pos,
+                                &large_smoke,
+                            );
+                        } else if event_type == level_event::REDSTONE_TORCH_BURNOUT {
+                            let smoke =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.smoke));
+                            crate::world::level_event_handler::redstone_torch_burnout_particles(
+                                &mut level, pos, &smoke,
+                            );
+                        } else if event_type == level_event::END_PORTAL_FRAME_FILL {
+                            let smoke =
+                                SimpleParticleType::new(Rc::clone(&self.particle_types.smoke));
+                            crate::world::level_event_handler::end_portal_frame_fill_particles(
+                                &mut level, pos, &smoke,
+                            );
+                        }
                     }
                     if event_type == 1503 {
-                        end_portal_frame_fill_effect(
-                            &self.audio,
-                            game,
-                            pos,
-                            renderer.camera_render_position(),
-                        );
+                        crate::player::interaction::play_end_portal_frame_fill(&self.audio, pos);
                     }
                 }
                 NetworkEvent::LevelParticles {
-                    kind,
+                    particle,
                     override_limiter,
-                    pos,
-                    x_dist,
-                    y_dist,
-                    z_dist,
-                    max_speed,
-                    count,
+                    always_show,
+                    burst,
                 } => {
-                    game.particle_store.add_particles_from_packet(
-                        kind,
-                        override_limiter,
-                        pos,
-                        glam::dvec3(x_dist as f64, y_dist as f64, z_dist as f64),
-                        max_speed as f64,
-                        count,
-                        renderer.camera_render_position(),
-                    );
+                    let Some(options) = self.particle_types.create_options(&particle) else {
+                        continue;
+                    };
+                    self.add_level_particles(game, renderer, |level| {
+                        burst.for_each(fastrand::f64, next_gaussian, |position, velocity| {
+                            level.add_particle_with_flags(
+                                &*options,
+                                override_limiter,
+                                always_show,
+                                position,
+                                velocity,
+                            );
+                        });
+                    });
+                }
+                NetworkEvent::GuardianElderEffect { play_sound } => {
+                    let position = game.player.position;
+                    let elder_guardian =
+                        SimpleParticleType::new(Rc::clone(&self.particle_types.elder_guardian));
+                    self.add_level_particles(game, renderer, |level| {
+                        level.add_particle(&elder_guardian, position.into(), dvec3(0.0, 0.0, 0.0));
+                    });
+                    if play_sound {
+                        self.audio.play_world_sound(
+                            &SoundRef::event("entity.elder_guardian.curse"),
+                            CATEGORY_HOSTILE,
+                            position,
+                            1.0,
+                            1.0,
+                            fastrand::u64(..),
+                        );
+                    }
                 }
                 NetworkEvent::TrackExplosion(explosion) => {
-                    game.particle_store.track_explosion(explosion);
+                    let explosion = explosion.map_particles(|particle| {
+                        particle.and_then(|particle| self.particle_types.create_options(&particle))
+                    });
+                    game.level_runtime.track_explosion(explosion);
                 }
                 NetworkEvent::EntitiesRemoved { ids } => {
                     self.remove_entities(renderer, game, &ids);
@@ -4176,6 +4588,9 @@ impl AppCore {
                 NetworkEvent::DisplayText { id, spans } => {
                     game.non_living_store.set_display_text(id, spans);
                 }
+                NetworkEvent::FireworkExplode { id } => {
+                    self.explode_firework(game, renderer, id);
+                }
                 NetworkEvent::GolemPunch { id } => {
                     game.entity_store.golem_punch(id);
                     self.mob_event(game, id, 4);
@@ -4183,7 +4598,7 @@ impl AppCore {
                 }
                 NetworkEvent::MobEvent { id, event } => self.mob_event(game, id, event),
                 NetworkEvent::RavagerRoar { id } => {
-                    ravager_roar(game, id, renderer.camera_render_position());
+                    self.ravager_roar(game, renderer, id);
                 }
                 NetworkEvent::GolemOfferFlower { id, offering } => {
                     game.entity_store.set_golem_offering_flower(id, offering);
@@ -4421,6 +4836,7 @@ impl AppCore {
                     game.pack_prompt = None;
                     game.configuring = true;
                     game.reset_sleep_for_level_teardown();
+                    self.particle_engine.set_level();
                     self.clear_server_ui(game, renderer);
                     self.apply_cursor_grab(window, Some(game));
                 }
@@ -4489,7 +4905,7 @@ impl AppCore {
                             pending.id,
                             &pending.hash,
                             path,
-                            Renderer::prepare_resources,
+                            Self::prepare_pack_assets,
                         )
                         .map(|prepared| {
                             self.reload_live_resource_assets(game, renderer, prepared);
@@ -4604,6 +5020,42 @@ impl AppCore {
         connection.packet_tx.send(GamePacket::ClientTickEnd);
     }
 
+    pub(crate) fn animate_level(
+        &self,
+        runtime: &mut crate::world::level::LevelRuntime,
+        block_registry: &crate::world::block::block_registry::BlockRegistry,
+        player_pos: glam::DVec3,
+        level: &mut LevelContext<'_>,
+    ) {
+        runtime.animate_tick(
+            block_registry,
+            player_pos,
+            level,
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.lava)),
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.underwater)),
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.dripping_water)),
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.dripping_lava)),
+        );
+    }
+
+    pub(crate) fn tick_potent_sulfur(&self, level: &mut LevelContext<'_>, game_time: i64) {
+        crate::world::block::tick_potent_sulfur(
+            level,
+            game_time,
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.noxious_gas_cloud)),
+            &self.particle_types.geyser,
+        );
+    }
+
+    pub(crate) fn tick_campfires(&self, level: &mut LevelContext<'_>) {
+        crate::world::block::tick_campfires(
+            level,
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.campfire_cosy_smoke)),
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.campfire_signal_smoke)),
+            &SimpleParticleType::new(Rc::clone(&self.particle_types.smoke)),
+        );
+    }
+
     pub fn tick_physics(
         &mut self,
         renderer: &mut Renderer,
@@ -4628,13 +5080,29 @@ impl AppCore {
         }
         game.position_remote_riders();
         if game.tick_rate.runs_normally() {
-            super::sniffer::tick(&mut self.audio, game, renderer.camera_render_position());
+            let engine_access = self.particle_engine.engine_access();
+            let block_type = Rc::clone(&self.particle_types.block);
+            super::sniffer::tick(
+                &mut self.audio,
+                game,
+                renderer.camera_render_position(),
+                renderer.uv_map(),
+                engine_access.as_ref(),
+                &block_type,
+            );
             super::ender_dragon::tick(&self.audio, game);
             super::illusioner::tick(&self.audio, game);
             super::phantom::tick(&self.audio, game);
             super::guardian::tick(&self.audio, game);
             super::warden::tick(&self.audio, game);
-            super::breeze::tick(&mut self.audio, game, renderer.camera_render_position());
+            super::breeze::tick(
+                &mut self.audio,
+                game,
+                renderer.camera_render_position(),
+                renderer.uv_map(),
+                engine_access.as_ref(),
+                &block_type,
+            );
             super::copper_golem::tick(&self.audio, game);
             panda_eating_particles(game, renderer.camera_render_position());
         }
@@ -4804,11 +5272,7 @@ impl AppCore {
                 game.player.position.into(),
                 game.player.eye_pos().into(),
                 game.player.look_dir,
-                &mut crate::player::interaction::BreakEffects {
-                    particles: &mut game.particle_store,
-                    registry: game.block_registry.render_view(),
-                    biome_climate: &game.biome_climate,
-                },
+                &mut game.particle_store,
             );
 
             // LocalPlayer.tickDeath marks the player removed at exactly tick
@@ -5002,6 +5466,7 @@ impl AppCore {
         let hand_stacks = hand_stacks.each_ref().map(Option::as_ref);
         let held_stack = hand_stacks[0];
         let creative = crate::player::is_creative(game.player.game_mode);
+        let may_build = matches!(game.player.game_mode, 0 | 1);
         let held_item = held_stack
             .as_ref()
             .map(|data| crate::player::inventory::item_resource_name(data.kind));
@@ -5054,10 +5519,28 @@ impl AppCore {
             ),
         });
         let player_aabb = game.player.bounding_box();
+        let level_random = game.level_runtime.get_random().clone();
+        let engine_access = self.particle_engine.engine_access();
+        let (grass, foliage, dry) = game.mesh_dispatcher.colormaps();
+        let colors = BlockColors::new(grass, foliage, dry);
+        let appearance = BlockParticleAppearance::new(
+            game.block_registry.render_view(),
+            renderer.uv_map(),
+            &colors,
+            &game.biome_climate,
+        );
+        let level = LevelContext::new(
+            &game.chunk_store,
+            &appearance,
+            game.block_registry.tags(),
+            renderer.camera_render_position(),
+            ParticleStatus::All,
+            &level_random,
+            engine_access.as_ref(),
+        );
         let mut effects = crate::player::interaction::BreakEffects {
             particles: &mut game.particle_store,
-            registry: game.block_registry.render_view(),
-            biome_climate: &game.biome_climate,
+            level,
         };
         game.interaction.world_border = game.world_border;
         let dirty = game.interaction.tick_actions(
@@ -5073,6 +5556,7 @@ impl AppCore {
             game.player.look_dir,
             game.player.on_ground,
             creative,
+            may_build,
             game.player.food,
             input.selected_slot(),
             hands,
@@ -5109,7 +5593,7 @@ impl AppCore {
             game.player.position.into(),
             game.player.eye_pos().into(),
             game.player.look_dir,
-            &mut effects,
+            &mut game.particle_store,
         );
 
         if game.chunk_load_bench.is_some() {

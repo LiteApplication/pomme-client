@@ -19,7 +19,7 @@ use super::codec::{
     Nbt, Text, compound_value, data_entry_value, entries_value, entry_value, holder_set,
     holder_set_value, identifier, registry, sound, sound_value, string, tag_value,
 };
-use super::{Component, ConsumeEffect, CustomData, DyeColor, FireworkExplosion};
+use super::{Component, ConsumeEffect, CustomData, DyeColor, Fireworks};
 use crate::hash::{Names, Record, Value};
 
 /// The form of the `kind` value `bytes` hold; `None` for a kind this doesn't
@@ -249,19 +249,10 @@ fn read(kind: DataComponentKind, r: &mut Reader, names: &dyn Names) -> DecodeRes
                 .build()
         }
         Kind::Fireworks => {
-            let flight = r.var_i32()?;
-            let explosions = r.list(256, FireworkExplosion::read)?;
-            let explosions = explosions.iter().map(|explosion| explosion.value(names));
-            let Some(explosions) = explosions.collect::<Option<Vec<_>>>() else {
+            let Some(value) = Fireworks::read(r)?.value(names) else {
                 return Ok(None);
             };
-            Record::new()
-                // `ExtraCodecs.UNSIGNED_BYTE`.
-                .unless("flight_duration", flight == 0, || Value::Byte(flight as i8))
-                .unless("explosions", explosions.is_empty(), || {
-                    Value::List(explosions)
-                })
-                .build()
+            value
         }
         Kind::Container => {
             // `ItemContainerContents.asSlots`: each filled slot with its

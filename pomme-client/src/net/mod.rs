@@ -25,6 +25,7 @@ mod hud_wire;
 pub mod item_codec;
 pub mod known_packs;
 mod lifecycle_wire;
+mod particle_wire;
 mod player_info_wire;
 mod player_wire;
 mod recipe_wire;
@@ -58,6 +59,7 @@ use simdnbt::owned::NbtCompound;
 use crate::entity::MetaValue;
 use crate::entity::components::Position;
 use crate::entity::villager::{VillagerKind, VillagerProfession};
+use crate::particles::server_particle::{ParticleBurst, ServerParticle};
 use crate::position::{BlockPos, ChunkPos};
 use crate::world::chunk::HeightmapKind;
 
@@ -591,19 +593,19 @@ pub enum NetworkEvent {
     },
     /// `ClientLevel.trackExplosionEffects`: the block particles of an
     /// explosion, spawned over the next tick.
-    TrackExplosion(crate::particle::TrackedExplosion),
-    /// `ClientboundLevelParticles`. The handler drops unimplemented particle
-    /// kinds and the `always_show` flag (it only matters below
-    /// `ParticleStatus::All`, and pomme has no particles setting).
+    TrackExplosion(crate::world::explosion_tracker::TrackedExplosion),
+    /// `ClientboundLevelParticles`. The handler drops a particle whose
+    /// options name a block state or item pomme lacks.
     LevelParticles {
-        kind: crate::particle::ServerParticleKind,
+        particle: ServerParticle,
         override_limiter: bool,
-        pos: DVec3,
-        x_dist: f32,
-        y_dist: f32,
-        z_dist: f32,
-        max_speed: f32,
-        count: u32,
+        always_show: bool,
+        burst: ParticleBurst,
+    },
+    /// `GUARDIAN_ELDER_EFFECT`: the elder guardian's curse, with its sound
+    /// when the parameter is 1.
+    GuardianElderEffect {
+        play_sound: bool,
     },
     EntitiesRemoved {
         ids: Vec<i32>,
@@ -716,6 +718,10 @@ pub enum NetworkEvent {
     DisplayText {
         id: i32,
         spans: Vec<crate::ui::text::TextSpan>,
+    },
+    /// Entity event 17: a firework rocket's burst.
+    FireworkExplode {
+        id: i32,
     },
     /// Entity event 4: iron golem punch.
     GolemPunch {

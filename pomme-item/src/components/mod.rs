@@ -832,6 +832,16 @@ mod tests {
             has_trail: true,
             has_twinkle: false,
         });
+        round_trips(&Fireworks {
+            flight_duration: 2,
+            explosions: vec![FireworkExplosion {
+                shape: FireworkExplosionShape::Burst,
+                colors: vec![1],
+                fade_colors: Vec::new(),
+                has_trail: false,
+                has_twinkle: true,
+            }],
+        });
         round_trips(&Trim {
             material: Holder::Reference(Registry::from_u32(2).unwrap()),
             pattern: Holder::Direct(DirectTrimPattern {
