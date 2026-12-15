@@ -1317,6 +1317,9 @@ impl ChatState {
                         local.list.push(suggestion);
                     }
                 }
+                local
+                    .list
+                    .sort_by_cached_key(|suggestion| suggestion.text.to_lowercase());
             }
             if needs_server {
                 // `ClientSuggestionProvider.customSuggestion`.
