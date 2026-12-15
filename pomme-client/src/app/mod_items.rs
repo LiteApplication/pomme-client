@@ -6,7 +6,7 @@ use pomme_item::components::{
     Damage, ItemModel, ItemName, Lore, MaxDamage, MaxStackSize, Rarity, Text,
 };
 use pomme_item::dynamic::{ItemBindError, ModItemDefinition, ModItems};
-use pomme_mods::{ItemDef, ItemRarity, ModHost, ModPackage};
+use pomme_mods::{ItemBinding, ItemDef, ItemRarity, ModHost, ModPackage};
 use pomme_registry::Identifier;
 
 const ITEM_DEFINITIONS_DIR: &str = "items";
@@ -125,29 +125,30 @@ pub fn apply_item_bindings(mods: &mut ModHost) {
             continue;
         };
         let owner = binding.item.split_once(':').map_or("", |(id, _)| id);
-        let why = match error {
-            ItemBindError::Unknown => continue,
-            ItemBindError::Vanilla(kind) => {
-                format!(
-                    "the server numbers it {}, which is the vanilla item {kind}",
-                    binding.id
-                )
-            }
-            ItemBindError::Taken(other) => {
-                format!(
-                    "the server numbers it {}, which is already {other}",
-                    binding.id
-                )
-            }
-        };
-        let reason = format!("Mod {owner} cannot use its item {}: {why}", binding.item);
-        mods.refuse_content(owner, reason);
+        if let Some(reason) = refusal(&binding, &error) {
+            mods.refuse_content(owner, reason);
+        }
     }
+}
+
+fn refusal(binding: &ItemBinding, error: &ItemBindError) -> Option<String> {
+    let owner = binding.item.split_once(':').map_or("", |(id, _)| id);
+    let why = match error {
+        ItemBindError::Unknown => return None,
+        ItemBindError::Vanilla(kind) => {
+            format!("which is the vanilla item {kind}")
+        }
+        ItemBindError::Taken(other) => format!("which is already {other}"),
+    };
+    Some(format!(
+        "Mod {owner} cannot use its item {}: the server numbers it {}, {why}",
+        binding.item, binding.id
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use pomme_registry::builtin::DataComponentKind;
+    use pomme_registry::builtin::{DataComponentKind, ItemKind};
 
     use super::*;
 
@@ -227,5 +228,26 @@ mod tests {
         );
         let lamp = &package.items.items[2];
         assert_eq!(model_of(&package, lamp), "gems:block/lamp_on");
+    }
+
+    #[test]
+    fn a_refusal_names_the_mod_the_item_and_what_holds_the_id() {
+        let binding = ItemBinding {
+            item: "gems:ruby".to_owned(),
+            id: 7,
+        };
+        assert_eq!(
+            refusal(&binding, &ItemBindError::Vanilla(ItemKind::Stick)).as_deref(),
+            Some(
+                "Mod gems cannot use its item gems:ruby: the server numbers it 7, which is the vanilla item minecraft:stick"
+            )
+        );
+        assert_eq!(
+            refusal(&binding, &ItemBindError::Taken("gems:opal".to_owned())).as_deref(),
+            Some(
+                "Mod gems cannot use its item gems:ruby: the server numbers it 7, which is already gems:opal"
+            )
+        );
+        assert_eq!(refusal(&binding, &ItemBindError::Unknown), None);
     }
 }

@@ -5193,4 +5193,16 @@ mod tests {
         );
         assert!(host.mods_at(&[dir.path().join("zz")]).is_empty());
     }
+
+    #[test]
+    fn refused_content_is_listed_until_the_connection_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), Vec::new());
+        host.refuse_content("gems", "Mod gems cannot use its item gems:ruby".to_owned());
+        assert_eq!(
+            host.refusals().collect::<Vec<_>>(),
+            [("gems", "Mod gems cannot use its item gems:ruby")]
+        );
+        assert!(host.take_item_bindings().is_empty());
+    }
 }
