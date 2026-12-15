@@ -2780,7 +2780,12 @@ impl AppCore {
                 continue;
             }
             match event {
-                NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
+                NetworkEvent::ProtocolSelected { protocol } => {
+                    game.select_protocol(protocol);
+                    self.mods.set_vanilla_state_counts(
+                        game.block_registry.block_state_table().vanilla_state_counts(),
+                    );
+                }
                 NetworkEvent::ServerAddress { name, address } => {
                     self.mods.set_server(Some(ServerEndpoint {
                         name,

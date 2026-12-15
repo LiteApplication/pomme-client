@@ -1346,6 +1346,18 @@ mod tests {
     }
 
     #[test]
+    fn vanilla_state_counts_add_up_to_the_table_in_registry_order() {
+        let table = BlockStateTable::native();
+        let counts = table.vanilla_state_counts();
+        assert_eq!(counts[0], ("minecraft:air".to_owned(), 1));
+        assert_eq!(counts[1], ("minecraft:stone".to_owned(), 1));
+        let total: u32 = counts.iter().map(|(_, count)| count).sum();
+        assert_eq!(total as usize, table.state_count());
+        let chest = counts.iter().find(|(name, _)| name == "minecraft:chest").unwrap();
+        assert_eq!(chest.1, 24);
+    }
+
+    #[test]
     fn chest_states_decode() {
         let block_state_table = BlockStateTable::native();
         // From reference/26.3/generated/reports/blocks.json:
