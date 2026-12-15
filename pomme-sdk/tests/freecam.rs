@@ -9,6 +9,12 @@ use tempfile::TempDir;
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/freecam");
 const TARGET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/mod-examples");
 const SPEED: f64 = 2.0;
+const FRAME: f32 = 0.0625;
+const TICKS_PER_SECOND: f64 = 20.0;
+const FAST: &str = r#"{"speed": 2.0, "smoothing": 0.0}"#;
+
+#[path = "../examples/freecam/src/smoothing.rs"]
+mod smoothing;
 
 fn built_wasm() -> &'static Path {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
@@ -67,6 +73,29 @@ fn view() -> ModView {
         yaw: 90.0,
         pitch: 10.0,
         fov: 70.0,
+        delta_seconds: 0.0,
+    }
+}
+
+fn frame() -> ModView {
+    ModView {
+        delta_seconds: FRAME,
+        ..view()
+    }
+}
+
+fn per_frame(speed: f64) -> f64 {
+    speed * TICKS_PER_SECOND * f64::from(FRAME)
+}
+
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-9, "{a} != {b}");
+}
+
+fn forward() -> ModInput {
+    ModInput {
+        forward: true,
+        ..input()
     }
 }
 
@@ -104,66 +133,132 @@ fn register_writes_the_default_config_to_data() {
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
 fn build_view_is_untouched_until_toggled_then_follows_the_camera() {
-    let mut installed = install(Some(r#"{"speed": 2.0}"#));
-    let mut before = view();
+    let mut installed = install(Some(FAST));
+    let mut before = frame();
     installed.host.build_view(&mut before);
-    assert_eq!(before, view());
+    assert_eq!(before, frame());
 
     toggled(&mut installed.host);
-    let mut forward = ModInput {
-        forward: true,
-        look_yaw: 0.0,
-        ..input()
-    };
-    installed.host.filter_input(&mut forward);
+    installed.host.filter_input(&mut forward());
     let mut moved = ModView {
         x: 99.0,
         y: 99.0,
         z: 99.0,
         yaw: 0.0,
         pitch: 0.0,
-        ..view()
+        ..frame()
     };
     installed.host.build_view(&mut moved);
     let yaw = f64::from(view().yaw).to_radians();
-    assert_eq!(moved.x, view().x - yaw.sin() * SPEED);
-    assert_eq!(moved.z, view().z + yaw.cos() * SPEED);
+    close(moved.x, view().x - yaw.sin() * per_frame(SPEED));
+    close(moved.z, view().z + yaw.cos() * per_frame(SPEED));
     assert_eq!(
         (moved.y, moved.yaw, moved.pitch, moved.fov),
         (64.0, 90.0, 10.0, 70.0)
     );
 
     toggled(&mut installed.host);
-    let mut back = view();
+    let mut back = frame();
     installed.host.build_view(&mut back);
-    assert_eq!(back, view());
+    assert_eq!(back, frame());
 }
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn filter_input_swallows_movement_and_look_only_while_active() {
+fn the_camera_covers_the_same_distance_at_any_frame_rate() {
+    let mut installed = install(Some(FAST));
+    installed.host.build_view(&mut view());
+    toggled(&mut installed.host);
+    installed.host.filter_input(&mut forward());
+    let moved = (0..4)
+        .map(|_| {
+            let mut sub = ModView {
+                delta_seconds: FRAME / 4.0,
+                ..view()
+            };
+            installed.host.build_view(&mut sub);
+            sub
+        })
+        .last()
+        .expect("four frames");
+    let yaw = f64::from(view().yaw).to_radians();
+    close(moved.x, view().x - yaw.sin() * per_frame(SPEED));
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn smoothing_eases_the_camera_towards_where_the_keys_lead_it() {
+    let mut installed = install(Some(r#"{"speed": 2.0, "smoothing": 0.5}"#));
+    installed.host.build_view(&mut view());
+    toggled(&mut installed.host);
+    installed.host.filter_input(&mut forward());
+    let yaw = f64::from(view().yaw).to_radians();
+    let target = view().x - yaw.sin() * per_frame(SPEED);
+    let mut moved = frame();
+    installed.host.build_view(&mut moved);
+    let eased = smoothing::ease(view().x, target, smoothing::blend(0.5, f64::from(FRAME)));
+    close(moved.x, eased);
+    assert!(moved.x < view().x && moved.x > target);
+
+    let mut looked = ModInput {
+        look_yaw: 10.0,
+        ..input()
+    };
+    installed.host.filter_input(&mut looked);
+    let mut turned = frame();
+    installed.host.build_view(&mut turned);
+    assert!(turned.yaw > view().yaw && turned.yaw < view().yaw + 10.0);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn filter_input_keeps_the_player_neutral_only_while_active() {
     let mut installed = install(None);
     let mut idle = ModInput {
         forward: true,
+        jump: true,
         look_yaw: 3.0,
         look_pitch: 1.0,
         ..input()
     };
-    installed.host.build_view(&mut view());
+    installed.host.build_view(&mut frame());
     installed.host.filter_input(&mut idle);
-    assert!(idle.forward && idle.look_yaw == 3.0);
+    assert!(idle.forward && idle.jump && idle.look_yaw == 3.0 && !idle.lock_hotbar);
 
     toggled(&mut installed.host);
-    let mut held = ModInput {
+    let busy = ModInput {
         forward: true,
+        backward: true,
+        left: true,
+        right: true,
+        jump: true,
+        sneak: false,
         sprint: true,
         look_yaw: 3.0,
         look_pitch: 1.0,
-        ..input()
+        attack: true,
+        use_item: true,
+        drop: true,
+        swap_hands: true,
+        lock_hotbar: false,
     };
-    installed.host.filter_input(&mut held);
-    assert_eq!(held, input());
-    let mut turned = view();
+    for _ in 0..3 {
+        let mut held = busy;
+        installed.host.filter_input(&mut held);
+        assert_eq!(
+            held,
+            ModInput {
+                lock_hotbar: true,
+                ..input()
+            }
+        );
+    }
+    let mut turned = frame();
     installed.host.build_view(&mut turned);
-    assert_eq!((turned.yaw, turned.pitch), (93.0, 11.0));
+    assert!(turned.yaw > view().yaw && turned.pitch > view().pitch);
+
+    toggled(&mut installed.host);
+    let mut back = busy;
+    installed.host.filter_input(&mut back);
+    assert_eq!(back, busy);
 }

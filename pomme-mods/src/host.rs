@@ -26,6 +26,8 @@ pub struct ModView {
     pub yaw: f32,
     pub pitch: f32,
     pub fov: f32,
+    /// Real seconds since the previous frame; the game ignores a mod's answer.
+    pub delta_seconds: f32,
 }
 
 impl ModView {
@@ -48,6 +50,8 @@ struct WireView {
     yaw: f32,
     pitch: f32,
     fov: f32,
+    #[component(name = "delta-seconds")]
+    delta_seconds: f32,
 }
 
 impl From<ModView> for WireView {
@@ -59,6 +63,7 @@ impl From<ModView> for WireView {
             yaw: v.yaw,
             pitch: v.pitch,
             fov: v.fov,
+            delta_seconds: v.delta_seconds,
         }
     }
 }
@@ -72,6 +77,7 @@ impl From<WireView> for ModView {
             yaw: v.yaw,
             pitch: v.pitch,
             fov: v.fov,
+            delta_seconds: v.delta_seconds,
         }
     }
 }
@@ -88,6 +94,11 @@ pub struct ModInput {
     pub sprint: bool,
     pub look_yaw: f32,
     pub look_pitch: f32,
+    pub attack: bool,
+    pub use_item: bool,
+    pub drop: bool,
+    pub swap_hands: bool,
+    pub lock_hotbar: bool,
 }
 
 impl ModInput {
@@ -110,6 +121,14 @@ struct WireInput {
     look_yaw: f32,
     #[component(name = "look-pitch")]
     look_pitch: f32,
+    attack: bool,
+    #[component(name = "use-item")]
+    use_item: bool,
+    drop: bool,
+    #[component(name = "swap-hands")]
+    swap_hands: bool,
+    #[component(name = "lock-hotbar")]
+    lock_hotbar: bool,
 }
 
 impl From<ModInput> for WireInput {
@@ -124,6 +143,11 @@ impl From<ModInput> for WireInput {
             sprint: i.sprint,
             look_yaw: i.look_yaw,
             look_pitch: i.look_pitch,
+            attack: i.attack,
+            use_item: i.use_item,
+            drop: i.drop,
+            swap_hands: i.swap_hands,
+            lock_hotbar: i.lock_hotbar,
         }
     }
 }
@@ -140,6 +164,11 @@ impl From<WireInput> for ModInput {
             sprint: i.sprint,
             look_yaw: i.look_yaw,
             look_pitch: i.look_pitch,
+            attack: i.attack,
+            use_item: i.use_item,
+            drop: i.drop,
+            swap_hands: i.swap_hands,
+            lock_hotbar: i.lock_hotbar,
         }
     }
 }
@@ -355,7 +384,10 @@ impl LoadedMod {
         let Some((returned,)) = self.call(|store| func.call(store, ((*current).into(),))) else {
             return;
         };
-        let returned = ModView::from(returned);
+        let returned = ModView {
+            delta_seconds: current.delta_seconds,
+            ..ModView::from(returned)
+        };
         if returned.is_valid() {
             *current = returned;
         } else {
@@ -537,11 +569,12 @@ mod tests {
             let mut exports = String::new();
             if let Some(body) = self.view {
                 module += &format!(
-                    r#"(func (export "build-view") (param f64 f64 f64 f32 f32 f32) (result i32) {body})"#
+                    r#"(func (export "build-view") (param f64 f64 f64 f32 f32 f32 f32) (result i32) {body})"#
                 );
                 exports += r#"
                     (type $rv (record (field "x" f64) (field "y" f64) (field "z" f64)
-                        (field "yaw" f32) (field "pitch" f32) (field "fov" f32)))
+                        (field "yaw" f32) (field "pitch" f32) (field "fov" f32)
+                        (field "delta-seconds" f32)))
                     (func $bv (param "view" $rv) (result $rv)
                         (canon lift (core func $i "build-view") (memory (core memory $i "memory"))))
                     (instance $view (export "render-view" (type $rv)) (export "build-view" (func $bv)))
@@ -550,13 +583,15 @@ mod tests {
             if let Some(body) = self.input {
                 module += &format!(
                     r#"(func (export "filter-input")
-                        (param i32 i32 i32 i32 i32 i32 i32 f32 f32) (result i32) {body})"#
+                        (param i32 i32 i32 i32 i32 i32 i32 f32 f32 i32 i32 i32 i32 i32) (result i32) {body})"#
                 );
                 exports += r#"
                     (type $in (record (field "forward" bool) (field "backward" bool)
                         (field "left" bool) (field "right" bool) (field "jump" bool)
                         (field "sneak" bool) (field "sprint" bool)
-                        (field "look-yaw" f32) (field "look-pitch" f32)))
+                        (field "look-yaw" f32) (field "look-pitch" f32)
+                        (field "attack" bool) (field "use-item" bool) (field "drop" bool)
+                        (field "swap-hands" bool) (field "lock-hotbar" bool)))
                     (func $fi (param "frame" $in) (result $in)
                         (canon lift (core func $i "filter-input") (memory (core memory $i "memory"))))
                     (instance $input (export "input-frame" (type $in)) (export "filter-input" (func $fi)))
@@ -620,6 +655,7 @@ mod tests {
             yaw: 4.0,
             pitch: 5.0,
             fov: 70.0,
+            delta_seconds: 0.0,
         }
     }
 
@@ -634,6 +670,11 @@ mod tests {
             sprint: true,
             look_yaw: 3.0,
             look_pitch: -2.0,
+            attack: false,
+            use_item: false,
+            drop: false,
+            swap_hands: false,
+            lock_hotbar: false,
         }
     }
 
@@ -645,6 +686,7 @@ mod tests {
             yaw: 90.0,
             pitch: 10.0,
             fov: 70.0,
+            delta_seconds: 0.0,
         }
     }
 
