@@ -2775,8 +2775,9 @@ impl AppCore {
                 && let Some(mod_event) = mod_host::mod_event(&event, |state| {
                     mod_host::namespaced(game.block_registry.block_state_data(state).id())
                 })
+                && self.mods.event(&mod_event).consumed()
             {
-                self.mods.event(&mod_event);
+                continue;
             }
             match event {
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),

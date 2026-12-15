@@ -42,8 +42,9 @@ pub struct PlayerExperience {
     pub level: i32,
 }
 
-/// What a `Hook::Events` mod is told, observed only: the mod cannot change
-/// or cancel it.
+/// What a `Hook::Events` mod is told. The events the client has not applied
+/// yet (see `cancelable`) can be cancelled; the others are told after the
+/// fact, or are applied whatever a mod answers, and are only observed.
 #[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
 #[component(variant)]
 pub enum ModEvent {
@@ -67,4 +68,34 @@ pub enum ModEvent {
     ScreenOpened(String),
     #[component(name = "screen-closed")]
     ScreenClosed(String),
+}
+
+impl ModEvent {
+    /// Whether a mod's `cancel` stops the client from applying the event,
+    /// which it can do without leaving the client inconsistent: the update is
+    /// never applied, so there is nothing to roll back.
+    ///
+    /// The others are only observed. `ChatMessage` is cancelled by the `chat`
+    /// hook, which can also rewrite it. `EntitiesRemoved` would leave an entity
+    /// the server removed in the world. `PlayerHealth` drives the death and
+    /// respawn flow and the food rules, and `GameModeChanged` and
+    /// `DimensionChanged` drive the abilities and the world swap. The screen
+    /// events report what the player already did.
+    #[must_use]
+    pub const fn cancelable(&self) -> bool {
+        matches!(
+            self,
+            Self::BlockChanges(_) | Self::EntitySpawned(_) | Self::PlayerExperience(_)
+        )
+    }
+}
+
+/// What `on-event` is called with: the event, and the mod that cancelled it
+/// before this one, if one did.
+#[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct EventCall {
+    pub event: ModEvent,
+    #[component(name = "cancelled-by")]
+    pub cancelled_by: Option<String>,
 }

@@ -99,7 +99,9 @@ pub use draw::{
     TooltipLine, TooltipSpan,
 };
 #[cfg(feature = "host")]
-pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
+pub use events::{
+    BlockChange, ChatMessage, EntitySpawn, EventCall, ModEvent, PlayerExperience, PlayerHealth,
+};
 #[cfg(feature = "host")]
 pub use frames::{FrameFilter, FrameOutcome, FramePhase};
 #[cfg(feature = "host")]

@@ -5,7 +5,7 @@ use pomme_sdk::events::{
     ClientEntityEvents, ClientLevelEvents, ClientPlayConnectionEvents, ClientPlayerEvents,
     ClientReceiveMessageEvents, ClientTickEvents, DEFAULT_PHASE,
 };
-use pomme_sdk::{Identifier, lifecycle, mod_main, paths};
+use pomme_sdk::{ActionResult, Identifier, lifecycle, mod_main, paths};
 
 mod_main!("pomme.mod.json");
 
@@ -58,6 +58,9 @@ fn register() {
     ClientPlayerEvents::dimension_changed().register(|name| note(&format!("dimension {name}")));
     ClientPlayConnectionEvents::join().register(|| note("join"));
     ClientTickEvents::end_client_tick().register(|| note("tick"));
+    if cfg!(feature = "veto") {
+        veto();
+    }
     if cfg!(feature = "undeclared") {
         pomme_sdk::events::WorldRenderEvents::build_view().register(|_| {});
     }
@@ -67,4 +70,34 @@ fn register() {
             "missing",
         ));
     }
+}
+
+/// Cancels what the server sends about bedrock, bats and negative levels, and
+/// notes what a mod before it cancelled.
+fn veto() {
+    let blocks = ClientLevelEvents::before_blocks_change();
+    blocks.register(|changes| {
+        if changes.iter().any(|change| change.block == "minecraft:bedrock") {
+            ActionResult::Fail
+        } else {
+            ActionResult::Pass
+        }
+    });
+    blocks.register_cancelled(|changes, by| note(&format!("blocks cancelled by {by}: {}", changes.len())));
+    let entities = ClientEntityEvents::before_entity_load();
+    entities.register(|entity| {
+        if entity.kind == "minecraft:bat" {
+            ActionResult::Consume
+        } else {
+            ActionResult::Pass
+        }
+    });
+    entities.register_cancelled(|entity, by| note(&format!("spawn {} cancelled by {by}", entity.id)));
+    ClientPlayerEvents::before_experience_change().register(|status| {
+        if status.level < 0 {
+            ActionResult::Fail
+        } else {
+            ActionResult::Pass
+        }
+    });
 }

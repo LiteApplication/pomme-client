@@ -255,6 +255,8 @@ mod tests {
         for _ in 0..SLOW_REGEN_TICKS {
             estimate.tick(SURVIVAL, hurt);
         }
+        assert_eq!(estimate.value(), SLOW_REGEN_EXHAUSTION);
+        estimate.tick(SURVIVAL, hurt);
         assert_eq!(estimate.value(), SLOW_REGEN_EXHAUSTION - FOOD_EXHAUSTION_LIMIT);
     }
 
