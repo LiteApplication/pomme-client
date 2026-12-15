@@ -181,6 +181,7 @@ mod-sdk-test:
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/reader/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/guard/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/observer/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/translator/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo test --manifest-path pomme-sdk/examples/appleskin/Cargo.toml
 
 # Regenerate a version's packet-id table from the decompiled reference.

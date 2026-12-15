@@ -24,9 +24,13 @@ pub(crate) const HOOK_RAW_INPUT: &str = "raw_input";
 pub(crate) const HOOK_INTERACTION: &str = "interaction";
 pub(crate) const HOOK_CHAT: &str = "chat";
 pub(crate) const HOOK_SOUND: &str = "sound";
+const HOOK_FRAMES_IN: &str = "frames_in";
+const HOOK_FRAMES_OUT: &str = "frames_out";
 
 /// The hooks the host calls a mod for: each needs a handler or a listener.
-const HANDLED_HOOKS: [&str; 10] = [
+const HANDLED_HOOKS: [&str; 12] = [
+    HOOK_FRAMES_IN,
+    HOOK_FRAMES_OUT,
     HOOK_EVENTS,
     HOOK_BUILD_VIEW,
     HOOK_FILTER_INPUT,
