@@ -1,5 +1,6 @@
-//! The Fabric and NeoForge bridges, fed the registry sync the loaders' own encoders wrote (the
-//! fixtures are the output of `tests/fixtures/loader/Gen.java`).
+//! The Fabric and NeoForge bridges, fed the registry sync the loaders' own
+//! encoders wrote (the fixtures are the output of
+//! `tests/fixtures/loader/Gen.java`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -44,7 +45,8 @@ fn content() -> (&'static Path, &'static Path) {
     (built("pipes", &PIPES), built("gems", &GEMS))
 }
 
-/// The vanilla blocks of the fixture's registry, one state each, as the client reports them.
+/// The vanilla blocks of the fixture's registry, one state each, as the client
+/// reports them.
 fn connected(example: &'static str, channels: &[&str]) -> Installed {
     let Installed { dir, host } = install(example, bridge(example));
     let (pipes, gems) = content();
@@ -153,10 +155,7 @@ fn a_fabric_sync_that_cannot_be_read_is_still_answered() {
 #[ignore = "builds the examples for wasm32-wasip2"]
 fn a_neoforge_sync_binds_when_the_server_says_it_is_done_and_is_answered() {
     let Installed { mut host, .. } = connected("neoforge-bridge", &[]);
-    host.receive_payload(
-        "neoforge:frozen_registry_sync_start",
-        &hex(NEOFORGE_START),
-    );
+    host.receive_payload("neoforge:frozen_registry_sync_start", &hex(NEOFORGE_START));
     for registry in [NEOFORGE_BLOCK, NEOFORGE_ITEM, NEOFORGE_MENU] {
         host.receive_payload("neoforge:frozen_registry", &hex(registry));
         assert!(host.take_block_bindings().is_empty());
@@ -168,7 +167,10 @@ fn a_neoforge_sync_binds_when_the_server_says_it_is_done_and_is_answered() {
     assert_eq!(host.take_state_count(), Some(9));
     assert_eq!(
         sent(&mut host),
-        [("neoforge:frozen_registry_sync_completed".to_owned(), Vec::new())]
+        [(
+            "neoforge:frozen_registry_sync_completed".to_owned(),
+            Vec::new()
+        )]
     );
 }
 

@@ -407,9 +407,15 @@ mod tests {
         layouts.set_declared(vec![("pipes:pipe".to_owned(), layout(&[("axis", 3)]))]);
         assert_eq!(
             layouts.state_counts(),
-            [("minecraft:air".to_owned(), 1), ("pipes:pipe".to_owned(), 3)]
+            [
+                ("minecraft:air".to_owned(), 1),
+                ("pipes:pipe".to_owned(), 3)
+            ]
         );
-        assert_eq!(layouts.declared_layout("pipes:pipe"), Some(layout(&[("axis", 3)])));
+        assert_eq!(
+            layouts.declared_layout("pipes:pipe"),
+            Some(layout(&[("axis", 3)]))
+        );
         assert_eq!(layouts.declared_layout("minecraft:air"), None);
     }
 

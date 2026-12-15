@@ -1,11 +1,13 @@
 //! From a registry sync to the bindings of the client's registry.
 //!
-//! A loader's sync gives each entry of a registry its raw id and nothing else. An item or a menu
-//! binds by that id. A block's raw id is not a state id: vanilla numbers the states of the blocks
-//! in raw id order, so the first state of a block is the number of states of the blocks before it,
-//! and the sync only holds the names. The client knows how many states each vanilla block and each
-//! block of its installed mods has (`registry::state_counts`); a block of a server mod it has not
-//! installed has no count the sync can tell, so the blocks after it cannot be placed.
+//! A loader's sync gives each entry of a registry its raw id and nothing else.
+//! An item or a menu binds by that id. A block's raw id is not a state id:
+//! vanilla numbers the states of the blocks in raw id order, so the first state
+//! of a block is the number of states of the blocks before it, and the sync
+//! only holds the names. The client knows how many states each vanilla block
+//! and each block of its installed mods has (`registry::state_counts`); a block
+//! of a server mod it has not installed has no count the sync can tell, so the
+//! blocks after it cannot be placed.
 
 use std::collections::HashMap;
 
@@ -29,10 +31,11 @@ pub struct Plan {
     pub blocks: Vec<BlockBind>,
     pub items: Vec<(String, u32)>,
     pub menus: Vec<(String, u32)>,
-    /// The server's highest state id plus one, when every block before the end was placed.
+    /// The server's highest state id plus one, when every block before the end
+    /// was placed.
     pub state_count: Option<u32>,
-    /// The first block the client has no state count for, and every block of an installed mod
-    /// after it: those cannot be bound.
+    /// The first block the client has no state count for, and every block of an
+    /// installed mod after it: those cannot be bound.
     pub unplaced: Vec<String>,
 }
 
@@ -64,14 +67,19 @@ impl Known for Host {
     }
 }
 
-/// Plans the bindings of the blocks, items and menus a sync holds. Only entries of a mod (not of
-/// `minecraft`) are bound; the client ignores the ones no installed mod declares.
+/// Plans the bindings of the blocks, items and menus a sync holds. Only entries
+/// of a mod (not of `minecraft`) are bound; the client ignores the ones no
+/// installed mod declares.
 #[must_use]
 pub fn plan(registries: &Registries, known: &impl Known) -> Plan {
     let mut plan = Plan::default();
     let mut next = 0u32;
     let mut placed = true;
-    for name in registries.get(BLOCKS).into_iter().flat_map(|entries| entries.values()) {
+    for name in registries
+        .get(BLOCKS)
+        .into_iter()
+        .flat_map(|entries| entries.values())
+    {
         if placed {
             if let Some(count) = known.state_count(name) {
                 if known.declares_block(name) {
@@ -116,8 +124,9 @@ pub struct Applied {
     pub refused: Vec<(String, BindError)>,
 }
 
-/// Binds what the plan holds. A block takes the layout its installed mod declares: the sync does
-/// not carry property layouts, so the client's own comparison of layouts passes by construction.
+/// Binds what the plan holds. A block takes the layout its installed mod
+/// declares: the sync does not carry property layouts, so the client's own
+/// comparison of layouts passes by construction.
 pub fn apply(plan: &Plan) -> Applied {
     let mut applied = Applied::default();
     for block in &plan.blocks {
@@ -194,7 +203,10 @@ mod tests {
 
     impl Known for Client {
         fn state_count(&self, name: &str) -> Option<u32> {
-            self.counts.iter().find(|(known, _)| *known == name).map(|(_, count)| *count)
+            self.counts
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, count)| *count)
         }
 
         fn declares_block(&self, name: &str) -> bool {
@@ -218,7 +230,10 @@ mod tests {
     }
 
     fn synced() -> Registries {
-        parse_sync(&hex(include_str!("../../tests/fixtures/loader/fabric_sync.hex"))).unwrap()
+        parse_sync(&hex(include_str!(
+            "../../tests/fixtures/loader/fabric_sync.hex"
+        )))
+        .unwrap()
     }
 
     fn bind(name: &str, first_state: u32) -> BlockBind {
@@ -233,7 +248,11 @@ mod tests {
         let plan = plan(&synced(), &client());
         assert_eq!(
             plan.blocks,
-            [bind("gems:ruby_block", 3), bind("pipes:pipe", 4), bind("pipes:rotor", 7)]
+            [
+                bind("gems:ruby_block", 3),
+                bind("pipes:pipe", 4),
+                bind("pipes:rotor", 7)
+            ]
         );
         assert_eq!(plan.state_count, Some(9));
         assert!(plan.unplaced.is_empty());
@@ -244,7 +263,11 @@ mod tests {
         let plan = plan(&synced(), &client());
         assert_eq!(
             plan.items,
-            [("gems:ruby".to_owned(), 3), ("gems:ruby_block".to_owned(), 4), ("pipes:pipe".to_owned(), 5)]
+            [
+                ("gems:ruby".to_owned(), 3),
+                ("gems:ruby_block".to_owned(), 4),
+                ("pipes:pipe".to_owned(), 5)
+            ]
         );
         assert_eq!(plan.menus, [("gems:crusher".to_owned(), 2)]);
     }
@@ -256,7 +279,10 @@ mod tests {
         let plan = plan(&synced(), &client);
         assert!(plan.blocks.is_empty(), "{plan:?}");
         assert_eq!(plan.state_count, None);
-        assert_eq!(plan.unplaced, ["gems:ruby_block", "pipes:pipe", "pipes:rotor"]);
+        assert_eq!(
+            plan.unplaced,
+            ["gems:ruby_block", "pipes:pipe", "pipes:rotor"]
+        );
     }
 
     #[test]

@@ -880,9 +880,8 @@ mod tests {
             "fabric:registry/sync/direct"
         );
         for path in ["/sync", "sync/", "a//b", "a/B", "a b"] {
-            let json = format!(
-                r#","server":{{"requires":false,"namespace":"cw","channels":["{path}"]}}"#
-            );
+            let json =
+                format!(r#","server":{{"requires":false,"namespace":"cw","channels":["{path}"]}}"#);
             assert!(with_extra(&json).is_err(), "{path}");
         }
         let many: Vec<String> = (0..=MAX_CHANNELS).map(|n| format!("\"c{n}\"")).collect();

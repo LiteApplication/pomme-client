@@ -13,8 +13,9 @@ use crate::world::chunk::ChunkStore;
 const VIEW_DISTANCE: f64 = 64.0;
 const FACING: &str = "facing";
 
-/// The turn of a model drawn facing north: a block with a `facing` property is turned to it,
-/// clockwise seen from above, as a blockstate `y` rotation does; any other block is not.
+/// The turn of a model drawn facing north: a block with a `facing` property is
+/// turned to it, clockwise seen from above, as a blockstate `y` rotation does;
+/// any other block is not.
 fn facing_yaw(table: BlockStateTable, state: BlockState) -> f32 {
     match table.block_state_data(state).properties().get(FACING) {
         Some("east") => 90.0,

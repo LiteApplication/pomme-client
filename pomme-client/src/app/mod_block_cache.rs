@@ -271,9 +271,9 @@ fn light_differs(table: BlockStateTable, state: BlockState, before: u32, after: 
 }
 
 /// Keeps the combination at `pos` unless it is the default, which a position
-/// without an entry already has, except for a block drawn by an animated model, which is only
-/// drawn where it has an entry, and marks the sections it draws in for a
-/// remesh when that changed what is stored.
+/// without an entry already has, except for a block drawn by an animated model,
+/// which is only drawn where it has an entry, and marks the sections it draws
+/// in for a remesh when that changed what is stored.
 pub(crate) fn store(
     game: &mut GameState,
     remesh: &mut Vec<(ChunkPos, i32)>,
@@ -283,7 +283,8 @@ pub(crate) fn store(
 ) {
     let table = game.block_registry.block_state_table();
     let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
-    let stored = (combination != default || table.entity_model(state).is_some()).then_some(combination);
+    let stored =
+        (combination != default || table.entity_model(state).is_some()).then_some(combination);
     let before = game
         .chunk_store
         .block_cache_combination(pos.x, pos.y, pos.z)
