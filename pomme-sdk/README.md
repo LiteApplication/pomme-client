@@ -380,9 +380,9 @@ game's own menus, the menu of a mod (`vault:vault`), or a screen the mod opened 
 `screens::open`. On the game's own container screens `frame.container` is set: its
 `menu` (`minecraft:chest`, `shulker_box`, `hopper`, `dispenser`, `crafting`, `furnace`,
 `blast_furnace`, `smoker`, `anvil`, `enchantment`, `brewing_stand`, `crafter`, `smithing`,
-`stonecutter`, `merchant`), the `title`, every slot (`index` of the menu, `x`, `y`, and
+`stonecutter`, `merchant`), the `title` and where the screen draws it (`title_x`, `title_y`), every slot (`index` of the menu, `x`, `y`, and
 `inventory` for the player's own) and the `inventory` rectangle, all relative to the
-panel, so a widget can sit beside a slot of any kind. A plain screen of a mod is the dimmed game with what the mod draws, so
+panel, so a widget can sit beside a slot of any kind. Widgets are drawn over the screen, under the stack the player carries and its tooltip. A plain screen of a mod is the dimmed game with what the mod draws, so
 the mod draws all of it; only its owner may open it (`ScreenError::NotYours`
 otherwise) and `screens::close()` closes it. Coordinates are relative to the panel
 `(frame.x, frame.y)` of `frame.w` by `frame.h`, which is the whole gui area for the pause
@@ -774,7 +774,5 @@ NeoForge bridges need their registry sync packet formats, see the technical refe
 
 ## Not yet
 
-A host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.
-
-Widgets on vanilla container screens, and the 13 blocks whose
+Mod items (see Items), a mod render API for block entities, and the 13 blocks whose
 `canBeReplaced` differs from the default (a click on one still places next to it for mods).

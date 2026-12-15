@@ -2711,6 +2711,9 @@ pub enum MenuElement {
     /// Vanilla `blurBeforeThisStratum`: elements before it are blurred in
     /// place by the Menu Background Blur, and the rest drawn sharp on top.
     BlurBackground,
+    /// Drawn as nothing: the carried stack follows, so what a screen adds
+    /// after its own elements can go under it.
+    CarriedStack,
     /// Vanilla `PictureInPictureRenderer.blitTexture`: the frame's 3D preview
     /// (player model, enchanting book) draws here, under later elements.
     PictureInPicture,
