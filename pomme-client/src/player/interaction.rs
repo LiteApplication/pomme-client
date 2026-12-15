@@ -50,6 +50,17 @@ const MISS_COOLDOWN: u32 = 10;
 const USE_DELAY: u32 = 4;
 const SWING_DURATION: i32 = 6;
 const LODESTONE: &str = "lodestone";
+const SEGMENT_PROPERTIES: [&str; 5] = [
+    "candles",
+    "flower_amount",
+    "segment_amount",
+    "pickles",
+    "eggs",
+];
+const MAX_SEGMENTS: u32 = 4;
+const MAX_SNOW_LAYERS: u32 = 8;
+const MULTIFACE_PROPERTIES: [&str; 6] = ["north", "east", "south", "west", "up", "down"];
+const VINE_PROPERTIES: [&str; 5] = ["north", "east", "south", "west", "up"];
 const HOE_TILL_SOUND: &str = "item.hoe.till";
 /// Vanilla `Consumable`: no bite effects during the first ~22% of the use,
 /// then a burst every 4 ticks.
@@ -1262,7 +1273,10 @@ impl InteractionState {
         if place_block.is_none() {
             return Ok(UseResult::Pass);
         }
-        let pos = placement_pos(hit, held.is_some_and(|stack| replaces_clicked(data, stack)));
+        let pos = placement_pos(
+            hit,
+            held.is_some_and(|stack| replaces_clicked(data, stack, hit, suppress_block_use)),
+        );
         if let Some(stack) = held
             && let Some(result) =
                 mod_events::cancelled(mods, || mod_events::place_block(pos, hit, hand, stack))
@@ -2781,12 +2795,55 @@ fn face_direction(face: Face) -> Direction {
 
 /// Vanilla `Block.canBeReplaced(state, context)` for the clicked block,
 /// which is `BlockPlaceContext.replaceClicked`.
-// TODO: the blocks that override it (candles, flower beds, growing plants,
-// multiface blocks, pitcher crops, leaf litter, segmentable blocks,
-// scaffolding, snow layers, sea pickles, turtle eggs, slabs and vines) with
-// their own rules, and a block whose item is not named as it is.
-fn replaces_clicked(clicked: &BlockStateData, held: &ItemStackData) -> bool {
-    clicked.is_replaceable() && namespaced(clicked.id()) != held.kind.to_str()
+// TODO: a block whose item is not named as it is, and the growing plant
+// bodies, which only narrow a replaceable state no body has.
+fn replaces_clicked(
+    clicked: &BlockStateData,
+    held: &ItemStackData,
+    hit: BlockHitResult,
+    secondary_use: bool,
+) -> bool {
+    let id = clicked.id();
+    let holds_clicked = namespaced(id) == held.kind.to_str();
+    let properties = clicked.properties();
+    let flag = |name| properties.get(name) == Some("true");
+    let number = |name| {
+        properties
+            .get(name)
+            .and_then(|value| value.parse::<u32>().ok())
+    };
+    let default = clicked.is_replaceable() && !holds_clicked;
+    if let Some(count) = SEGMENT_PROPERTIES.iter().find_map(|name| number(name)) {
+        return (!secondary_use && holds_clicked && count < MAX_SEGMENTS) || default;
+    }
+    match id {
+        "pitcher_crop" => false,
+        "scaffolding" => holds_clicked,
+        "glow_lichen" | "sculk_vein" | "resin_clump" => {
+            !holds_clicked || MULTIFACE_PROPERTIES.iter().any(|name| !flag(name))
+        }
+        "vine" => VINE_PROPERTIES.iter().filter(|name| flag(name)).count() < VINE_PROPERTIES.len(),
+        "snow" => match number("layers") {
+            Some(layers) if holds_clicked && layers < MAX_SNOW_LAYERS => hit.face == Direction::Up,
+            layers => layers == Some(1),
+        },
+        id if id.ends_with("_slab") => slab_replaced(properties.get("type"), holds_clicked, hit),
+        _ => default,
+    }
+}
+
+/// Vanilla `SlabBlock.canBeReplaced` for a click on the slab itself.
+fn slab_replaced(slab_type: Option<&str>, holds_clicked: bool, hit: BlockHitResult) -> bool {
+    if slab_type == Some("double") || !holds_clicked {
+        return false;
+    }
+    let above = hit.hit_point.y - f64::from(hit.block_pos.y) > 0.5;
+    let horizontal = !matches!(hit.face, Direction::Up | Direction::Down);
+    if slab_type == Some("bottom") {
+        hit.face == Direction::Up || above && horizontal
+    } else {
+        hit.face == Direction::Down || !above && horizontal
+    }
 }
 
 /// Vanilla `BlockPlaceContext.getClickedPos`: where a block placed on `hit`
@@ -4066,8 +4123,47 @@ mod tests {
             hit_point: dvec3(1.5, 65.0, 1.5),
             inside: false,
         };
-        assert!(replaces_clicked(state_data("short_grass"), &stick));
-        assert!(!replaces_clicked(state_data("stone"), &stick));
+        let replaces = |name, props: &[(&str, &str)], stack: &ItemStackData, secondary| {
+            let state = table.state_with(name, props).expect("block state");
+            replaces_clicked(registry.block_state_data(state), stack, hit, secondary)
+        };
+        let item = |kind| ItemStackData::new(kind, 1);
+        assert!(replaces_clicked(
+            state_data("short_grass"),
+            &stick,
+            hit,
+            false
+        ));
+        assert!(!replaces_clicked(state_data("stone"), &stick, hit, false));
+        let candle = item(ItemKind::Candle);
+        assert!(replaces("candle", &[("candles", "3")], &candle, false));
+        assert!(!replaces("candle", &[("candles", "3")], &candle, true));
+        assert!(!replaces("candle", &[("candles", "4")], &candle, false));
+        assert!(!replaces("candle", &[("candles", "1")], &stick, false));
+        assert!(replaces(
+            "scaffolding",
+            &[],
+            &item(ItemKind::Scaffolding),
+            false
+        ));
+        assert!(!replaces("scaffolding", &[], &stick, false));
+        assert!(!replaces("pitcher_crop", &[], &stick, false));
+        assert!(replaces("vine", &[("north", "true")], &stick, false));
+        let layers = item(ItemKind::Snow);
+        assert!(replaces("snow", &[("layers", "3")], &layers, false));
+        assert!(!replaces("snow", &[("layers", "8")], &layers, false));
+        assert!(replaces("snow", &[("layers", "1")], &stick, false));
+        assert!(!replaces("snow", &[("layers", "2")], &stick, false));
+        let slab = item(ItemKind::StoneSlab);
+        assert!(replaces("stone_slab", &[("type", "bottom")], &slab, false));
+        assert!(!replaces("stone_slab", &[("type", "top")], &slab, false));
+        assert!(!replaces("stone_slab", &[("type", "double")], &slab, false));
+        assert!(!replaces(
+            "stone_slab",
+            &[("type", "bottom")],
+            &stick,
+            false
+        ));
         assert_eq!(placement_pos(hit, true), BlockPos::new(1, 64, 1));
         assert_eq!(placement_pos(hit, false), BlockPos::new(1, 65, 1));
     }
