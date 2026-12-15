@@ -4528,9 +4528,9 @@ mod tests {
             [
                 "bind-block",
                 "bind-menu",
+                "bound-blocks",
                 "declare-state-count",
                 "bound-state-count",
-                "bound-blocks",
                 "bound-menus"
             ]
         );
