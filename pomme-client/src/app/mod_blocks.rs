@@ -145,8 +145,15 @@ pub fn apply_block_bindings(
     definitions: &BlockDefinitions,
     game: &mut GameState,
 ) {
+    let state_count = mods.take_state_count();
+    if let Some(count) = state_count {
+        definitions.set_server_state_count(count);
+    }
     let bindings = mods.take_block_bindings();
     if bindings.is_empty() {
+        if state_count.is_some() {
+            game.sync_dynamic_blocks();
+        }
         return;
     }
     for binding in bindings {

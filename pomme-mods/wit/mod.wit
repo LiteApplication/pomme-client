@@ -558,6 +558,14 @@ interface registry {
     /// bridge reads them in `register` instead of waiting for the server to
     /// announce them again.
     bound-blocks: func() -> list<tuple<string, u32>>;
+
+    /// Tells the client how many block states the server numbers (the highest
+    /// state id plus one). The client numbers the cache variants of mod
+    /// blocks above it, so a server state is never taken for one.
+    declare-state-count: func(count: u32) -> result<_, bind-error>;
+
+    /// The state count this mod declared on this connection, if any.
+    bound-state-count: func() -> option<u32>;
     bound-menus: func() -> list<tuple<string, u32>>;
 }
 

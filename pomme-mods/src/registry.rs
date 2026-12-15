@@ -49,6 +49,8 @@ struct Queued {
     menus: Vec<MenuBinding>,
     bound_blocks: Vec<BlockBinding>,
     bound_menus: Vec<MenuBinding>,
+    state_count: Option<u32>,
+    bound_state_count: Option<u32>,
 }
 
 /// The block and menu bindings a bridge made since the client last took them.
@@ -123,6 +125,22 @@ impl ModBindings {
         let mut queue = self.queue();
         queue.bound_blocks.clear();
         queue.bound_menus.clear();
+        queue.bound_state_count = None;
+    }
+
+    fn declare_state_count(&self, count: u32) -> Result<(), BindError> {
+        self.check_room(0)?;
+        self.queue().state_count = Some(count);
+        Ok(())
+    }
+
+    /// The server's block state count a bridge declared since the last call.
+    pub(crate) fn take_state_count(&self) -> Option<u32> {
+        self.queue().state_count.take()
+    }
+
+    pub(crate) fn remember_state_count(&self, count: u32) {
+        self.queue().bound_state_count = Some(count);
     }
 
     /// What `from` had taken up, for a new instance of the same mod.
@@ -132,6 +150,9 @@ impl ModBindings {
             (queue.bound_blocks.clone(), queue.bound_menus.clone())
         };
         self.remember(&blocks, &menus);
+        if let Some(count) = from.queue().bound_state_count {
+            self.remember_state_count(count);
+        }
     }
 
     fn bound_blocks(&self) -> Vec<(String, u32)> {
@@ -210,6 +231,18 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
         |mut store: StoreContextMut<'_, ModState>, (menu, id): (String, u32)| {
             let binding = MenuBinding { menu, id };
             Ok((store.data_mut().bindings.bind_menu(binding),))
+        },
+    )?;
+    registry.func_wrap(
+        "declare-state-count",
+        |store: StoreContextMut<'_, ModState>, (count,): (u32,)| {
+            Ok((store.data().bindings.declare_state_count(count),))
+        },
+    )?;
+    registry.func_wrap(
+        "bound-state-count",
+        |store: StoreContextMut<'_, ModState>, (): ()| {
+            Ok((store.data().bindings.queue().bound_state_count,))
         },
     )?;
     registry.func_wrap(
@@ -301,6 +334,22 @@ mod tests {
         assert_eq!(worker.bind(binding.clone()), Ok(()));
         assert_eq!(main.take(), vec![binding]);
         assert!(worker.take().is_empty());
+    }
+
+    #[test]
+    fn only_a_bridge_declares_the_state_count_and_it_is_taken_once() {
+        assert_eq!(
+            ModBindings::new(false).declare_state_count(5),
+            Err(BindError::NotABridge)
+        );
+        let bridge = ModBindings::new(true);
+        assert_eq!(bridge.declare_state_count(40000), Ok(()));
+        assert_eq!(bridge.take_state_count(), Some(40000));
+        assert_eq!(bridge.take_state_count(), None);
+        let reloaded = ModBindings::new(true);
+        bridge.remember_state_count(40000);
+        reloaded.inherit(&bridge);
+        assert_eq!(reloaded.queue().bound_state_count, Some(40000));
     }
 
     #[test]

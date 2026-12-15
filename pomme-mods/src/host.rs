@@ -2447,11 +2447,15 @@ impl ModHost {
         self.refused
             .iter()
             .map(|(id, reason)| (id.as_str(), reason.as_str()))
-            .chain(
-                self.block_refusals
-                    .iter()
-                    .map(|(id, reason)| (id.as_str(), reason.as_str())),
-            )
+            .chain(self.block_refusals())
+    }
+
+    /// The blocks a mod declares that the connected server's property
+    /// layout does not match, by owning mod and reason.
+    pub fn block_refusals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.block_refusals
+            .iter()
+            .map(|(id, reason)| (id.as_str(), reason.as_str()))
     }
 
     /// The bindings the bridges made since the last call that the mods' block
@@ -2515,6 +2519,20 @@ impl ModHost {
                 binding
             })
             .collect()
+    }
+
+    /// How many block states the server numbers, if a bridge declared it
+    /// since the last call.
+    pub fn take_state_count(&mut self) -> Option<u32> {
+        let mut count = None;
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            let bindings = &loaded.store.data().bindings;
+            if let Some(declared) = bindings.take_state_count() {
+                bindings.remember_state_count(declared);
+                count = Some(declared);
+            }
+        });
+        count
     }
 
     fn remember_bindings(&self, bridge: &str, blocks: &[BlockBinding], menus: &[MenuBinding]) {
@@ -4462,7 +4480,14 @@ mod tests {
         assert_eq!(functions("frames"), ["on-frame-in", "on-frame-out"]);
         assert_eq!(
             functions("registry"),
-            ["bind-block", "bind-menu", "bound-blocks", "bound-menus"]
+            [
+                "bind-block",
+                "bind-menu",
+                "declare-state-count",
+                "bound-state-count",
+                "bound-blocks",
+                "bound-menus"
+            ]
         );
         assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);

@@ -184,9 +184,17 @@ pub struct DynamicBlocks {
     entries: Vec<Entry>,
     ids: HashMap<&'static str, usize>,
     generation: u64,
+    /// How many block states the connected server numbers, as its bridge
+    /// declared; cache variants are never numbered below it.
+    server_states: u32,
 }
 
 impl DynamicBlocks {
+    pub fn set_server_state_count(&mut self, count: u32) {
+        self.server_states = count;
+        self.generation += 1;
+    }
+
     pub fn add_block(
         &mut self,
         name: &str,
@@ -278,6 +286,7 @@ impl DynamicBlocks {
         for entry in &mut self.entries {
             entry.first_state = None;
         }
+        self.server_states = 0;
         self.generation += 1;
     }
 
@@ -335,9 +344,11 @@ impl DynamicBlocks {
             .collect();
         blocks.sort_unstable_by_key(|block| block.first);
         let mut variant_end = VARIANT_SPACE_END;
-        let free_from = blocks.last().map_or(vanilla_len as u32, |last| {
-            last.end().max(vanilla_len as u32)
-        });
+        let free_from = blocks
+            .last()
+            .map_or(0, DynamicBlockStates::end)
+            .max(vanilla_len as u32)
+            .max(self.server_states);
         for block in &mut blocks {
             let Some(cache) = block.cache else { continue };
             let count = block.states.len() as u32 * cache.combinations();
@@ -774,6 +785,22 @@ mod tests {
             Some(2)
         );
         assert!(states.cache_of(variant).is_none());
+    }
+
+    #[test]
+    fn variants_sit_above_the_state_count_the_server_declared() {
+        let mut blocks = DynamicBlocks::default();
+        blocks
+            .add_block("mod:pipe", &machine(), pipe_data())
+            .unwrap();
+        blocks.bind_block("mod:pipe", 100).unwrap();
+        blocks.set_server_state_count(60000);
+        let variant = blocks.publish(100).variant(state(101), 5);
+        assert!(u32::from(variant) >= 60000);
+        blocks.set_server_state_count(65535);
+        assert_eq!(blocks.publish(100).variant(state(101), 5), state(101));
+        blocks.clear_bindings();
+        assert_eq!(blocks.server_states, 0);
     }
 
     #[test]
