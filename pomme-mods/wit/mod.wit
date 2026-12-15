@@ -574,6 +574,18 @@ interface registry {
     /// `<mod id>:<name>` of one of the mod's screen layouts.
     bind-menu: func(menu: string, id: u32) -> result<_, bind-error>;
 
+    /// How many states each block the client knows has: the vanilla blocks of
+    /// the connection's version in registry order, then the blocks the
+    /// installed mods declare. A loader's registry sync lists blocks by raw id
+    /// without their states, so a bridge adds up these counts to find where a
+    /// block's states begin.
+    state-counts: func() -> list<tuple<string, u32>>;
+
+    /// The properties, with their values in the order the states are numbered,
+    /// that an installed mod's block file declares for `block`
+    /// (`<mod id>:<block id>`). A loader's registry sync does not carry them.
+    declared-layout: func(block: string) -> option<list<tuple<string, list<string>>>>;
+
     /// The blocks, as name and first state, and the menus, as name and id,
     /// this mod bound that the client took up on this connection. A reloaded
     /// bridge reads them in `register` instead of waiting for the server to
