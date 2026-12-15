@@ -733,6 +733,7 @@ pub const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// constructor asserts the pools line up.
 pub const CHICKEN_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 pub const COW_VARIANT_ORDER: &[&str] = &["temperate", "cold", "warm"];
+pub const ZOMBIE_NAUTILUS_VARIANT_ORDER: &[&str] = &["temperate", "warm"];
 pub const FROG_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 /// Wolf pool interleaves 3 state textures (wild/tame/angry) per variant.
 pub const WOLF_VARIANT_ORDER: &[&str] = &[
@@ -758,6 +759,7 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
     match kind {
         EntityKind::Chicken => Some(CHICKEN_VARIANT_ORDER.len()),
         EntityKind::Cow => Some(COW_VARIANT_ORDER.len()),
+        EntityKind::ZombieNautilus => Some(ZOMBIE_NAUTILUS_VARIANT_ORDER.len()),
         EntityKind::Frog => Some(FROG_VARIANT_ORDER.len()),
         EntityKind::Wolf => Some(WOLF_VARIANT_ORDER.len() * 3),
         EntityKind::Cat => Some(CAT_VARIANT_ORDER.len()),
