@@ -2964,6 +2964,30 @@ fn mob_definitions() -> Vec<MobDef> {
                 opaque(entity_model::bake_creaking_model(), CREAKING_TEX, 64),
             )
         },
+        // `BreezeRenderer`: the wind and eyes layers draw in the order they
+        // were added.
+        MobDef {
+            adult_overlays: vec![
+                wind(entity_model::bake_breeze_wind_model(), BREEZE_WIND_TEX, 128),
+                eyes(entity_model::bake_breeze_eyes_model(), BREEZE_EYES_TEX, 32),
+            ],
+            ..single(
+                EntityKind::Breeze,
+                AnimationType::Breeze,
+                translucent(entity_model::bake_breeze_model(), BREEZE_TEX, 32),
+            )
+        },
+        // `WindChargeRenderer`, for the player's charge and the breeze's.
+        single(
+            EntityKind::WindCharge,
+            AnimationType::WindCharge,
+            wind(entity_model::bake_wind_charge_model(), WIND_CHARGE_TEX, 64),
+        ),
+        single(
+            EntityKind::BreezeWindCharge,
+            AnimationType::WindCharge,
+            wind(entity_model::bake_wind_charge_model(), WIND_CHARGE_TEX, 64),
+        ),
         // `NautilusRenderer`.
         MobDef {
             baby: Some(opaque(
