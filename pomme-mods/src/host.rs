@@ -15,6 +15,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use crate::block_cache::CacheQuery;
 use crate::blocks::{BlockProblem, CacheValue};
 use crate::capabilities::{self, ModCaps, PickPoll};
+use crate::chat::{self, ChatControl, CommandClaims};
 use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
 use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
 use crate::disabled::{DISABLED_FILE, DisabledMods};
@@ -46,9 +47,11 @@ use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
 use crate::wasi::{self, ModWasi, Mounts};
 use crate::workers::{self, Peers, WorkerEnv, WorkerLink, WorkerSeed, WorkerSet};
 
+mod decisions;
 mod grants;
 mod reload;
 
+use decisions::Decisions;
 pub use grants::{Access, CapabilityStatus, GrantError};
 pub use reload::{ReloadError, ReloadJob, ReloadReport, StagedReload};
 
@@ -349,6 +352,7 @@ pub(crate) struct ModState {
     pub(crate) payloads: ModPayloads,
     pub(crate) bindings: ModBindings,
     pub(crate) screens: ScreenControl,
+    pub(crate) chat: ChatControl,
     pub(crate) segments: Arc<Segments>,
     pub(crate) readable: Readable,
     pub(crate) worker: WorkerLink,
@@ -467,6 +471,7 @@ struct LoadedMod {
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
     screens: Option<(DrawScreenFunc, ClickedFunc)>,
+    decisions: Decisions,
     block_cache: Option<BlockCacheFunc>,
     payload: Option<PayloadFunc>,
     on_message: Option<MessageFunc>,
@@ -512,6 +517,7 @@ impl LoadedMod {
             playback,
             budgets,
             segments,
+            claims,
         } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
@@ -602,6 +608,7 @@ impl LoadedMod {
                 mounts,
                 payloads: ModPayloads::new(package.manifest.server.clone()),
                 bindings: ModBindings::new(package.manifest.bridge),
+                chat: ChatControl::new(id, package.manifest.declares(Hook::Chat), claims),
                 screens: ScreenControl::new(
                     id,
                     package
@@ -674,6 +681,7 @@ impl LoadedMod {
                 ))
             })
             .transpose()?;
+        let decisions = Decisions::resolve(&package.manifest, &instance, &mut store)?;
         let block_cache = declared(Hook::BlockCache)
             .then(|| {
                 let iface = interface_export(&instance, &mut store, "block-handler")
@@ -724,6 +732,7 @@ impl LoadedMod {
             hud,
             tooltip,
             screens,
+            decisions,
             block_cache,
             payload,
             disabled: None,
@@ -781,6 +790,7 @@ impl LoadedMod {
     ) -> Option<R> {
         self.store.data_mut().reset_log_budget();
         self.store.data_mut().payloads.reset_call();
+        self.store.data_mut().chat.reset_call();
         let started = Instant::now();
         let result = Budgets::current(&self.budgets)
             .arm(&mut self.store)
@@ -797,6 +807,7 @@ impl LoadedMod {
 
     fn disable(&mut self, reason: &dyn std::fmt::Display) {
         tracing::warn!("Disabling mod {}: {reason}", self.id());
+        self.store.data_mut().chat.release();
         self.disabled = Some(reason.to_string());
     }
 
@@ -1027,6 +1038,7 @@ impl Runtime {
         payload::add_to_linker(&mut linker)?;
         registry::add_to_linker(&mut linker)?;
         screen_ui::add_to_linker(&mut linker)?;
+        chat::add_to_linker(&mut linker)?;
         segments::add_to_linker(&mut linker)?;
         workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
@@ -1044,6 +1056,7 @@ struct LoadEnv<'a> {
     playback: &'a Playback,
     budgets: &'a SharedBudgets,
     segments: &'a Arc<Segments>,
+    claims: &'a Arc<CommandClaims>,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -1128,6 +1141,7 @@ pub struct ModHost {
     block_refusals: Vec<(String, String)>,
     budgets: SharedBudgets,
     segments: Arc<Segments>,
+    command_claims: Arc<CommandClaims>,
     ticks_since_flush: u32,
     connected: bool,
     reload_errors: HashMap<String, String>,
@@ -1192,6 +1206,7 @@ impl ModHost {
             block_refusals: Vec::new(),
             budgets: SharedBudgets::default(),
             segments: Arc::default(),
+            command_claims: Arc::default(),
             ticks_since_flush: 0,
             connected: false,
             reload_errors: HashMap::new(),
@@ -1357,6 +1372,7 @@ impl ModHost {
                 playback: &self.playback,
                 budgets: &self.budgets,
                 segments: &self.segments,
+                claims: &self.command_claims,
             };
             let component = compiled
                 .remove(&id)
@@ -4122,6 +4138,11 @@ mod tests {
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
         assert_eq!(functions("screens"), ["draw-screen", "clicked"]);
         assert_eq!(functions("screen-control"), ["open", "close"]);
+        assert_eq!(functions("raw-input"), ["on-raw-input"]);
+        assert_eq!(functions("interaction"), ["on-interact"]);
+        assert_eq!(functions("chat"), ["on-received", "on-send", "run-command"]);
+        assert_eq!(functions("chat-control"), ["register-command", "feedback"]);
+        assert_eq!(functions("sound"), ["on-sound"]);
         assert_eq!(functions("registry"), ["bind-block", "bind-menu"]);
         assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);
