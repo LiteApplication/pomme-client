@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 use gilrs::ff::{BaseEffect, Effect, EffectBuilder, Repeat, Replay};
 use gilrs::{Button, GamepadId, Gilrs};
 use pomme_mods::{Hook, ModHost, ModInput};
-use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, Touch};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, Touch};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 use self::touch::{TouchControls, TouchLayout, TouchOutput};
 use crate::app::TICK_RATE_MS;
+use crate::app::mod_input::RawInputGate;
 use crate::app::phases::AppPhase;
 use crate::app::state_slot::StateSlot;
 
@@ -44,6 +45,7 @@ pub(crate) fn gamepad_movement_axes(analog: glam::Vec2) -> glam::Vec2 {
 pub const SHORT_RUMBLE_TIME: u32 = 5;
 
 pub struct InputState {
+    pub raw_gate: RawInputGate,
     pub key_bindings: KeyBindings,
     /// The Controls screen's options, as the menu holds them.
     pub controls: ControlOptions,
@@ -377,6 +379,7 @@ impl InputState {
         };
 
         Self {
+            raw_gate: RawInputGate::default(),
             key_bindings: KeyBindings::default(),
             controls: ControlOptions::default(),
             toggle_keys: controls::ToggleKeys::default(),
@@ -447,13 +450,15 @@ impl InputState {
         }
     }
 
-    pub(crate) fn update(&mut self, phase: &mut StateSlot<AppPhase>) -> bool {
+    pub(crate) fn update(&mut self, phase: &mut StateSlot<AppPhase>, mods: &mut ModHost) -> bool {
         let events: Vec<gilrs::Event> = match self.gamepad_manager.as_mut() {
             Some(manager) => std::iter::from_fn(|| manager.next_event()).collect(),
             None => Vec::new(),
         };
         for event in &events {
-            self.on_gamepad_event(event);
+            if self.raw_gate.delivers_gamepad(mods, event.id, &event.event) {
+                self.on_gamepad_event(event);
+            }
         }
         let held = self
             .touch
@@ -1357,6 +1362,10 @@ impl InputState {
         self.modifiers = modifiers;
     }
 
+    pub fn modifiers_state(&self) -> ModifiersState {
+        self.modifiers.state()
+    }
+
     pub fn on_menu_key_event(&mut self, event: &winit::event::KeyEvent) {
         if self.captures_key_event(event) || !event.state.is_pressed() {
             return;
@@ -1664,6 +1673,15 @@ impl InputState {
 
     pub fn is_cursor_captured(&self) -> bool {
         self.cursor_captured
+    }
+}
+
+/// A wheel step in GLFW's units, which vanilla reads: lines, with precise
+/// (trackpad) deltas at a tenth of a pixel on macOS and Wayland.
+pub fn scroll_amount(delta: MouseScrollDelta) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x, y),
+        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 10.0, p.y as f32 / 10.0),
     }
 }
 
