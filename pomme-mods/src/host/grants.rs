@@ -124,15 +124,14 @@ impl ModHost {
 
     /// Records the player's decision about a capability: `Granted`, `Denied`,
     /// or `None` to be asked again. A decision against it takes back what the
-    /// mod holds of it at once. Returns `true` when the mod holds sockets that
-    /// only a restart closes: the caller unloads it and loads it again.
+    /// mod holds of it at once, sockets included.
     /// `network.host` is decided per host, see `set_host_grant`.
     pub fn set_capability(
         &mut self,
         mod_id: &str,
         capability: Capability,
         state: Option<GrantState>,
-    ) -> Result<bool, GrantError> {
+    ) -> Result<(), GrantError> {
         if capability == Capability::NetworkHost {
             return Err(GrantError::PerHost);
         }
@@ -148,16 +147,17 @@ impl ModHost {
         if taken_back {
             self.release(mod_id, capability);
         }
-        Ok(taken_back && capability == Capability::NetworkServer)
+        Ok(())
     }
 
-    /// The same for one host of `network.host`, named as its IP address.
+    /// The same for one host of `network.host`: an address, or a name whose
+    /// addresses are covered with it.
     pub fn set_host_grant(
         &mut self,
         mod_id: &str,
         host: &str,
         state: Option<GrantState>,
-    ) -> Result<bool, GrantError> {
+    ) -> Result<(), GrantError> {
         let signer = self.check_decision(
             mod_id,
             Capability::NetworkHost,
@@ -170,7 +170,10 @@ impl ModHost {
             store.set_host(mod_id, signer.as_deref(), host, state);
         })?;
         self.forget_asked(mod_id, Capability::NetworkHost, Some(host));
-        Ok(before == Some(GrantState::Granted) && state != Some(GrantState::Granted))
+        if before == Some(GrantState::Granted) && state != Some(GrantState::Granted) {
+            self.release(mod_id, Capability::NetworkHost);
+        }
+        Ok(())
     }
 
     fn release(&mut self, mod_id: &str, capability: Capability) {
@@ -193,13 +196,12 @@ impl ModHost {
             .collect()
     }
 
-    /// Records the answer to a prompt. `Ok(true)` when the mod must be
-    /// restarted, as for `set_capability`.
+    /// Records the answer to a prompt.
     pub fn answer_consent(
         &mut self,
         request: &ConsentRequest,
         allow: bool,
-    ) -> Result<bool, GrantError> {
+    ) -> Result<(), GrantError> {
         let state = Some(if allow {
             GrantState::Granted
         } else {

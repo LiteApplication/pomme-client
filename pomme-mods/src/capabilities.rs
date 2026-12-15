@@ -1,13 +1,19 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use wasmtime::StoreContextMut;
-use wasmtime::component::{ComponentType, Lift, Linker, Lower};
+use wasmtime::component::{ComponentType, Lift, Linker, Lower, Resource};
+use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup::Host as HostIpNameLookup;
+use wasmtime_wasi::p2::bindings::sockets::network::{
+    ErrorCode as NetworkError, IpAddressFamily, Network,
+};
+use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket, ShutdownType, TcpSocket};
+use wasmtime_wasi::p2::bindings::sockets::tcp_create_socket::Host as HostTcpCreateSocket;
 use wasmtime_wasi::p2::bindings::{sockets, sync};
-use wasmtime_wasi::sockets::{WasiSockets, WasiSocketsView};
+use wasmtime_wasi::sockets::{SocketAddrUse, WasiSockets, WasiSocketsView};
 
 use crate::devices::{AudioInput, PickKind, Playback, SharedDevices, VideoInput};
 use crate::gate::ModGate;
@@ -89,6 +95,7 @@ pub(crate) struct ModCaps {
     audio_in: Option<Box<dyn AudioInput>>,
     video_in: Option<Box<dyn VideoInput>>,
     pick: Option<Receiver<Option<PathBuf>>>,
+    tcp_sockets: BTreeSet<u32>,
 }
 
 pub(crate) enum PickPoll {
@@ -117,6 +124,7 @@ impl ModCaps {
             audio_in: None,
             video_in: None,
             pick: None,
+            tcp_sockets: BTreeSet::new(),
         }
     }
 
@@ -126,6 +134,10 @@ impl ModCaps {
         } else {
             Err(CapError::Denied)
         }
+    }
+
+    pub(crate) fn lookup_allowed(&self, name: &str) -> bool {
+        self.gate.lookup_allowed(name)
     }
 
     pub(crate) fn server_addresses(&self) -> CapResult<Vec<String>> {
@@ -248,6 +260,9 @@ impl ModCaps {
         }
         let (sender, receiver) = mpsc::channel();
         let picker = Arc::clone(&self.devices.get().picker);
+        if !picker.available() {
+            return Err(CapError::Unavailable);
+        }
         let what = match kind {
             PickKind::File => "a file",
             PickKind::Folder => "a folder",
@@ -444,7 +459,79 @@ fn add_sockets(linker: &mut Linker<ModState>) -> wasmtime::Result<()> {
     sync::sockets::udp::add_to_linker::<ModState, WasiSockets>(l, ModState::sockets)?;
     sync::sockets::udp_create_socket::add_to_linker::<ModState, WasiSockets>(l, ModState::sockets)?;
     sync::sockets::ip_name_lookup::add_to_linker::<ModState, WasiSockets>(l, ModState::sockets)?;
+    guard_name_lookup(l)
+}
+
+const IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.12";
+
+/// Puts the player's decision for a name in front of every lookup.
+fn guard_name_lookup(linker: &mut Linker<ModState>) -> wasmtime::Result<()> {
+    linker.allow_shadowing(true);
+    linker
+        .instance(IP_NAME_LOOKUP)?
+        .func_wrap("resolve-addresses", resolve_addresses)?;
+    linker
+        .instance(TCP_CREATE_SOCKET)?
+        .func_wrap("create-tcp-socket", create_tcp_socket)?;
+    linker.allow_shadowing(false);
     Ok(())
+}
+
+const TCP_CREATE_SOCKET: &str = "wasi:sockets/tcp-create-socket@0.2.12";
+
+/// Remembers each TCP socket the mod creates, so taking back a network grant
+/// can shut down the connections it no longer covers.
+fn create_tcp_socket(
+    mut cx: StoreContextMut<'_, ModState>,
+    (family,): (IpAddressFamily,),
+) -> wasmtime::Result<(Result<Resource<TcpSocket>, NetworkError>,)> {
+    let mut view = cx.data_mut().sockets();
+    match HostTcpCreateSocket::create_tcp_socket(&mut view, family) {
+        Ok(socket) => {
+            cx.data_mut().caps.tcp_sockets.insert(socket.rep());
+            Ok((Ok(socket),))
+        }
+        Err(error) => Ok((Err(error.downcast()?),)),
+    }
+}
+
+impl ModState {
+    /// Shuts down the connections to addresses the mod may no longer reach, so
+    /// a revoked grant cuts what is already open without a restart. UDP sends
+    /// and receives are checked for every datagram.
+    pub(crate) fn close_revoked_sockets(&mut self) {
+        let gate = self.caps.gate.clone();
+        for rep in self.caps.tcp_sockets.clone() {
+            let mut view = self.sockets();
+            let Ok(remote) = HostTcpSocket::remote_address(&mut view, Resource::new_borrow(rep))
+            else {
+                continue;
+            };
+            if !gate.socket_allowed(SocketAddr::from(remote), SocketAddrUse::TcpConnect) {
+                let _ = HostTcpSocket::shutdown(
+                    &mut view,
+                    Resource::new_borrow(rep),
+                    ShutdownType::Both,
+                );
+            }
+        }
+    }
+}
+
+type LookupStream = Resource<sockets::ip_name_lookup::ResolveAddressStream>;
+
+fn resolve_addresses(
+    mut cx: StoreContextMut<'_, ModState>,
+    (network, name): (Resource<Network>, String),
+) -> wasmtime::Result<(Result<LookupStream, NetworkError>,)> {
+    if !cx.data().caps.lookup_allowed(&name) {
+        return Ok((Err(NetworkError::AccessDenied),));
+    }
+    let mut view = cx.data_mut().sockets();
+    match HostIpNameLookup::resolve_addresses(&mut view, network, name) {
+        Ok(stream) => Ok((Ok(stream),)),
+        Err(error) => Ok((Err(error.downcast()?),)),
+    }
 }
 
 #[cfg(test)]
@@ -788,6 +875,17 @@ mod tests {
         let mut f = fixture(&[Capability::FilesPick], None);
         f.caps.request_pick(PickKind::File).unwrap();
         assert!(matches!(wait_for_pick(&mut f.caps), PickPoll::Cancelled));
+    }
+
+    #[test]
+    fn a_machine_without_a_dialog_answers_unavailable_not_cancelled() {
+        let mut f = fixture(&[Capability::FilesPick], None);
+        f.caps.devices.set(Devices::default());
+        assert_eq!(
+            f.caps.request_pick(PickKind::File),
+            Err(CapError::Unavailable)
+        );
+        assert!(matches!(f.caps.poll_pick(), PickPoll::Idle));
     }
 
     #[test]
