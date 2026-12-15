@@ -285,6 +285,12 @@ pub struct BlockDefinitions {
 }
 
 impl BlockDefinitions {
+    #[cfg(test)]
+    pub(crate) fn native() -> Self {
+        let particle_types = ParticleTypes::new().expect("builtin particle types");
+        Self::new(&particle_types)
+    }
+
     pub(crate) fn new(types: &ParticleTypes) -> Self {
         let factory = BlockFactory;
         let mut entries: Vec<_> = load_behaviors().iter().collect();
@@ -410,11 +416,12 @@ impl BlockRegistry {
         let base = BlockStateTable::for_protocol(self.protocol);
         let dynamic = self.definitions.dynamic.borrow();
         let published: &'static _ = Box::leak(Box::new(dynamic.publish(base.state_count())));
-        let factory = BlockFactory;
         self.dynamic_blocks = (0..dynamic.entry_count())
             .map(|id| {
-                let (name, data) = dynamic.data(id)?;
-                Some(factory.create(name, data.block))
+                let (_, data) = dynamic.data(id)?;
+                Some(Box::new(DefaultBlock {
+                    block_data: data.block,
+                }) as Box<dyn Block>)
             })
             .collect();
         self.dynamic_generation = dynamic.generation();
@@ -426,9 +433,8 @@ impl BlockRegistry {
     /// The native version's registry with no render assets.
     #[cfg(test)]
     pub(crate) fn native() -> Self {
-        let particle_types = ParticleTypes::new().expect("builtin particle types");
         Self::new(
-            Rc::new(BlockDefinitions::new(&particle_types)),
+            Rc::new(BlockDefinitions::native()),
             Arc::new(BlockRenderAssets::default()),
             pomme_protocol::version::NATIVE.protocol,
         )

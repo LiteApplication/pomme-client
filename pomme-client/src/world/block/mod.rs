@@ -321,11 +321,6 @@ impl BlockStateData {
         self.is_air
     }
 
-    /// Vanilla `BlockState.canBeReplaced()`.
-    pub(crate) fn is_replaceable(&self) -> bool {
-        self.replaceable.unwrap_or(false)
-    }
-
     /// Vanilla `LeavesBlock`: every leaf block's id ends so.
     pub(crate) fn is_leaves(&self) -> bool {
         self.id.ends_with("_leaves")
@@ -2321,7 +2316,7 @@ mod tests {
     }
 
     fn registry_with_machine(protocol: i32) -> (Rc<BlockDefinitions>, BlockRegistry, u32) {
-        let definitions = Rc::new(BlockDefinitions::new());
+        let definitions = Rc::new(BlockDefinitions::native());
         let first = BlockStateTable::for_protocol(protocol).state_count() as u32;
         let data = dynamic_blocks::DynamicBlockData {
             block: BlockData {

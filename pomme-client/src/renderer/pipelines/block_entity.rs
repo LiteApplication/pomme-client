@@ -935,6 +935,7 @@ impl BlockEntityPipeline {
                     vec![model],
                     &[&[texture]],
                     MOD_MODEL_FALLBACK_TEXTURE_SIZE,
+                    None,
                     &mut pending_uploads,
                     &mut staging_to_free,
                 );

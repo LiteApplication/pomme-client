@@ -1638,6 +1638,7 @@ impl AppCore {
                 audio.reload_assets(resources);
             },
         )?;
+        self.mods.notify(Lifecycle::ResourcesReloaded);
         self.asset_head_skins.clear();
         self.asset_head_skins_stale = true;
         self.head_skins_dirty = true;

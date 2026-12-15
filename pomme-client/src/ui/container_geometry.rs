@@ -144,11 +144,12 @@ fn inventory(first: u16, origin: (i32, i32)) -> (Vec<PlacedSlot>, [i32; 4]) {
     (slots, area)
 }
 
-/// The geometry of `kind`'s screen; none for the player's own inventory and
-/// for a mod's container, whose layout the mod gave.
+/// The geometry of `kind`'s screen; none for the player's own inventory, the
+/// lectern, which has its own screen, and a mod's container, whose layout the
+/// mod gave.
 pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
     let title = match kind {
-        ContainerKind::Player | ContainerKind::Mod(_) => return None,
+        ContainerKind::Player | ContainerKind::Mod(_) | ContainerKind::Lectern => return None,
         ContainerKind::CraftingTable => {
             TitlePlace::At(CRAFTING_TABLE_TITLE.0, CRAFTING_TABLE_TITLE.1)
         }
@@ -166,7 +167,7 @@ pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
         | ContainerKind::Hopper => TitlePlace::At(DEFAULT_TITLE.0, DEFAULT_TITLE.1),
     };
     let (width, height, contents, inventory_origin) = match kind {
-        ContainerKind::Player | ContainerKind::Mod(_) => return None,
+        ContainerKind::Player | ContainerKind::Mod(_) | ContainerKind::Lectern => return None,
         ContainerKind::CraftingTable => {
             let mut slots = listed(0, &[CRAFTING_RESULT]);
             slots.extend(grid(1, CRAFTING_GRID, 3, 9));

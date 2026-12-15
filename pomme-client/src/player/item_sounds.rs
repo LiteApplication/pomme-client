@@ -627,6 +627,7 @@ mod tests {
             block_pos: BlockPos::new(x, y, z),
             face: Direction::Up,
             hit_point: DVec3::new(f64::from(x) + 0.5, f64::from(y) + 1.0, f64::from(z) + 0.5),
+            inside: false,
         }
     }
 

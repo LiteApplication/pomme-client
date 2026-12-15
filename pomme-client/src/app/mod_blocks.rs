@@ -465,7 +465,7 @@ mod tests {
                 r#"{"id":"pipe","hardness":2,"light":5,"properties":[{"name":"axis","values":["x","y"]}],"sounds":"copper_block"}"#,
             )],
         );
-        let definitions = BlockDefinitions::new();
+        let definitions = BlockDefinitions::native();
         let source = ModRepositorySource::default();
         let mut blocks = ModBlocks::default();
         let synced = blocks
@@ -489,7 +489,7 @@ mod tests {
                 r#"{"id":"pipe","sounds":"copper_block","sound_events":{"step":"pipes:block.pipe.step","hit":"","volume":0.5},"tags":["minecraft:climbable"]}"#,
             )],
         );
-        let definitions = Rc::new(BlockDefinitions::new());
+        let definitions = Rc::new(BlockDefinitions::native());
         ModBlocks::default()
             .sync(
                 &host(root.path()),
@@ -584,7 +584,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mods = root.path().join("mods");
         write_mod(&mods, "pipes", &[("pipe", r#"{"id":"pipe"}"#)]);
-        let definitions = BlockDefinitions::new();
+        let definitions = BlockDefinitions::native();
         let source = ModRepositorySource::default();
         let mut blocks = ModBlocks::default();
         let mut host = host(root.path());
@@ -604,7 +604,7 @@ mod tests {
         let two = r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y"]}]}"#;
         let three = r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y","z"]}]}"#;
         write_mod(&mods, "pipes", &[("pipe", two)]);
-        let definitions = BlockDefinitions::new();
+        let definitions = BlockDefinitions::native();
         let source = ModRepositorySource::default();
         let mut blocks = ModBlocks::default();
         blocks

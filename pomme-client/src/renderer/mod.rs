@@ -520,7 +520,6 @@ impl Renderer {
         screen: boot::BootScreen,
         resources: &dyn ResourceManager,
         particle_cpu: AtlasCpu,
-        font_sources: FontSources<'_>,
         cache_mode: BlockCacheMode,
         cache_dir: &Path,
     ) -> Result<RendererBoot, RendererError> {
