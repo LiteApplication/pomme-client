@@ -3,6 +3,6 @@
   "id": "demo",
   "version": "1.0.0",
   "wasm": "mod.wasm",
-  "hooks": ["raw_input"],
+  "hooks": ["frames_in"],
   "keybinds": [{ "id": "toggle", "category": "demo" }]
 }

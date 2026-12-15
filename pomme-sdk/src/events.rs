@@ -9,26 +9,34 @@ pub use crate::bindings::exports::pomme::mods::events::{
     BlockChange, ChatMessage, EntitySpawn, PlayerExperience, PlayerHealth,
 };
 use crate::screens::{ScreenFrame, ScreenUi};
-use crate::{Identifier, InputFrame, RenderView, error};
+use crate::{ActionResult, Identifier, InputFrame, RenderView, error};
 
 /// The phase of a listener registered without one.
 pub const DEFAULT_PHASE: Identifier = Identifier::new("pomme", "default");
 
-const HOOK_EVENTS: &str = "events";
+pub(crate) const HOOK_EVENTS: &str = "events";
 const HOOK_BUILD_VIEW: &str = "build_view";
 const HOOK_FILTER_INPUT: &str = "filter_input";
 const HOOK_DRAW_HUD: &str = "draw_hud";
 const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
 const HOOK_SCREENS: &str = "screens";
+pub(crate) const HOOK_RAW_INPUT: &str = "raw_input";
+pub(crate) const HOOK_INTERACTION: &str = "interaction";
+pub(crate) const HOOK_CHAT: &str = "chat";
+pub(crate) const HOOK_SOUND: &str = "sound";
 
 /// The hooks the host calls a mod for: each needs a handler or a listener.
-const HANDLED_HOOKS: [&str; 6] = [
+const HANDLED_HOOKS: [&str; 10] = [
     HOOK_EVENTS,
     HOOK_BUILD_VIEW,
     HOOK_FILTER_INPUT,
     HOOK_DRAW_HUD,
     HOOK_ITEM_TOOLTIP,
     HOOK_SCREENS,
+    HOOK_RAW_INPUT,
+    HOOK_INTERACTION,
+    HOOK_CHAT,
+    HOOK_SOUND,
 ];
 
 struct Entry<L> {
@@ -54,14 +62,18 @@ impl<L> Registry<L> {
         }
     }
 
-    fn add(&mut self, phase: Identifier, listener: L) {
+    pub(crate) fn add(&mut self, phase: Identifier, listener: L) {
         self.entries.push(Entry { phase, listener });
         self.reorder();
     }
 
     /// Makes the listeners of `first` run before those of `second`. Refused
     /// when it would make the phases wait on each other.
-    fn add_ordering(&mut self, first: Identifier, second: Identifier) -> Result<(), String> {
+    pub(crate) fn add_ordering(
+        &mut self,
+        first: Identifier,
+        second: Identifier,
+    ) -> Result<(), String> {
         if first == second || self.runs_before(second, first) {
             return Err(format!(
                 "phase ordering {first} before {second} contradicts an earlier one"
@@ -129,7 +141,7 @@ impl<L> Registry<L> {
         self.order = order;
     }
 
-    fn listeners(&self) -> impl Iterator<Item = &L> {
+    pub(crate) fn listeners(&self) -> impl Iterator<Item = &L> {
         self.order
             .iter()
             .map(|index| &self.entries[*index].listener)
@@ -357,6 +369,165 @@ macro_rules! event {
         }
     };
 }
+
+/// How the answers of the listeners of one mod add up: the first one that is
+/// not neutral stops the rest.
+pub(crate) trait Chained {
+    fn neutral() -> Self;
+
+    fn stops(&self) -> bool;
+}
+
+impl Chained for ActionResult {
+    fn neutral() -> Self {
+        Self::Pass
+    }
+
+    fn stops(&self) -> bool {
+        self.is_cancel()
+    }
+}
+
+impl Chained for bool {
+    fn neutral() -> Self {
+        true
+    }
+
+    fn stops(&self) -> bool {
+        !*self
+    }
+}
+
+impl Chained for () {
+    fn neutral() -> Self {}
+
+    fn stops(&self) -> bool {
+        false
+    }
+}
+
+/// An event the host lets the mod cancel or change. Its listeners run in
+/// phase order and the first that cancels stops the others of this mod; the
+/// listeners of `register_cancelled` run instead when an earlier mod already
+/// cancelled the event, with that mod's id.
+macro_rules! cancellable {
+    (
+        $(#[$meta:meta])*
+        $group:ident::$accessor:ident -> $name:ident, $hook:expr,
+        ($($arg:ident: $ty:ty),*) -> $ret:ty, observed ($($oarg:ident: $oty:ty),*)
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy)]
+        pub struct $name;
+
+        impl $group {
+            #[must_use]
+            pub fn $accessor() -> $name {
+                $name
+            }
+        }
+
+        impl $name {
+            fn slot<R>(
+                f: impl FnOnce(
+                    &::std::cell::RefCell<$crate::events::Registry<Box<dyn Fn($($ty),*) -> $ret>>>,
+                ) -> R,
+            ) -> R {
+                thread_local! {
+                    static SLOT: ::std::cell::RefCell<$crate::events::Registry<Box<dyn Fn($($ty),*) -> $ret>>> =
+                        const { ::std::cell::RefCell::new($crate::events::Registry::new()) };
+                }
+                SLOT.with(f)
+            }
+
+            fn observers<R>(
+                f: impl FnOnce(&::std::cell::RefCell<Vec<Box<dyn Fn($($oty,)* &str)>>>) -> R,
+            ) -> R {
+                thread_local! {
+                    static OBSERVERS: ::std::cell::RefCell<Vec<Box<dyn Fn($($oty,)* &str)>>> =
+                        const { ::std::cell::RefCell::new(Vec::new()) };
+                }
+                OBSERVERS.with(f)
+            }
+
+            pub fn register(self, listener: impl Fn($($ty),*) -> $ret + 'static) {
+                self.register_phase($crate::events::DEFAULT_PHASE, listener);
+            }
+
+            pub fn register_phase(
+                self,
+                phase: $crate::Identifier,
+                listener: impl Fn($($ty),*) -> $ret + 'static,
+            ) {
+                if !$crate::events::allow_listener(stringify!($name), $hook) {
+                    return;
+                }
+                let added = Self::slot(|slot| {
+                    slot.try_borrow_mut()
+                        .map(|mut registry| registry.add(phase, Box::new(listener)))
+                        .is_ok()
+                });
+                if !added {
+                    $crate::events::fail(format!("registers {} while it runs", stringify!($name)));
+                }
+            }
+
+            /// Runs the listeners of `first` before those of `second`.
+            pub fn add_phase_ordering(self, first: $crate::Identifier, second: $crate::Identifier) {
+                let ordered = Self::slot(|slot| {
+                    slot.try_borrow_mut()
+                        .map_err(|_| format!("orders the phases of {} while it runs", stringify!($name)))
+                        .and_then(|mut registry| registry.add_ordering(first, second))
+                });
+                if let Err(message) = ordered {
+                    $crate::events::fail(message);
+                }
+            }
+
+            /// Runs `listener` instead of the others when a mod before this
+            /// one cancelled the event; it gets that mod's id and cannot
+            /// change the outcome.
+            pub fn register_cancelled(self, listener: impl Fn($($oty,)* &str) + 'static) {
+                if !$crate::events::allow_listener(stringify!($name), $hook) {
+                    return;
+                }
+                let added = Self::observers(|slot| {
+                    slot.try_borrow_mut()
+                        .map(|mut listeners| listeners.push(Box::new(listener)))
+                        .is_ok()
+                });
+                if !added {
+                    $crate::events::fail(format!("registers {} while it runs", stringify!($name)));
+                }
+            }
+
+            #[doc(hidden)]
+            pub fn invoke(self, $($arg: $ty),*) -> $ret {
+                Self::slot(|slot| {
+                    let mut answer = <$ret as $crate::events::Chained>::neutral();
+                    for listener in slot.borrow().listeners() {
+                        answer = listener($($arg),*);
+                        if $crate::events::Chained::stops(&answer) {
+                            break;
+                        }
+                    }
+                    answer
+                })
+            }
+
+            #[doc(hidden)]
+            pub fn notify(self, $($oarg: $oty,)* cancelled_by: &str) {
+                Self::observers(|slot| {
+                    for listener in slot.borrow().iter() {
+                        listener($($oarg,)* cancelled_by);
+                    }
+                });
+            }
+        }
+    };
+}
+
+pub(crate) use cancellable;
 
 pub struct ClientTickEvents;
 pub struct ClientPlayConnectionEvents;

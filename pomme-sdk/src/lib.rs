@@ -16,17 +16,22 @@ pub mod bindings {
 pub mod blocks;
 pub mod canvas;
 pub mod capabilities;
+pub mod chat;
 pub mod events;
 pub mod hud;
+pub mod interaction;
 pub mod network;
+pub mod raw_input;
 pub mod registry;
 pub mod screens;
+pub mod sound;
 pub mod state;
 pub mod tooltip;
 pub mod worker;
 
 pub use bindings::exports::pomme::mods::input::InputFrame;
 pub use bindings::exports::pomme::mods::view::RenderView;
+pub use bindings::pomme::mods::cancel::ActionResult;
 pub use bindings::pomme::mods::log::Level;
 pub use bindings::pomme::mods::player::{Effect, LocalPlayer};
 use bindings::pomme::mods::settings::SettingValue;
@@ -64,6 +69,14 @@ pub mod hooks {
     pub trait DeclaresItemTooltip {}
 
     pub trait DeclaresScreens {}
+
+    pub trait DeclaresRawInput {}
+
+    pub trait DeclaresInteraction {}
+
+    pub trait DeclaresChat {}
+
+    pub trait DeclaresSound {}
 
     #[diagnostic::on_unimplemented(
         message = "#[block] is used but pomme.mod.json does not declare the hook",
@@ -299,6 +312,15 @@ impl Identifier {
 impl fmt::Display for Identifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.namespace, self.path)
+    }
+}
+
+impl ActionResult {
+    /// Whether the result cancels the game's own handling: anything but
+    /// `Pass`.
+    #[must_use]
+    pub const fn is_cancel(self) -> bool {
+        !matches!(self, Self::Pass)
     }
 }
 
