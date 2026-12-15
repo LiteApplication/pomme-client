@@ -343,16 +343,11 @@ struct ParticleSprites {
     flame: AtlasRegion,
 }
 
-/// `LargeSmokeParticle`'s scale over `SmokeParticle.Provider`'s.
-const LARGE_SMOKE_SCALE: f32 = 2.5;
-
 /// Particle kinds the legacy store draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ServerParticleKind {
     /// `ParticleTypes.SMOKE`.
     Smoke,
-    /// `ParticleTypes.LARGE_SMOKE`.
-    LargeSmoke,
     /// `ParticleTypes.FLAME`.
     Flame,
 }
@@ -558,12 +553,6 @@ impl ParticleStore {
             ServerParticleKind::Smoke => {
                 self.push(Particle::smoke(pos, vel, &self.sprites.generic, 1.0))
             }
-            ServerParticleKind::LargeSmoke => self.push(Particle::smoke(
-                pos,
-                vel,
-                &self.sprites.generic,
-                LARGE_SMOKE_SCALE,
-            )),
             ServerParticleKind::Flame => self.push(Particle::flame(pos, vel, &self.sprites.flame)),
         }
     }
@@ -823,23 +812,6 @@ mod tests {
         let vel = flame.vel;
         flame.tick(&chunks, BlockStateTable::native(), &sprites);
         assert_eq!(flame.pos, start + vel);
-    }
-
-    /// `LargeSmokeParticle`: the smoke at 2.5 times the size, living as
-    /// much longer.
-    #[test]
-    fn large_smoke_is_smoke_two_and_a_half_times_over() {
-        for _ in 0..200 {
-            let p = Particle::smoke(
-                DVec3::ZERO,
-                DVec3::ZERO,
-                &numbered_frames(),
-                LARGE_SMOKE_SCALE,
-            );
-            assert!((20..=100).contains(&p.lifetime), "{}", p.lifetime);
-            let size = 0.75 * LARGE_SMOKE_SCALE;
-            assert!(p.size >= 0.1 * 0.5 * 2.0 * size && p.size <= 0.1 * 2.0 * size);
-        }
     }
 
     /// `BaseAshSmokeParticle`'s constructor, as `SmokeParticle` calls it: a

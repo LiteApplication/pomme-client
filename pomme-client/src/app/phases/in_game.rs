@@ -9035,7 +9035,6 @@ mod tests {
         MeshGate, detached_distance, has_red_overlay, jumpable_vehicle_cooldown, scroll_wheel,
         section_bit, section_bits, tick_block_light_flicker, ticks_to_run, vehicle_chain,
     };
-    use crate::app::TICK_RATE;
     use crate::entity::LivingEntity;
     use crate::entity::components::{LookDirection, Position};
 
