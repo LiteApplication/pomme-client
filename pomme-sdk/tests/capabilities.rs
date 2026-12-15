@@ -82,14 +82,14 @@ fn asked_hosts(host: &ModHost) -> Vec<String> {
         .collect()
 }
 
-fn answer(host: &mut ModHost, capability: Capability, subject: Option<&str>, allow: bool) -> bool {
+fn answer(host: &mut ModHost, capability: Capability, subject: Option<&str>, allow: bool) {
     let request = ConsentRequest {
         mod_id: MOD.to_owned(),
         capability,
         subject: subject.map(str::to_owned),
     };
     host.answer_consent(&request, allow)
-        .expect("answer is saved")
+        .expect("answer is saved");
 }
 
 fn restart(installed: &mut Installed) {
@@ -212,11 +212,10 @@ fn revoking_takes_effect_at_once_and_decisions_survive_a_restart() {
     answer(&mut installed.host, Capability::AudioCapture, None, true);
     assert_eq!(line(&tick(&mut installed), "microphone"), "ok");
 
-    let restart_needed = installed
+    installed
         .host
         .set_capability(MOD, Capability::AudioCapture, Some(GrantState::Denied))
         .expect("saved");
-    assert!(!restart_needed);
     restart(&mut installed);
     with_microphone(&mut installed.host);
     assert_eq!(line(&tick(&mut installed), "microphone"), "denied");
@@ -285,12 +284,12 @@ fn the_joined_server_is_reachable_on_any_port_after_one_consent() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn revoking_the_server_restarts_the_mod_and_closes_its_sockets() {
+fn revoking_the_server_closes_a_held_connection_without_a_restart() {
     let mut installed = installed();
     join(&mut installed.host);
     let tcp = TcpListener::bind((LOOPBACK, 0)).expect("tcp");
     let target = format!("{LOOPBACK}:{}", tcp.local_addr().expect("addr").port());
-    aim(&installed, &[format!("tcp {target}")]);
+    aim(&installed, &[format!("hold {target}")]);
     tick(&mut installed);
     answer(
         &mut installed.host,
@@ -298,18 +297,37 @@ fn revoking_the_server_restarts_the_mod_and_closes_its_sockets() {
         Some("play.example.com"),
         true,
     );
-    assert_eq!(line(&tick(&mut installed), &format!("tcp {target}")), "ok");
+    assert_eq!(line(&tick(&mut installed), &format!("hold {target}")), "ok");
+    assert_eq!(line(&tick(&mut installed), &format!("hold {target}")), "ok");
 
-    let restart_needed = installed
+    installed
         .host
         .set_capability(MOD, Capability::NetworkServer, Some(GrantState::Denied))
         .expect("saved");
-    assert!(restart_needed);
-    restart(&mut installed);
-    assert_eq!(
-        line(&tick(&mut installed), &format!("tcp {target}")),
-        "denied"
+    let after = line(&tick(&mut installed), &format!("hold {target}"));
+    assert_ne!(after, "ok", "the revoked connection must not carry data");
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn a_host_is_asked_by_name_and_its_grant_covers_the_addresses_it_resolves_to() {
+    let mut installed = installed();
+    let tcp = TcpListener::bind((LOOPBACK, 0)).expect("tcp");
+    let target = format!("localhost:{}", tcp.local_addr().expect("addr").port());
+    aim(&installed, &[format!("tcp {target}")]);
+
+    let lines = tick(&mut installed);
+    assert_eq!(line(&lines, &format!("tcp {target}")), "denied");
+    assert_eq!(asked_hosts(&installed.host), ["localhost"]);
+
+    answer(
+        &mut installed.host,
+        Capability::NetworkHost,
+        Some("localhost"),
+        true,
     );
+    assert_eq!(line(&tick(&mut installed), &format!("tcp {target}")), "ok");
+    assert!(asked_hosts(&installed.host).is_empty());
 }
 
 #[test]

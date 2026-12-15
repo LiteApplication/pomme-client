@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::net::{TcpStream, UdpSocket};
@@ -24,6 +25,7 @@ struct Held {
     camera: Option<Camera>,
     source: Option<SoundSource>,
     pick: Option<String>,
+    streams: HashMap<String, TcpStream>,
 }
 
 fn outcome<T>(result: &Result<T, Error>) -> String {
@@ -90,6 +92,10 @@ fn probe() -> Vec<String> {
                     "tcp {address} {}",
                     io_outcome(&TcpStream::connect(address))
                 )),
+                Some(("hold", address)) => lines.push(format!(
+                    "hold {address} {}",
+                    HELD.with_borrow_mut(|held| hold(&mut held.streams, address))
+                )),
                 Some(("udp", address)) => {
                     lines.push(format!("udp {address} {}", io_outcome(&udp_send(address))))
                 }
@@ -98,6 +104,25 @@ fn probe() -> Vec<String> {
         }
     }
     lines
+}
+
+fn hold(streams: &mut HashMap<String, TcpStream>, address: &str) -> String {
+    if !streams.contains_key(address) {
+        match TcpStream::connect(address) {
+            Ok(stream) => {
+                streams.insert(address.to_owned(), stream);
+            }
+            Err(error) => return io_outcome::<()>(&Err(error)),
+        }
+    }
+    let written = streams
+        .get_mut(address)
+        .map(|stream| stream.write_all(b"x").and_then(|()| stream.flush()));
+    match written {
+        Some(Ok(())) => "ok".to_owned(),
+        Some(Err(error)) => format!("{:?}", error.kind()).to_lowercase(),
+        None => "gone".to_owned(),
+    }
 }
 
 fn udp_send(address: &str) -> std::io::Result<usize> {

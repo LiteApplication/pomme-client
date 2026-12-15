@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -115,6 +116,8 @@ impl Grants {
             signer: signer.map(Arc::from),
             declared: declared.into(),
             refused,
+            resolved: Arc::default(),
+            resolver: system_resolver,
         }
     }
 }
@@ -128,6 +131,26 @@ pub(crate) struct ModGate {
     signer: Option<Arc<str>>,
     declared: Arc<[Capability]>,
     refused: bool,
+    /// The addresses a name the player allowed resolved to, so a connection to
+    /// one of them counts as a connection to that name.
+    resolved: Arc<Mutex<HashMap<IpAddr, HashSet<String>>>>,
+    resolver: fn(&str) -> Vec<IpAddr>,
+}
+
+fn system_resolver(name: &str) -> Vec<IpAddr> {
+    (name, 0)
+        .to_socket_addrs()
+        .map(|addresses| {
+            addresses
+                .map(|address| address.ip().to_canonical())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How a host is keyed in the grants: lowercase, without a trailing dot.
+fn host_key(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl ModGate {
@@ -220,6 +243,18 @@ impl ModGate {
         if !self.declares(Capability::NetworkHost) {
             return false;
         }
+        let names: Vec<String> = self
+            .resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ip)
+            .map(|names| names.iter().cloned().collect())
+            .unwrap_or_default();
+        if names.iter().any(|name| {
+            shared.store.host(&self.mod_id, self.signer(), name) == Some(GrantState::Granted)
+        }) {
+            return true;
+        }
         let host = ip.to_string();
         match shared.store.host(&self.mod_id, self.signer(), &host) {
             Some(state) => state == GrantState::Granted,
@@ -228,6 +263,36 @@ impl ModGate {
                 false
             }
         }
+    }
+
+    /// Whether the mod may look a name up. Grants are per name: an unanswered
+    /// name queues the request and nothing is resolved before the player says
+    /// yes. The addresses of an allowed name are remembered, so a connection to
+    /// one of them is covered by the grant of the name.
+    pub(crate) fn lookup_allowed(&self, name: &str) -> bool {
+        if self.refused || !self.declares(Capability::NetworkHost) {
+            return false;
+        }
+        let host = host_key(name);
+        let state = {
+            let mut shared = self.grants.lock();
+            let state = shared.store.host(&self.mod_id, self.signer(), &host);
+            if state.is_none() {
+                shared.ask(self.request(Capability::NetworkHost, Some(host.clone())));
+            }
+            state
+        };
+        if state != Some(GrantState::Granted) {
+            return false;
+        }
+        if host.parse::<IpAddr>().is_err() {
+            let addresses = (self.resolver)(&host);
+            let mut resolved = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+            for address in addresses {
+                resolved.entry(address).or_default().insert(host.clone());
+            }
+        }
+        true
     }
 
     /// The check `wasmtime-wasi` runs for every address a socket uses. Servers
@@ -489,6 +554,63 @@ mod tests {
         assert_eq!(udp.recv_from(&mut datagram).unwrap().0, 2);
         grant_host(&grants, "127.0.0.1", Some(GrantState::Denied));
         assert_eq!(open(&gate), (false, false));
+    }
+
+    fn resolving(grants: &Grants) -> ModGate {
+        let mut gate = gate(grants, &[Capability::NetworkHost]);
+        gate.resolver = |name| {
+            if name == "voice.example.com" {
+                vec![OTHER]
+            } else {
+                Vec::new()
+            }
+        };
+        gate
+    }
+
+    #[test]
+    fn a_name_is_not_resolved_until_the_player_allowed_that_name() {
+        let grants = grants();
+        let gate = resolving(&grants);
+        assert!(!gate.lookup_allowed("Voice.Example.com."));
+        assert_eq!(
+            grants.pending()[0].subject.as_deref(),
+            Some("voice.example.com")
+        );
+        assert!(!connect(&gate, OTHER));
+        grant_host(&grants, "voice.example.com", Some(GrantState::Granted));
+        assert!(gate.lookup_allowed("voice.example.com"));
+    }
+
+    #[test]
+    fn the_grant_of_a_name_covers_its_addresses_and_follows_a_revoke() {
+        let grants = grants();
+        let gate = resolving(&grants);
+        grant_host(&grants, "voice.example.com", Some(GrantState::Granted));
+        assert!(gate.lookup_allowed("voice.example.com"));
+        assert!(connect(&gate, OTHER));
+        assert!(!connect(&gate, LOOPBACK));
+        grant_host(&grants, "voice.example.com", Some(GrantState::Denied));
+        assert!(!connect(&gate, OTHER));
+        assert!(!gate.lookup_allowed("voice.example.com"));
+    }
+
+    #[test]
+    fn an_address_nobody_resolved_is_asked_about_as_an_address() {
+        let grants = grants();
+        let gate = resolving(&grants);
+        assert!(!connect(&gate, OTHER));
+        assert_eq!(grants.pending()[0].subject.as_deref(), Some("198.51.100.7"));
+    }
+
+    #[test]
+    fn lookups_need_network_host_and_a_trusted_mod() {
+        let grants = grants();
+        grant_host(&grants, "voice.example.com", Some(GrantState::Granted));
+        let server_only = gate(&grants, &[Capability::NetworkServer]);
+        assert!(!server_only.lookup_allowed("voice.example.com"));
+        let refused = grants.gate("voice", Some("key"), &Capability::ALL, true);
+        assert!(!refused.lookup_allowed("voice.example.com"));
     }
 
     #[test]
