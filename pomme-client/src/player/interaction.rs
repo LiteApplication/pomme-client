@@ -4148,7 +4148,26 @@ mod tests {
         ));
         assert!(!replaces("scaffolding", &[], &stick, false));
         assert!(!replaces("pitcher_crop", &[], &stick, false));
-        assert!(replaces("vine", &[("north", "true")], &stick, false));
+        let one_face = [
+            ("north", "true"),
+            ("east", "false"),
+            ("south", "false"),
+            ("west", "false"),
+            ("up", "false"),
+        ];
+        assert!(replaces("vine", &one_face, &stick, false));
+        assert!(!replaces(
+            "vine",
+            &[
+                ("north", "true"),
+                ("east", "true"),
+                ("south", "true"),
+                ("west", "true"),
+                ("up", "true")
+            ],
+            &stick,
+            false
+        ));
         let layers = item(ItemKind::Snow);
         assert!(replaces("snow", &[("layers", "3")], &layers, false));
         assert!(!replaces("snow", &[("layers", "8")], &layers, false));
