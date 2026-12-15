@@ -42,6 +42,12 @@ const SHADER_PACKS: &str = "fixtures/shaderpacks";
 /// Resource packs the scripts select, copied the same way.
 const RESOURCE_PACKS: &str = "fixtures/resourcepacks";
 const MODS: &str = "fixtures/mods";
+/// The SDK examples a script's `mods` may name when `fixtures/mods` has no
+/// folder of that name: the package, plus its wasm built for wasip2.
+const MOD_EXAMPLES: &str = "pomme-sdk/examples";
+const MOD_EXAMPLES_TARGET: &str = "target/mod-examples";
+const MOD_PACKAGE_PARTS: [&str; 4] = ["pomme.mod.json", "blocks", "screens", "assets"];
+const MOD_WASM: &str = "mod.wasm";
 /// Singleplayer saves the scripts open, copied in for that script alone.
 const SAVES: &str = "fixtures/saves";
 const FIXTURE_DIR: &str = "pomme-client/src/net/wire-fixtures";
@@ -608,10 +614,7 @@ fn run_script(
     let mods = game_dir.join("mods");
     let _ = std::fs::remove_dir_all(&mods);
     for name in script_mods(script)? {
-        copy_dir(
-            &Path::new(SCRIPT_DIR).join(MODS).join(&name),
-            &mods.join(&name),
-        )?;
+        install_mod(&name, &mods.join(&name))?;
     }
     // Options a script saved would otherwise start the next one.
     let _ = std::fs::remove_file(game_dir.join("options.json"));
@@ -1000,6 +1003,52 @@ fn zip_dir(dir: &Path) -> Result<Vec<u8>, String> {
         }
     }
     Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+/// Puts the mod `name` in `to`: its `fixtures/mods` folder, else the SDK
+/// example of that name with its wasm.
+fn install_mod(name: &str, to: &Path) -> Result<(), String> {
+    let fixture = Path::new(SCRIPT_DIR).join(MODS).join(name);
+    if fixture.is_dir() {
+        return copy_dir(&fixture, to);
+    }
+    let example = Path::new(MOD_EXAMPLES).join(name);
+    if !example.is_dir() {
+        return Err(format!("no mod {name} in {MODS} or {MOD_EXAMPLES}"));
+    }
+    for part in MOD_PACKAGE_PARTS {
+        let from = example.join(part);
+        if from.is_dir() {
+            copy_dir(&from, &to.join(part))?;
+        } else if from.is_file() {
+            std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+            std::fs::copy(&from, to.join(part)).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+    }
+    std::fs::copy(build_example(name)?, to.join(MOD_WASM)).map_err(|e| format!("{name}: {e}"))?;
+    Ok(())
+}
+
+/// Builds the SDK example `name` for wasip2 into the folder the SDK's own
+/// tests use for it, and returns the wasm. A run that skips building the
+/// client reuses a wasm that is already there.
+fn build_example(name: &str) -> Result<PathBuf, String> {
+    let target = Path::new(MOD_EXAMPLES_TARGET).join(format!("{name}-"));
+    let wasm = target.join(format!("wasm32-wasip2/release/{name}.wasm"));
+    if std::env::var_os(NOBUILD_VAR).is_some() && wasm.is_file() {
+        return Ok(wasm);
+    }
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .current_dir(Path::new(MOD_EXAMPLES).join(name))
+        .env("CARGO_TARGET_DIR", std::path::absolute(&target).map_err(|e| e.to_string())?)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(wasm)
+    } else {
+        Err(format!("the {name} example does not build"))
+    }
 }
 
 /// Copies `from`'s files into `to`, keeping what's already there; a missing

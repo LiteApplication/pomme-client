@@ -108,6 +108,34 @@ pub enum Command {
     /// Binds a mod block to states past the vanilla ones, as a server
     /// binding would, and sets it at `at` on the client only.
     ModBlock(ModBlock),
+    /// Binds a mod's menu to the server's menu id `id` and has the server
+    /// open it with `slots` filled, through the real open-screen path.
+    ModMenu(ModMenu),
+}
+
+/// A mod container opened as a server would, with the items of its own slots.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModMenu {
+    pub menu: String,
+    pub id: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub slots: Vec<ModMenuSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModMenuSlot {
+    pub slot: usize,
+    pub item: String,
+    #[serde(default = "one")]
+    pub count: i32,
+}
+
+fn one() -> i32 {
+    1
 }
 
 /// A mod block set on the client at `at`, with the given property values.
@@ -324,7 +352,7 @@ pub struct InventoryInfo {
     /// `inventory`, `creative`, a container id, `pause`, or `none`.
     pub menu: String,
     /// The open container's vanilla menu type, e.g. `generic_9x3`.
-    pub menu_type: Option<&'static str>,
+    pub menu_type: Option<String>,
     pub title: Option<String>,
     pub slots: Vec<SlotInfo>,
     pub cursor: Option<StackInfo>,
@@ -347,6 +375,9 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
         match game.open_menu_id() {
             Some(0) => "inventory".into(),
             Some(id) => id.to_string(),
+            None if game.mod_screen.is_some() => {
+                game.mod_screen.as_ref().map_or_else(String::new, |s| s.screen.clone())
+            }
             None if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) => {
                 "pause".into()
             }
@@ -358,7 +389,7 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
     let container = game.open_container.as_ref();
     InventoryInfo {
         menu,
-        menu_type: container.map(|c| c.menu.to_str().trim_start_matches("minecraft:")),
+        menu_type: container.map(|c| c.menu.clone()),
         title: container.map(|c| c.title.clone()),
         slots: game
             .menu_slots()
