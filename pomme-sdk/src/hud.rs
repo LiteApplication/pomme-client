@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::hud::{
-    Clip, Element, Frame, Layer, LayerBounds, Placement,
+    Clip, Drawn, Element, Frame, Layer, LayerBounds, Placement,
 };
 use crate::canvas::Canvas;
 use crate::{Identifier, events};
@@ -25,21 +25,32 @@ impl VanillaHudElements {
     pub const FOOD_BAR: Layer = Layer::FoodBar;
     pub const AIR_BAR: Layer = Layer::AirBar;
     pub const EXPERIENCE_BAR: Layer = Layer::ExperienceBar;
+    pub const CROSSHAIR: Layer = Layer::Crosshair;
+    pub const BOSS_BARS: Layer = Layer::BossBars;
+    pub const EFFECTS: Layer = Layer::Effects;
+    pub const SCOREBOARD: Layer = Layer::Scoreboard;
+    pub const VEHICLE_HEARTS: Layer = Layer::VehicleHearts;
 }
 
-/// Where a vanilla layer is drawn this frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a vanilla layer is drawn this frame. `icon_offsets` is the vertical
+/// offset of each icon of the layer as the game drew it (the heart row's
+/// jitter and regeneration wave; negative is up), empty for a layer without
+/// icons.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bounds {
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub icon_offsets: Vec<i32>,
 }
 
 pub struct DrawContext<'a> {
     frame: &'a Frame,
     canvas: Canvas,
     clip: Option<Clip>,
+    when_hidden: bool,
+    hidden_layers: Vec<Layer>,
 }
 
 impl Deref for DrawContext<'_> {
@@ -86,7 +97,28 @@ impl DrawContext<'_> {
                 y: bounds.y,
                 width: bounds.w,
                 height: bounds.h,
+                icon_offsets: bounds.icon_offsets.clone(),
             })
+    }
+
+    /// Whether the player hid the gui (F1). An element is drawn then only
+    /// after `show_when_hidden`.
+    #[must_use]
+    pub fn gui_hidden(&self) -> bool {
+        self.frame.gui_hidden
+    }
+
+    /// Keeps this element on screen while the gui is hidden.
+    pub fn show_when_hidden(&mut self) {
+        self.when_hidden = true;
+    }
+
+    /// Stops the game drawing `layer` this frame, so what this element draws
+    /// replaces it.
+    pub fn hide_vanilla(&mut self, layer: Layer) {
+        if !self.hidden_layers.contains(&layer) {
+            self.hidden_layers.push(layer);
+        }
     }
 
     /// Clips everything this element draws to the rectangle.
@@ -167,26 +199,37 @@ impl HudElementRegistry {
 
 #[doc(hidden)]
 #[must_use]
-pub fn draw(frame: &Frame) -> Vec<Element> {
+pub fn draw(frame: &Frame) -> Drawn {
     ATTACHMENTS.with_borrow(|attachments| {
-        attachments
-            .iter()
-            .enumerate()
-            .filter_map(|(order, attached)| {
-                let mut context = DrawContext {
-                    frame,
-                    canvas: Canvas::default(),
-                    clip: None,
-                };
-                (attached.callback)(&mut context);
-                (!context.canvas.is_empty()).then_some(Element {
+        let mut drawn = Drawn {
+            elements: Vec::new(),
+            hide_layers: Vec::new(),
+        };
+        for (order, attached) in attachments.iter().enumerate() {
+            let mut context = DrawContext {
+                frame,
+                canvas: Canvas::default(),
+                clip: None,
+                when_hidden: false,
+                hidden_layers: Vec::new(),
+            };
+            (attached.callback)(&mut context);
+            for layer in context.hidden_layers {
+                if !drawn.hide_layers.contains(&layer) {
+                    drawn.hide_layers.push(layer);
+                }
+            }
+            if !context.canvas.is_empty() {
+                drawn.elements.push(Element {
                     layer: attached.layer,
                     placement: attached.placement,
                     order: i32::try_from(order).unwrap_or(i32::MAX),
                     clip: context.clip,
+                    when_hidden: context.when_hidden,
                     ops: context.canvas.into_ops(),
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        drawn
     })
 }

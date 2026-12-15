@@ -67,16 +67,31 @@ pub enum HudLayer {
     AirBar,
     #[component(name = "experience-bar")]
     ExperienceBar,
+    #[component(name = "crosshair")]
+    Crosshair,
+    #[component(name = "boss-bars")]
+    BossBars,
+    #[component(name = "effects")]
+    Effects,
+    #[component(name = "scoreboard")]
+    Scoreboard,
+    #[component(name = "vehicle-hearts")]
+    VehicleHearts,
 }
 
 impl HudLayer {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::Hotbar,
         Self::ArmorBar,
         Self::HealthBar,
         Self::FoodBar,
         Self::AirBar,
         Self::ExperienceBar,
+        Self::Crosshair,
+        Self::BossBars,
+        Self::Effects,
+        Self::Scoreboard,
+        Self::VehicleHearts,
     ];
 }
 
@@ -90,8 +105,9 @@ pub enum Placement {
     After,
 }
 
-/// Where a vanilla layer was drawn this frame, in gui units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
+/// Where a vanilla layer was drawn this frame, in gui units, and the vertical
+/// offset of each of its icons (jitter, regeneration wave).
+#[derive(Debug, Clone, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(record)]
 pub struct LayerBounds {
     pub layer: HudLayer,
@@ -99,6 +115,8 @@ pub struct LayerBounds {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    #[component(name = "icon-offsets")]
+    pub icon_offsets: Vec<i32>,
 }
 
 /// What a `draw_hud` mod is told of the frame, in gui units.
@@ -108,6 +126,8 @@ pub struct HudFrame {
     pub width: i32,
     pub height: i32,
     pub ticks: u64,
+    #[component(name = "gui-hidden")]
+    pub gui_hidden: bool,
     pub layers: Vec<LayerBounds>,
 }
 
@@ -130,7 +150,18 @@ pub struct HudElement {
     pub placement: Placement,
     pub order: i32,
     pub clip: Option<Clip>,
+    #[component(name = "when-hidden")]
+    pub when_hidden: bool,
     pub ops: Vec<DrawOp>,
+}
+
+/// What a `draw_hud` mod drew and the vanilla layers it replaced.
+#[derive(Debug, Clone, Default, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct HudDrawn {
+    pub elements: Vec<HudElement>,
+    #[component(name = "hide-layers")]
+    pub hide_layers: Vec<HudLayer>,
 }
 
 /// A status effect a food applies when eaten, as its `ApplyEffects` consume
@@ -323,6 +354,7 @@ mod tests {
             placement: Placement::After,
             order: 0,
             clip: None,
+            when_hidden: false,
             ops,
         }
     }

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "overlay",
+  "version": "1.0.0",
+  "name": "Overlay",
+  "depends": {
+    "pomme-api": "1.*"
+  },
+  "wasm": "mod.wasm",
+  "hooks": [
+    "draw_hud",
+    "local_player"
+  ]
+}

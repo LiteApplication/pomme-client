@@ -18,6 +18,7 @@ const FOOD_BAR: LayerBounds = LayerBounds {
     y: 200,
     w: 81,
     h: 9,
+    icon_offsets: Vec::new(),
 };
 const HEALTH_BAR: LayerBounds = LayerBounds {
     layer: HudLayer::HealthBar,
@@ -25,6 +26,7 @@ const HEALTH_BAR: LayerBounds = LayerBounds {
     y: 200,
     w: 81,
     h: 9,
+    icon_offsets: Vec::new(),
 };
 
 fn built_wasm() -> &'static Path {
@@ -79,6 +81,7 @@ fn frame(ticks: u64) -> HudFrame {
         width: 320,
         height: 240,
         ticks,
+        gui_hidden: false,
         layers: vec![FOOD_BAR, HEALTH_BAR],
     }
 }
@@ -90,7 +93,7 @@ fn set(host: &mut ModHost, setting: &str, value: bool) {
 
 fn draw(host: &mut ModHost, view: &PlayerView, ticks: u64) -> Vec<HudElement> {
     host.sync_player(Some(view));
-    host.draw_hud(&frame(ticks))
+    host.draw_hud(&frame(ticks)).elements
 }
 
 fn sprites(element: &HudElement) -> Vec<(&str, i32, i32, i32)> {
@@ -171,7 +174,7 @@ fn its_textures_are_package_assets() {
 fn without_a_player_nothing_is_drawn() {
     let mut installed = install();
     installed.host.sync_player(None);
-    assert!(installed.host.draw_hud(&frame(0)).is_empty());
+    assert!(installed.host.draw_hud(&frame(0)).elements.is_empty());
 }
 
 #[test]
