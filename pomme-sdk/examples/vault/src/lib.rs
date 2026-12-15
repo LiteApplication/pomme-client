@@ -61,7 +61,7 @@ fn register() {
     ClientPlayNetworking::register_global_receiver(ids::CHANNEL_SYNC, bind_lines);
     ScreenEvents::draw().register(|frame, ui| {
         if frame.is(VAULT) {
-            ui.draw_text("Take what you sort", 66, 6, LABEL_COLOR, false);
+            ui.draw_text("Sort and take", 48, 6, LABEL_COLOR, false);
             ui.button(SORT, frame.w - 54, 3, 46, 12, "Sort");
         } else if frame.is(PAUSE_SCREEN) {
             ui.button(OPEN_HELP, 4, 4, 80, 20, "Vault help");

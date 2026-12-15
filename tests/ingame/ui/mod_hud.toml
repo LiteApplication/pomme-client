@@ -1,0 +1,21 @@
+# The overlay example draws a label over the crosshair, hides the status effects layer,
+# and on its first tick says hello and selects slot 4.
+pomme_only = true
+mods = ["overlay"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 2 }
+
+[[step]]
+expect = { chat = "hello" }
+timeout_ms = 15000
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "hud"
+keep_chat = true
