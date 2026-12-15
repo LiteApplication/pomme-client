@@ -1754,6 +1754,14 @@ mod quick_move_tests {
         let rules = [both, rule(false, None, 1), rule(false, None, 2)];
         let kind = ContainerKind::Mod(&rules);
         let menu = shift_clicked(kind, &[(0, stone(5))], 0);
+        assert_eq!(filled(&menu), [(2, ItemKind::Stone, 5)]);
+        let inventory_only = SlotRule {
+            quick_move: Some(1 << INVENTORY_TARGET),
+            ..rule(false, None, 0)
+        };
+        let rules = [inventory_only, rule(false, None, 1), rule(false, None, 2)];
+        let kind = ContainerKind::Mod(&rules);
+        let menu = shift_clicked(kind, &[(0, stone(5))], 0);
         assert_eq!(filled(&menu), [(38, ItemKind::Stone, 5)]);
     }
 
