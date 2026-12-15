@@ -319,7 +319,11 @@ impl InputFrame {
     /// answer with what is left, so the movement, the jump, the sneak, the
     /// clicks and the packet all see the same keys. Returns the actions the
     /// mods took, for the tick to leave unhandled.
-    pub fn filter_and_hold(&mut self, mods: &mut ModHost, input: &mut InputState) -> ConsumedActions {
+    pub fn filter_and_hold(
+        &mut self,
+        mods: &mut ModHost,
+        input: &mut InputState,
+    ) -> ConsumedActions {
         self.set_movement(input);
         let before = (self.movement, self.actions);
         self.filter(mods);

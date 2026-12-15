@@ -125,7 +125,10 @@ fn the_speed_setting_is_read_from_the_host_and_follows_changes() {
 
     set_speed(&mut installed.host, SPEED);
     installed.host.build_view(&mut moved);
-    close(moved.x, view().x - yaw.sin() * (per_frame(0.5) + per_frame(SPEED)));
+    close(
+        moved.x,
+        view().x - yaw.sin() * (per_frame(0.5) + per_frame(SPEED)),
+    );
 }
 
 #[test]
