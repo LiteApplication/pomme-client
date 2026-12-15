@@ -39,3 +39,19 @@ pub fn bind_block(
 pub fn bind_menu(menu: &str, id: u32) -> Result<(), BindError> {
     registry::bind_menu(menu, id)
 }
+
+/// The blocks this mod bound that the client took up on this connection, as
+/// block name and first state. A bridge that was reloaded mid-connection reads
+/// them in its `register` handler instead of waiting for the server to
+/// announce them again.
+#[must_use]
+pub fn bound_blocks() -> Vec<(String, u32)> {
+    registry::bound_blocks()
+}
+
+/// The menus this mod bound that the client took up on this connection, as
+/// menu name and registry id.
+#[must_use]
+pub fn bound_menus() -> Vec<(String, u32)> {
+    registry::bound_menus()
+}

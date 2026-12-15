@@ -564,6 +564,7 @@ impl LoadedMod {
             keys.declare(&keybind.id);
         }
         let (peers, queues) = WorkerSet::channels(&package.manifest.worker_instances());
+        let bindings = ModBindings::new(package.manifest.bridge);
         let seed = WorkerSeed {
             id: id.to_owned(),
             display_name: package.manifest.display_name().to_owned(),
@@ -585,6 +586,7 @@ impl LoadedMod {
                 .iter()
                 .map(|keybind| keybind.id.clone())
                 .collect(),
+            bindings: bindings.clone(),
         };
         let mut store = Store::new(
             &runtime.engine,
@@ -607,7 +609,7 @@ impl LoadedMod {
                 ),
                 mounts,
                 payloads: ModPayloads::new(package.manifest.server.clone()),
-                bindings: ModBindings::new(package.manifest.bridge),
+                bindings,
                 chat: ChatControl::new(id, package.manifest.declares(Hook::Chat), claims),
                 text: Arc::clone(text),
                 actions: PlayerControl::new(package.manifest.declares(Hook::LocalPlayer)),
@@ -2461,12 +2463,20 @@ impl ModHost {
     pub fn take_block_bindings(&mut self) -> Vec<BlockBinding> {
         let mut bindings = Vec::new();
         each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
-            bindings.extend(loaded.store.data_mut().bindings.take());
+            let taken = loaded.store.data_mut().bindings.take();
+            bindings.extend(
+                taken
+                    .into_iter()
+                    .map(|binding| (loaded.id().to_owned(), binding)),
+            );
         });
         let mut accepted = Vec::new();
-        for binding in bindings {
+        for (bridge, binding) in bindings {
             match self.check_binding(&binding) {
-                Ok(()) => accepted.push(binding),
+                Ok(()) => {
+                    self.remember_bindings(&bridge, std::slice::from_ref(&binding), &[]);
+                    accepted.push(binding);
+                }
                 Err(Some(reason)) => {
                     tracing::warn!("{reason}");
                     let owner = binding.block.split_once(':').map_or("", |(id, _)| id);
@@ -2484,9 +2494,14 @@ impl ModHost {
     pub fn take_menu_bindings(&mut self) -> Vec<MenuBinding> {
         let mut bindings = Vec::new();
         each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
-            bindings.extend(loaded.store.data_mut().bindings.take_menus());
+            let taken = loaded.store.data_mut().bindings.take_menus();
+            bindings.extend(
+                taken
+                    .into_iter()
+                    .map(|binding| (loaded.id().to_owned(), binding)),
+            );
         });
-        bindings.retain(|binding| {
+        bindings.retain(|(_, binding)| {
             let known = self.screen_layout(&binding.menu).is_some();
             if !known {
                 tracing::debug!("No mod has a layout for the menu {}", binding.menu);
@@ -2494,6 +2509,18 @@ impl ModHost {
             known
         });
         bindings
+            .into_iter()
+            .map(|(bridge, binding)| {
+                self.remember_bindings(&bridge, &[], std::slice::from_ref(&binding));
+                binding
+            })
+            .collect()
+    }
+
+    fn remember_bindings(&self, bridge: &str, blocks: &[BlockBinding], menus: &[MenuBinding]) {
+        if let Some(loaded) = self.mods.iter().find(|loaded| loaded.id() == bridge) {
+            loaded.store.data().bindings.remember(blocks, menus);
+        }
     }
 
     fn check_binding(&self, binding: &BlockBinding) -> Result<(), Option<String>> {
@@ -2538,6 +2565,7 @@ impl ModHost {
         self.block_refusals.clear();
         self.forget_server_channels();
         for loaded in &mut self.mods {
+            loaded.store.data().bindings.forget();
             loaded.store.data_mut().payloads.set_connected(false);
         }
         refused

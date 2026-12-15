@@ -551,6 +551,13 @@ interface registry {
     /// content mod, as its open-screen packet carries it. The menu is the
     /// `<mod id>:<name>` of one of the mod's screen layouts.
     bind-menu: func(menu: string, id: u32) -> result<_, bind-error>;
+
+    /// The blocks, as name and first state, and the menus, as name and id,
+    /// this mod bound that the client took up on this connection. A reloaded
+    /// bridge reads them in `register` instead of waiting for the server to
+    /// announce them again.
+    bound-blocks: func() -> list<tuple<string, u32>>;
+    bound-menus: func() -> list<tuple<string, u32>>;
 }
 
 interface state {
