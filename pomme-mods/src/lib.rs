@@ -147,7 +147,7 @@ pub use screen_ui::{
     SlotPlace,
 };
 pub use screens::{
-    BackgroundTexture, DEFAULT_SIZE, DEFAULT_TITLE, HOTBAR_OFFSET, InventoryGrid,
+    BackgroundTexture, DEFAULT_SIZE, DEFAULT_TITLE, HOTBAR_OFFSET, INVENTORY_TARGET, InventoryGrid,
     MAX_CONTAINER_SLOTS, MAX_SCREEN_FILE_BYTES, MAX_SCREENS, SCREENS_DIR, SLOT_STRIDE,
     ScreenBackground, ScreenError, ScreenLayout, ScreenProblem, ScreenSet, SlotGroup, SlotRule,
 };

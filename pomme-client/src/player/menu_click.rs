@@ -7,7 +7,7 @@
 use pomme_item::components::{BundleContents, EquipmentSlot, Equippable};
 use pomme_item::defaults::ItemKindExt;
 use pomme_item::{ItemStack, ItemStackData};
-use pomme_mods::SlotRule;
+use pomme_mods::{INVENTORY_TARGET, SlotRule};
 use pomme_registry::builtin::ItemKind;
 
 use crate::player::click::{
@@ -995,7 +995,6 @@ fn quick_move(kind: ContainerKind, menu: &mut Menu, s: usize) {
             | ContainerKind::ShulkerBox
             | ContainerKind::Hopper
             | ContainerKind::Dispenser
-            | ContainerKind::Mod(_)
             | ContainerKind::Crafter { .. } => {
                 let split = kind.inv_start();
                 if s < split {
@@ -1004,6 +1003,7 @@ fn quick_move(kind: ContainerKind, menu: &mut Menu, s: usize) {
                     move_item_stack_to(kind, menu, s, 0..split, false);
                 }
             }
+            ContainerKind::Mod(rules) => mod_quick_move(kind, rules, menu, s),
             ContainerKind::Anvil => item_combiner_quick_move(kind, menu, s, true),
             ContainerKind::Smithing(recipes) => {
                 let into_inputs = smithing_can_move_into_inputs(recipes, menu, s);
@@ -1045,6 +1045,60 @@ fn quick_move(kind: ContainerKind, menu: &mut Menu, s: usize) {
             ContainerKind::CraftingTable => crafting_quick_move(kind, menu, s),
         }
         if menu.get(s).map(ItemStack::count).unwrap_or(0) == before {
+            break;
+        }
+    }
+}
+
+/// The slots of group `group` in a mod menu, which are numbered in order.
+fn group_range(rules: &[SlotRule], group: u32) -> std::ops::Range<usize> {
+    let start = rules
+        .iter()
+        .position(|rule| u32::from(rule.group) == group)
+        .unwrap_or(0);
+    let len = rules
+        .iter()
+        .filter(|rule| u32::from(rule.group) == group)
+        .count();
+    start..start + len
+}
+
+/// A mod menu's quick move: a menu slot goes where its group's `quick_move`
+/// names, in order (the inventory when it names none), and an inventory stack
+/// fills the groups that take one, as a chest menu's does when all do.
+fn mod_quick_move(kind: ContainerKind, rules: &[SlotRule], menu: &mut Menu, s: usize) {
+    let split = kind.inv_start();
+    let emptied = |menu: &Menu| menu.get(s).is_none_or(ItemStack::is_empty);
+    if s >= split {
+        if rules.iter().all(|rule| rule.from_inventory) {
+            move_item_stack_to(kind, menu, s, 0..split, false);
+            return;
+        }
+        let mut groups: Vec<u32> = rules
+            .iter()
+            .filter(|rule| rule.from_inventory)
+            .map(|rule| u32::from(rule.group))
+            .collect();
+        groups.dedup();
+        for group in groups {
+            move_item_stack_to(kind, menu, s, group_range(rules, group), false);
+            if emptied(menu) {
+                break;
+            }
+        }
+        return;
+    }
+    let Some(targets) = rules.get(s).and_then(|rule| rule.quick_move) else {
+        move_item_stack_to(kind, menu, s, split..menu.len(), true);
+        return;
+    };
+    for target in (0..=INVENTORY_TARGET).filter(|bit| targets >> bit & 1 == 1) {
+        if target == INVENTORY_TARGET {
+            move_item_stack_to(kind, menu, s, split..menu.len(), true);
+        } else {
+            move_item_stack_to(kind, menu, s, group_range(rules, target), false);
+        }
+        if emptied(menu) {
             break;
         }
     }
@@ -1658,20 +1712,50 @@ mod quick_move_tests {
         );
     }
 
+    const fn rule(take_only: bool, max_stack: Option<u8>, group: u8) -> SlotRule {
+        SlotRule {
+            take_only,
+            max_stack,
+            group,
+            quick_move: None,
+            from_inventory: true,
+        }
+    }
+
     const VAULT_RULES: [SlotRule; 3] = [
-        SlotRule {
-            take_only: false,
-            max_stack: None,
-        },
-        SlotRule {
-            take_only: false,
-            max_stack: Some(16),
-        },
-        SlotRule {
-            take_only: true,
-            max_stack: None,
-        },
+        rule(false, None, 0),
+        rule(false, Some(16), 1),
+        rule(true, None, 2),
     ];
+
+    #[test]
+    fn a_mod_group_routes_its_shift_click_to_the_groups_it_names() {
+        let stone = |count| ItemStack::new(ItemKind::Stone, count);
+        let rules = [
+            SlotRule {
+                quick_move: Some(1 << 2),
+                ..rule(false, None, 0)
+            },
+            SlotRule {
+                from_inventory: false,
+                ..rule(false, None, 1)
+            },
+            rule(false, None, 2),
+        ];
+        let kind = ContainerKind::Mod(&rules);
+        let menu = shift_clicked(kind, &[(0, stone(5))], 0);
+        assert_eq!(filled(&menu), [(2, ItemKind::Stone, 5)]);
+        let menu = shift_clicked(kind, &[(3, stone(5))], 3);
+        assert_eq!(filled(&menu), [(0, ItemKind::Stone, 5)]);
+        let both = SlotRule {
+            quick_move: Some(1 << INVENTORY_TARGET | 1 << 2),
+            ..rule(false, None, 0)
+        };
+        let rules = [both, rule(false, None, 1), rule(false, None, 2)];
+        let kind = ContainerKind::Mod(&rules);
+        let menu = shift_clicked(kind, &[(0, stone(5))], 0);
+        assert_eq!(filled(&menu), [(38, ItemKind::Stone, 5)]);
+    }
 
     #[test]
     fn a_mod_container_routes_clicks_by_its_slot_rules() {

@@ -236,10 +236,10 @@ mod tests {
         assert_eq!(three.size, [176, 168]);
         assert_eq!(six.size, [176, 222]);
         assert_eq!(at(&three, 26), (8 + 8 * 18, 18 + 2 * 18));
-        assert_eq!(at(&three, 27), (8, 103));
-        assert_eq!(at(&six, 54), (8, 157));
-        assert_eq!(at(&three, 63), (8, 161));
-        assert_eq!(three.inventory, [8, 103, 160, 74]);
+        assert_eq!(at(&three, 27), (8, 85));
+        assert_eq!(at(&six, 54), (8, 139));
+        assert_eq!(at(&three, 54), (8, 143));
+        assert_eq!(three.inventory, [8, 85, 154, 74]);
     }
 
     #[test]
