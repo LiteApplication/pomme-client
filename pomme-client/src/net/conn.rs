@@ -7,6 +7,7 @@
 
 use std::io::{self, Cursor};
 
+use pomme_mods::{FrameFilter, FrameOutcome};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, SimplexStream, WriteHalf};
 use tokio::net::TcpStream;
 
@@ -33,6 +34,8 @@ pub struct RawWriter {
     stream: NetWriter,
     compression_threshold: Option<u32>,
     enc_cipher: Option<Encryptor>,
+    /// The mods that see the game-phase frames that go out.
+    pub frames: Option<FrameFilter>,
 }
 
 /// Held as two fields rather than behind accessors so the game loop can read
@@ -102,6 +105,21 @@ impl RawWriter {
         }
         self.stream.write_all(&wire).await
     }
+
+    /// Writes a game-phase frame, as the mods with a `frames_out` hook leave
+    /// it: dropped, or replaced by other frames.
+    pub async fn write_game(&mut self, frame: &[u8]) -> io::Result<()> {
+        let outcome = self.frames.as_ref().map(|filter| filter.outbound(frame));
+        match outcome {
+            Some(FrameOutcome::Replace(frames)) => {
+                for frame in frames {
+                    self.write(&frame).await?;
+                }
+                Ok(())
+            }
+            _ => self.write(frame).await,
+        }
+    }
 }
 
 /// One side of an in-process connection.
@@ -168,6 +186,7 @@ impl Conn {
                 stream: stream_out,
                 compression_threshold: None,
                 enc_cipher: None,
+                frames: None,
             },
         }
     }
@@ -245,6 +264,16 @@ mod tests {
             a.writer.write(&ping(7)).await.unwrap();
             assert_eq!(recv(&mut b).await, ping(7), "threshold {threshold:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_game_frame_with_no_mod_to_change_it_is_written_as_it_is() {
+        let (mut a, mut b) = pipe_pair();
+        a.writer.write_game(&ping(3)).await.unwrap();
+        a.writer.frames = Some(FrameFilter::default());
+        a.writer.write_game(&ping(4)).await.unwrap();
+        assert_eq!(recv(&mut b).await, ping(3));
+        assert_eq!(recv(&mut b).await, ping(4));
     }
 
     #[tokio::test]

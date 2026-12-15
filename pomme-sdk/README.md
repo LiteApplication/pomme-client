@@ -338,15 +338,29 @@ current value. When one changes, `config_changed` runs.
 `pomme_sdk::{trace, debug, info, warn, error}` write to Pomme's log, tagged with the mod
 id. A call over its line or size budget is cut.
 
-The SDK does not support the `frames_in` and `frames_out` hooks yet. A manifest that lists
-them fails to build.
+## Frames
+
+`frames_in` and `frames_out` show a mod every game-phase packet frame as the connection
+reads it from the server and writes it to the server, in the server's wire version (the packet
+id as a varint, then the fields). A function marked `#[frames(inbound)]` or
+`#[frames(outbound)]` takes the frame's bytes and returns a `FrameVerdict`: `Pass`, `Drop`, or
+`Replace(frames)` with any number of frames in its place. `pomme_sdk::frames::split_id` reads the
+id. The connection runs on its own thread, so the handlers do not run on the main instance:
+they run on a `frames` instance the host starts for the mod. It is the mod again with its own
+memory, `register` does not run in it, and it talks to the main instance with `worker::post`.
+Mods of the chain each get what the one before left. A mod that fails, or takes over two
+seconds, lets the frame through. The configuration phase is not shown, and a reload of a mod
+in the middle of a connection ends its say until the next join. `examples/translator` splits,
+renames and drops frames with made-up ids.
 
 ## Input, interaction, chat and sound
 
 Four hooks let a mod see and cancel what the player does, with Fabric's names:
 
 - `raw_input`: `ClientRawInputEvents::raw_input()` gets every `RawEvent` (key, text, mouse
-  button, cursor, look delta, scroll, gamepad, focus) before the game uses it.
+  button, cursor, look delta, scroll, gamepad, focus, touch) before the game uses it. A
+  finger is a `TouchEvent` (`id`, `phase` of started, moved, ended or cancelled, and the window
+  pixel `x`, `y`): consuming its start keeps the whole finger from the game.
 - `interaction`: `AttackBlockCallback`, `UseBlockCallback`, `PlaceBlockCallback`,
   `UseItemCallback`, `AttackEntityCallback` and `UseEntityCallback`, each `::event()`.
 - `chat`: `ClientSendMessageEvents::{allow_chat, allow_command, modify_chat, modify_command}`,

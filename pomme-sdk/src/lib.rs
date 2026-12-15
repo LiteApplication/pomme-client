@@ -18,6 +18,7 @@ pub mod canvas;
 pub mod capabilities;
 pub mod chat;
 pub mod events;
+pub mod frames;
 pub mod hud;
 pub mod interaction;
 pub mod network;
@@ -36,7 +37,7 @@ pub use bindings::pomme::mods::log::Level;
 pub use bindings::pomme::mods::player::{Effect, LocalPlayer};
 use bindings::pomme::mods::settings::SettingValue;
 use bindings::pomme::mods::{keybinds, log as host_log, settings};
-pub use pomme_sdk_macros::{block, hook, lifecycle, mod_main};
+pub use pomme_sdk_macros::{block, frames, hook, lifecycle, mod_main};
 
 pub mod paths {
     pub const DATA: &str = "/data";
@@ -77,6 +78,10 @@ pub mod hooks {
     pub trait DeclaresChat {}
 
     pub trait DeclaresSound {}
+
+    pub trait DeclaresFramesIn {}
+
+    pub trait DeclaresFramesOut {}
 
     #[diagnostic::on_unimplemented(
         message = "#[block] is used but pomme.mod.json does not declare the hook",

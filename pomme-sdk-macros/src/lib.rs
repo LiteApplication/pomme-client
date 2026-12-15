@@ -11,7 +11,9 @@ use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{Fields, ItemFn, ItemStruct, LitStr, Type, parse_macro_input};
 
-const SUPPORTED_HOOKS: [Hook; 12] = [
+const SUPPORTED_HOOKS: [Hook; 14] = [
+    Hook::FramesIn,
+    Hook::FramesOut,
     Hook::Events,
     Hook::BuildView,
     Hook::FilterInput,
@@ -26,6 +28,7 @@ const SUPPORTED_HOOKS: [Hook; 12] = [
     Hook::Sound,
 ];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
+const FRAMES_HOOKS: [Hook; 2] = [Hook::FramesIn, Hook::FramesOut];
 const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
     ("unload", "ClientLifecycleEvents", "client_stopping"),
     ("tick_start", "ClientTickEvents", "start_client_tick"),
@@ -428,6 +431,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     };
     let handlers = HANDLER_HOOKS
         .iter()
+        .chain(&FRAMES_HOOKS)
         .filter(|hook| manifest.declares(**hook))
         .map(|hook| {
             let has = handler_const(*hook);
@@ -507,8 +511,8 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                block_handler, chat, events, hud, input, interaction, lifecycle, payload_handler,
-                raw_input, screens, sound, tooltip, view, worker_handler,
+                block_handler, chat, events, frames, hud, input, interaction, lifecycle,
+                payload_handler, raw_input, screens, sound, tooltip, view, worker_handler,
             };
 
             #[doc(hidden)]
@@ -558,6 +562,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     }
                 }
             }
+            use ::pomme_sdk::frames::Defaults as _;
             use ::pomme_sdk::hooks::Defaults as _;
             use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
 
@@ -628,6 +633,16 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     call: chat::CommandCall,
                 ) -> ::std::result::Result<(), ::std::string::String> {
                     #run_command
+                }
+            }
+
+            impl frames::Guest for PommeMod {
+                fn on_frame_in(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
+                    PommeMod::__pomme_frames_in(&frame)
+                }
+
+                fn on_frame_out(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
+                    PommeMod::__pomme_frames_out(&frame)
                 }
             }
 
@@ -702,6 +717,56 @@ fn expand_hook(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
             #[doc(hidden)]
             pub fn #hidden(__pomme_arg: &mut #ty) {
                 #handler(__pomme_arg)
+            }
+        }
+
+        const _: fn() = || {
+            fn declared<T: ::pomme_sdk::hooks::#declares>() {}
+            declared::<crate::PommeMod>();
+        };
+    })
+}
+
+/// Marks a function as the mod's handler for the game-phase packet frames
+/// that go one way: `#[frames(inbound)]` for the frames the server sent
+/// (needs the `frames_in` hook) and `#[frames(outbound)]` for the ones that
+/// go to it (needs `frames_out`). The function takes the frame's bytes, the
+/// packet id first, and returns a `FrameVerdict`. It runs on the mod's
+/// `frames` instance, which has its own memory and does not run `register`.
+#[proc_macro_attribute]
+pub fn frames(args: TokenStream, item: TokenStream) -> TokenStream {
+    let direction = parse_macro_input!(args as Ident);
+    let function = parse_macro_input!(item as ItemFn);
+    expand_frames(&direction, &function)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_frames(direction: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
+    let hook = match direction.to_string().as_str() {
+        "inbound" => Hook::FramesIn,
+        "outbound" => Hook::FramesOut,
+        _ => {
+            return Err(syn::Error::new(
+                direction.span(),
+                format!("unknown direction {direction}, expected inbound or outbound"),
+            ));
+        }
+    };
+    let handler = &function.sig.ident;
+    let hidden = format_ident!("__pomme_{}", hook.name());
+    let has = handler_const(hook);
+    let declares = declares_trait(hook);
+    Ok(quote! {
+        #function
+
+        impl crate::PommeMod {
+            #[doc(hidden)]
+            pub const #has: bool = true;
+
+            #[doc(hidden)]
+            pub fn #hidden(__pomme_frame: &[u8]) -> ::pomme_sdk::frames::FrameVerdict {
+                #handler(__pomme_frame)
             }
         }
 

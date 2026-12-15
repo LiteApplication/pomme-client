@@ -24,6 +24,7 @@ use crate::draw::{
     HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
+use crate::frames::FrameFilter;
 use crate::gate::{Grants, ServerEndpoint};
 use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
 use crate::imports::{self, KeyState, ModKeys};
@@ -535,7 +536,7 @@ impl LoadedMod {
         for keybind in &package.manifest.keybinds {
             keys.declare(&keybind.id);
         }
-        let (peers, queues) = WorkerSet::channels(&package.manifest.workers);
+        let (peers, queues) = WorkerSet::channels(&package.manifest.worker_instances());
         let seed = WorkerSeed {
             id: id.to_owned(),
             display_name: package.manifest.display_name().to_owned(),
@@ -1431,13 +1432,29 @@ impl ModHost {
     /// The enabled mods that subscribe to `hook`, in the order they run. A
     /// mod that trapped is no longer listed; the others keep their places.
     pub fn chain(&self, hook: Hook) -> impl Iterator<Item = &str> {
+        self.chained(hook).map(LoadedMod::id)
+    }
+
+    fn chained(&self, hook: Hook) -> impl Iterator<Item = &LoadedMod> {
         self.chains
             .get(&hook)
             .into_iter()
             .flatten()
             .map(|&index| &self.mods[index])
             .filter(move |loaded| loaded.wants(hook))
-            .map(LoadedMod::id)
+    }
+
+    /// What the connection needs to show the frames hooks' mods its frames,
+    /// or `None` when no enabled mod has one.
+    #[must_use]
+    pub fn frame_filter(&self) -> Option<FrameFilter> {
+        let targets = |hook| {
+            self.chained(hook)
+                .filter_map(|loaded| loaded.workers.as_ref()?.frame_target(loaded.id()))
+                .collect::<Vec<_>>()
+        };
+        let (inbound, outbound) = (targets(Hook::FramesIn), targets(Hook::FramesOut));
+        (!inbound.is_empty() || !outbound.is_empty()).then(|| FrameFilter::new(inbound, outbound))
     }
 
     /// The enabled mods in the order lifecycle calls reach them (the order of
@@ -4098,6 +4115,7 @@ mod tests {
         assert_eq!(functions("chat"), ["on-received", "on-send", "run-command"]);
         assert_eq!(functions("chat-control"), ["register-command", "feedback"]);
         assert_eq!(functions("sound"), ["on-sound"]);
+        assert_eq!(functions("frames"), ["on-frame-in", "on-frame-out"]);
         assert_eq!(functions("registry"), ["bind-block", "bind-menu"]);
         assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);
