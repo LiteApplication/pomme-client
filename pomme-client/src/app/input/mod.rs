@@ -11,7 +11,7 @@ use pomme_mods::{Hook, ModHost, ModInput};
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, Touch};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
-use self::touch::{TouchControls, TouchLayout, TouchOutput};
+use self::touch::{MAX_MOD_BUTTONS, TouchControls, TouchLayout, TouchOutput};
 use crate::app::TICK_RATE_MS;
 use crate::app::mod_input::RawInputGate;
 use crate::app::phases::AppPhase;
@@ -1551,6 +1551,28 @@ impl InputState {
         &self.touch
     }
 
+    /// The mod actions that get a touch button, in the order of the Key Binds
+    /// screen, as many as fit.
+    pub fn touch_mod_actions(&self) -> Vec<&DynamicActionDef> {
+        let mut actions: Vec<_> = self.key_bindings.registry().iter().collect();
+        actions.sort_by(|a, b| {
+            a.ui_order
+                .cmp(&b.ui_order)
+                .then_with(|| (a.id.namespace(), a.id.path()).cmp(&(b.id.namespace(), b.id.path())))
+        });
+        actions.truncate(MAX_MOD_BUTTONS);
+        actions
+    }
+
+    pub fn touch_layout(&self, width: f32, height: f32, gs: f32) -> TouchLayout {
+        TouchLayout {
+            width,
+            height,
+            gs,
+            mod_actions: self.touch_mod_actions().len(),
+        }
+    }
+
     /// Gameplay gestures target actions independently of physical bindings;
     /// screen touches remain pointer events.
     fn apply_touch(&mut self, out: Vec<TouchOutput>) {
@@ -1579,6 +1601,15 @@ impl InputState {
                     self.touch_actions_down.insert(action);
                     self.recent_actions.insert(action, true);
                     self.tap_releases.push(action);
+                }
+                TouchOutput::ModAction(index) => {
+                    let id = self
+                        .touch_mod_actions()
+                        .get(index)
+                        .map(|def| def.id.clone());
+                    if let Some(id) = id {
+                        self.tap_dynamic_action(&id);
+                    }
                 }
                 TouchOutput::Hotbar(slot) => self.select_hotbar(slot),
                 TouchOutput::PointerMove(p) => self.on_cursor_moved(p.x, p.y),
@@ -2175,6 +2206,18 @@ mod binding_lookup_tests {
         assert!(input.dynamic_action_held(id));
         input.on_key(KeyCode::KeyG, ElementState::Released, false);
         assert!(!input.dynamic_action_held(id));
+    }
+
+    #[test]
+    fn a_touch_button_taps_the_mod_action_in_its_place_in_the_list() {
+        let mut input = InputState::released();
+        let first = register_mod_action(&mut input, "mymod:aaa", vec![]);
+        let second = register_mod_action(&mut input, "mymod:bbb", vec![]);
+        assert_eq!(input.touch_mod_actions().len(), 2);
+        input.apply_touch(vec![TouchOutput::ModAction(1)]);
+        assert!(input.dynamic_action_just_pressed(second.id()));
+        assert!(!input.dynamic_action_just_pressed(first.id()));
+        input.apply_touch(vec![TouchOutput::ModAction(7)]);
     }
 
     #[test]
