@@ -289,6 +289,10 @@ pub struct EntityRenderInfo {
     /// Vanilla `StriderRenderer`'s `SimpleEquipmentLayer`: the saddle
     /// item's `strider_saddle` layers, adults only.
     pub saddle: Option<ArmorRenderInfo>,
+    /// Vanilla `ZombieNautilusRenderer`'s `NAUTILUS_BODY`
+    /// `SimpleEquipmentLayer`.
+    pub nautilus_body: Option<ArmorRenderInfo>,
+    pub nautilus: entity_model::NautilusAnims,
     /// Vanilla `isVehicle`, `StriderRenderState.isRidden`.
     pub is_ridden: bool,
     pub bee: entity_model::BeeAnims,
@@ -436,6 +440,8 @@ impl Default for EntityRenderInfo {
             happy_ghast_harness: None,
             happy_ghast: entity_model::HappyGhastAnims::default(),
             saddle: None,
+            nautilus_body: None,
+            nautilus: entity_model::NautilusAnims::default(),
             is_ridden: false,
             bee: entity_model::BeeAnims::default(),
             fox: entity_model::FoxAnims::default(),
@@ -614,6 +620,8 @@ struct ArmorAssetDef {
     llama_body: Vec<ArmorLayerDef>,
     happy_ghast_body: Vec<ArmorLayerDef>,
     strider_saddle: Vec<ArmorLayerDef>,
+    nautilus_body: Vec<ArmorLayerDef>,
+    nautilus_saddle: Vec<ArmorLayerDef>,
 }
 
 struct ArmorTextureLayer {
@@ -659,6 +667,8 @@ struct ArmorAsset {
     llama_body: Vec<ArmorTextureLayer>,
     happy_ghast_body: Vec<ArmorTextureLayer>,
     strider_saddle: Vec<ArmorTextureLayer>,
+    nautilus_body: Vec<ArmorTextureLayer>,
+    nautilus_saddle: Vec<ArmorTextureLayer>,
 }
 
 struct ArmorMesh {
@@ -681,6 +691,8 @@ struct ArmorMeshes {
     happy_ghast_harness: [ArmorMesh; 2],
     /// `STRIDER_SADDLE`.
     strider_saddle: ArmorMesh,
+    nautilus_armor: ArmorMesh,
+    nautilus_saddle: ArmorMesh,
     /// `ELYTRA` and `ELYTRA_BABY`.
     elytra: [ArmorMesh; 2],
 }
@@ -719,6 +731,7 @@ pub const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// constructor asserts the pools line up.
 pub const CHICKEN_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 pub const COW_VARIANT_ORDER: &[&str] = &["temperate", "cold", "warm"];
+pub const ZOMBIE_NAUTILUS_VARIANT_ORDER: &[&str] = &["temperate", "warm"];
 /// Wolf pool interleaves 3 state textures (wild/tame/angry) per variant.
 pub const WOLF_VARIANT_ORDER: &[&str] = &[
     "pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped",
@@ -743,6 +756,7 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
     match kind {
         EntityKind::Chicken => Some(CHICKEN_VARIANT_ORDER.len()),
         EntityKind::Cow => Some(COW_VARIANT_ORDER.len()),
+        EntityKind::ZombieNautilus => Some(ZOMBIE_NAUTILUS_VARIANT_ORDER.len()),
         EntityKind::Wolf => Some(WOLF_VARIANT_ORDER.len() * 3),
         EntityKind::Cat => Some(CAT_VARIANT_ORDER.len()),
         _ => None,
@@ -909,12 +923,16 @@ fn load_armor_asset_defs(resources: &dyn ResourceManager) -> HashMap<String, Arm
             let llama_body = layers("llama_body");
             let happy_ghast_body = layers("happy_ghast_body");
             let strider_saddle = layers("strider_saddle");
+            let nautilus_body = layers("nautilus_body");
+            let nautilus_saddle = layers("nautilus_saddle");
             (!humanoid.is_empty()
                 || !leggings.is_empty()
                 || !wings.is_empty()
                 || !llama_body.is_empty()
                 || !happy_ghast_body.is_empty()
-                || !strider_saddle.is_empty())
+                || !strider_saddle.is_empty()
+                || !nautilus_body.is_empty()
+                || !nautilus_saddle.is_empty())
             .then_some((
                 id,
                 ArmorAssetDef {
@@ -924,6 +942,8 @@ fn load_armor_asset_defs(resources: &dyn ResourceManager) -> HashMap<String, Arm
                     llama_body,
                     happy_ghast_body,
                     strider_saddle,
+                    nautilus_body,
+                    nautilus_saddle,
                 },
             ))
         })
@@ -982,6 +1002,8 @@ fn load_armor_assets(
                     llama_body: def.llama_body.into_iter().map(build).collect(),
                     happy_ghast_body: def.happy_ghast_body.into_iter().map(build).collect(),
                     strider_saddle: def.strider_saddle.into_iter().map(build).collect(),
+                    nautilus_body: def.nautilus_body.into_iter().map(build).collect(),
+                    nautilus_saddle: def.nautilus_saddle.into_iter().map(build).collect(),
                 },
             )
         })
@@ -1020,6 +1042,8 @@ fn build_armor_meshes(device: &rhi::backend::Device) -> ArmorMeshes {
             build_armor_mesh(device, entity_model::bake_happy_ghast_harness_model(baby))
         }),
         strider_saddle: build_armor_mesh(device, entity_model::bake_strider_model()),
+        nautilus_armor: build_armor_mesh(device, entity_model::bake_nautilus_armor_model()),
+        nautilus_saddle: build_armor_mesh(device, entity_model::bake_nautilus_saddle_model()),
         elytra: [false, true]
             .map(|baby| build_armor_mesh(device, entity_model::bake_elytra_model(baby))),
     }
@@ -1035,6 +1059,8 @@ fn destroy_armor_assets(device: &rhi::backend::Device, assets: &mut HashMap<Stri
             .chain(asset.llama_body)
             .chain(asset.happy_ghast_body)
             .chain(asset.strider_saddle)
+            .chain(asset.nautilus_body)
+            .chain(asset.nautilus_saddle)
     }) {
         layer.texture.destroy(device);
         layer.set.destroy(device);
@@ -1164,6 +1190,7 @@ enum AnimationType {
     Phantom,
     Guardian,
     Creaking,
+    Nautilus,
     Warden,
     Breeze,
     WindCharge,
@@ -2814,6 +2841,11 @@ fn mob_definitions() -> Vec<MobDef> {
     const WARDEN_SPOTS_2_TEX: &[&[ResourceId]] = tex_table!("warden" => "warden_pulsating_spots_2");
     const WARDEN_HEART_TEX: &[&[ResourceId]] = tex_table!("warden" => "warden_heart");
     const CREAKING_EYES_TEX: &[&[ResourceId]] = tex_table!("creaking" => "creaking_eyes");
+    const NAUTILUS_TEX: &[&[ResourceId]] = tex_table!("nautilus" => "nautilus");
+    const NAUTILUS_BABY_TEX: &[&[ResourceId]] = tex_table!("nautilus" => "nautilus_baby");
+    const ZOMBIE_NAUTILUS_TEX: &[&[ResourceId]] = tex_table!("nautilus" => "zombie_nautilus");
+    const ZOMBIE_NAUTILUS_CORAL_TEX: &[&[ResourceId]] =
+        tex_table!("nautilus" => "zombie_nautilus_coral");
     const ELDER_GUARDIAN_TEX: &[&[ResourceId]] = tex_table!("guardian" => "guardian_elder");
     const TRIDENT_TEX: &[&[ResourceId]] = &[&[
         resource_id!("minecraft:textures/entity/trident/trident.png"),
@@ -2932,30 +2964,39 @@ fn mob_definitions() -> Vec<MobDef> {
                 opaque(entity_model::bake_creaking_model(), CREAKING_TEX, 64),
             )
         },
-        // `BreezeRenderer`: the wind and eyes layers draw in the order they
-        // were added.
+        // `NautilusRenderer`.
         MobDef {
-            adult_overlays: vec![
-                wind(entity_model::bake_breeze_wind_model(), BREEZE_WIND_TEX, 128),
-                eyes(entity_model::bake_breeze_eyes_model(), BREEZE_EYES_TEX, 32),
-            ],
+            baby: Some(opaque(
+                entity_model::bake_baby_nautilus_model(),
+                NAUTILUS_BABY_TEX,
+                64,
+            )),
             ..single(
-                EntityKind::Breeze,
-                AnimationType::Breeze,
-                translucent(entity_model::bake_breeze_model(), BREEZE_TEX, 32),
+                EntityKind::Nautilus,
+                AnimationType::Nautilus,
+                opaque(entity_model::bake_nautilus_model(), NAUTILUS_TEX, 128),
             )
         },
-        // `WindChargeRenderer`, for the player's charge and the breeze's.
-        single(
-            EntityKind::WindCharge,
-            AnimationType::WindCharge,
-            wind(entity_model::bake_wind_charge_model(), WIND_CHARGE_TEX, 64),
-        ),
-        single(
-            EntityKind::BreezeWindCharge,
-            AnimationType::WindCharge,
-            wind(entity_model::bake_wind_charge_model(), WIND_CHARGE_TEX, 64),
-        ),
+        // `ZombieNautilusRenderer`: the warm variant swaps in the coral mesh.
+        MobDef {
+            kind: EntityKind::ZombieNautilus,
+            anim: AnimationType::Nautilus,
+            adult: vec![
+                opaque(
+                    entity_model::bake_nautilus_model(),
+                    ZOMBIE_NAUTILUS_TEX,
+                    128,
+                ),
+                opaque(
+                    entity_model::bake_zombie_nautilus_coral_model(),
+                    ZOMBIE_NAUTILUS_CORAL_TEX,
+                    128,
+                ),
+            ],
+            baby: None,
+            adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
         // `GuardianRenderer` and `ElderGuardianRenderer`.
         single(
             EntityKind::Guardian,
@@ -3442,7 +3483,28 @@ impl EntityRenderer {
                 let layers = self.equipment_layers(harness, |asset| &asset.happy_ghast_body);
                 self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
             }
-            if let Some(saddle) = v.info.saddle.as_ref().filter(|_| !v.info.is_baby) {
+            if let Some(armor) = v.info.nautilus_body.as_ref().filter(|_| !v.info.is_baby) {
+                let mesh = &self.armor_meshes.nautilus_armor;
+                let layers = self.equipment_layers(armor, |asset| &asset.nautilus_body);
+                self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
+            }
+            if let Some(saddle) = v.info.saddle.as_ref().filter(|_| {
+                !v.info.is_baby
+                    && matches!(
+                        v.info.entity_kind,
+                        EntityKind::Nautilus | EntityKind::ZombieNautilus
+                    )
+            }) {
+                let mesh = &self.armor_meshes.nautilus_saddle;
+                let layers = self.equipment_layers(saddle, |asset| &asset.nautilus_saddle);
+                self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
+            }
+            if let Some(saddle) = v
+                .info
+                .saddle
+                .as_ref()
+                .filter(|_| !v.info.is_baby && v.info.entity_kind == EntityKind::Strider)
+            {
                 let mesh = &self.armor_meshes.strider_saddle;
                 let layers = self.equipment_layers(saddle, |asset| &asset.strider_saddle);
                 self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
@@ -3824,6 +3886,15 @@ impl EntityRenderer {
                 info.walk_anim_pos,
                 info.walk_anim_speed,
                 &info.creaking,
+            ),
+            AnimationType::Nautilus => entity_model::compute_nautilus_anim(
+                model,
+                info.head_x_rot_deg,
+                local_head_y,
+                info.walk_anim_pos,
+                info.walk_anim_speed,
+                info.age_in_ticks,
+                &info.nautilus,
             ),
             AnimationType::Guardian => entity_model::compute_guardian_anim(
                 model,
@@ -4653,6 +4724,8 @@ impl EntityRenderer {
             .chain([&mut self.armor_meshes.baby_llama_decor])
             .chain(self.armor_meshes.happy_ghast_harness.iter_mut())
             .chain([&mut self.armor_meshes.strider_saddle])
+            .chain([&mut self.armor_meshes.nautilus_armor])
+            .chain([&mut self.armor_meshes.nautilus_saddle])
             .chain(self.armor_meshes.elytra.iter_mut())
         {
             std::mem::take(&mut mesh.vertex_buffer).destroy(device);
