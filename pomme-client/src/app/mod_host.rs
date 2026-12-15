@@ -5,8 +5,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use pomme_block::BlockState;
 use pomme_mods::{
     BlockChange, ChatMessage, EntitySpawn, Hook, KeyState, KeybindDecl, Manifest, ModEvent,
-    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth, REGISTER_CHANNEL, ReloadReport,
-    StagedReload, UNREGISTER_CHANNEL, decode_channels,
+    ModHost, ModSettings, PlaybackEvent, PlayerExperience, PlayerHealth, REGISTER_CHANNEL,
+    ReloadReport, SettingDecl, SettingValue, StagedReload, UNREGISTER_CHANNEL, decode_channels,
 };
 use pomme_protocol::serverbound::GamePacket;
 
@@ -149,6 +149,20 @@ fn mod_name(manifest: &Manifest) -> String {
     manifest.display_name().to_owned()
 }
 
+fn setting_values(settings: &ModSettings) -> Vec<(SettingDecl, SettingValue)> {
+    settings
+        .decls()
+        .iter()
+        .map(|decl| {
+            let value = settings
+                .get(&decl.id)
+                .cloned()
+                .unwrap_or_else(|| decl.default_value());
+            (decl.clone(), value)
+        })
+        .collect()
+}
+
 /// What the Mods screens show: every mod that loaded, every one that is
 /// installed but not running, and every one that failed to load, plus the run
 /// order of each hook.
@@ -164,19 +178,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 ModStatus::Stopped(reason.to_owned())
             }),
             verification: Some(entry.verification.clone()),
-            settings: entry
-                .settings
-                .decls()
-                .iter()
-                .map(|decl| {
-                    let value = entry
-                        .settings
-                        .get(&decl.id)
-                        .cloned()
-                        .unwrap_or_else(|| decl.default_value());
-                    (decl.clone(), value)
-                })
-                .collect(),
+            settings: setting_values(entry.settings),
             depends: depends(entry.manifest),
             capabilities: mods.capabilities(&entry.manifest.id),
             reload_error: entry.reload_error.map(str::to_owned),
@@ -184,6 +186,11 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .block_problems
                 .iter()
                 .map(ToString::to_string)
+                .collect(),
+            timings: mods
+                .mod_timings(&entry.manifest.id)
+                .into_iter()
+                .map(|(kind, stats)| (kind.label(), stats))
                 .collect(),
         })
         .collect();
@@ -207,6 +214,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            timings: Vec::new(),
         }
     }));
     rows.extend(mods.inactive().map(|entry| {
@@ -221,7 +229,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 (false, None, None) => ModStatus::TurnedOff,
             },
             verification: Some(entry.verification.clone()),
-            settings: Vec::new(),
+            settings: entry.settings.map(setting_values).unwrap_or_default(),
             depends: depends(entry.manifest),
             capabilities: mods.capabilities(&entry.manifest.id),
             reload_error: entry.reload_error.map(str::to_owned),
@@ -230,6 +238,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            timings: Vec::new(),
         }
     }));
     rows.extend(mods.load_failures().iter().map(|failure| ModRow {
@@ -243,6 +252,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         capabilities: Vec::new(),
         reload_error: mods.reload_error(&failure.id).map(str::to_owned),
         block_problems: Vec::new(),
+        timings: Vec::new(),
     }));
     rows.sort_by_key(|row| row.name.to_lowercase());
 
@@ -291,6 +301,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         rows,
         orders,
         shared_keys,
+        pinned: mods.order().pins().to_vec(),
         needs_server: mods.mods_needing_server(),
     }
 }
@@ -330,9 +341,9 @@ pub fn apply_mod_requests(core: &mut AppCore) {
                     load_enabled(&mut core.input, &mut core.mods);
                 })
                 .map_err(|error| error.to_string()),
-            ModRequest::Trust(key_id) => core
+            ModRequest::Trust { key_id, label } => core
                 .mods
-                .trust_key(&key_id, None)
+                .trust_key(&key_id, label)
                 .map_err(|error| error.to_string()),
             ModRequest::Untrust(key_id) => core
                 .mods
@@ -369,6 +380,10 @@ pub fn apply_mod_requests(core: &mut AppCore) {
                 .mods
                 .move_in_order(hook, &id, earlier)
                 .map(drop)
+                .map_err(|error| error.to_string()),
+            ModRequest::Pin { id, pinned } => core
+                .mods
+                .set_pinned(&id, pinned)
                 .map_err(|error| error.to_string()),
             ModRequest::ResetOrder(hook) => core
                 .mods
@@ -469,6 +484,7 @@ pub fn update_mods(core: &mut AppCore) {
             core.mod_reloads.request(id);
         }
     }
+    core.mods.refresh_settings();
     core.mod_reloads.start(&core.mods);
     for staged in core.mod_reloads.finished() {
         finish_reload(
