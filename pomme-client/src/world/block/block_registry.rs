@@ -95,6 +95,10 @@ impl BlockDefinitions {
         self.dynamic.borrow_mut().bind_block(name, state_id)
     }
 
+    pub fn set_server_state_count(&self, count: u32) {
+        self.dynamic.borrow_mut().set_server_state_count(count);
+    }
+
     pub fn unload_block(&self, name: &str) -> bool {
         self.dynamic.borrow_mut().unload_block(name)
     }
