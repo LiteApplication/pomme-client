@@ -147,7 +147,12 @@ fn events_the_client_has_not_applied_can_be_cancelled_and_the_others_cannot() {
             z: 0.0,
         })
     };
-    let experience = |level| ModEvent::PlayerExperience(PlayerExperience { progress: 0.0, level });
+    let experience = |level| {
+        ModEvent::PlayerExperience(PlayerExperience {
+            progress: 0.0,
+            level,
+        })
+    };
     let host = &mut installed.host;
     assert!(host.event(&block("minecraft:bedrock")).consumed());
     assert!(!host.event(&block("minecraft:stone")).consumed());
@@ -170,6 +175,23 @@ fn events_the_client_has_not_applied_can_be_cancelled_and_the_others_cannot() {
             "health 0 0",
         ]
     );
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn a_reload_keeps_cancelling_events_with_the_new_listeners() {
+    let mut installed = install(EXAMPLE, &build(EXAMPLE, "veto"));
+    let bat = ModEvent::EntitySpawned(EntitySpawn {
+        id: 3,
+        kind: "minecraft:bat".into(),
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+    assert!(installed.host.event(&bat).consumed());
+    installed.host.reload(EXAMPLE).expect("reloads");
+    assert!(installed.host.event(&bat).consumed());
+    assert_eq!(disabled_reason(&installed.host), None);
 }
 
 #[test]

@@ -9,8 +9,8 @@ pub mod menu_click;
 pub mod skin;
 pub mod tab_list;
 
-use glam::{dvec2, dvec3};
 use exhaustion::{DAMAGE_EXHAUSTION, ExhaustionEstimate, Food, Travel};
+use glam::{dvec2, dvec3};
 use inventory::Inventory;
 
 use crate::attribute::{AttributeKind, AttributeMap};

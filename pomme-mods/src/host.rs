@@ -14,6 +14,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::block_cache::CacheQuery;
 use crate::blocks::{BlockProblem, CacheValue};
+use crate::cancel::ActionResult;
 use crate::capabilities::{self, ModCaps, PickPoll};
 use crate::chat::{self, ChatControl, CommandClaims};
 use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
@@ -23,7 +24,6 @@ use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
     HudDrawn, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
-use crate::cancel::ActionResult;
 use crate::events::{EventCall, ModEvent};
 use crate::frames::{FrameFilter, FrameTargets};
 use crate::gate::{Grants, ServerEndpoint};
