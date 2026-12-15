@@ -1,0 +1,58 @@
+# The guard example mod: its client command answers with local feedback, a chat
+# line with the forbidden word never reaches the server, and a game message that
+# starts with [shout] is rewritten before it shows.
+pomme_only = true
+mods = ["guard"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 2 }
+
+[[step]]
+chat = "/guard status"
+
+[[step]]
+expect = { chat = "guard is on" }
+timeout_ms = 15000
+
+[[step]]
+chat = "/guard nonsense"
+
+[[step]]
+expect = { chat = "usage: /guard" }
+
+[[step]]
+chat = "this one is forbidden"
+
+[[step]]
+chat = "this one is allowed"
+
+[[step]]
+expect = { chat = "this one is allowed" }
+timeout_ms = 15000
+
+[[step]]
+chat = "/tellraw @s \"[shout] hello there\""
+
+[[step]]
+expect = { chat = "[SHOUT] HELLO THERE" }
+timeout_ms = 15000
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "chat"
+keep_chat = true
+
+[[step]]
+chat = "/guard off"
+
+[[step]]
+chat = "/tellraw @s \"[shout] quiet\""
+
+[[step]]
+expect = { chat = "[shout] quiet" }
+timeout_ms = 15000

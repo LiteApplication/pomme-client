@@ -4470,7 +4470,11 @@ mod tests {
             texts(&chat.suggestions),
             vec!["gamemode", "gamerule", "guard", "msg", "time"]
         );
-        assert!(chat.client_command_completions("guard on", 8).list.is_empty());
+        assert!(
+            chat.client_command_completions("guard on", 8)
+                .list
+                .is_empty()
+        );
         assert!(chat.client_command_completions("g", 0).list.is_empty());
     }
 

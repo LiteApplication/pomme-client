@@ -13,6 +13,7 @@ pub mod mod_host;
 pub(crate) mod mod_hud;
 pub(crate) mod mod_input;
 pub(crate) mod mod_screens;
+pub(crate) mod mod_sound;
 pub(crate) mod phantom;
 pub mod phases;
 mod sniffer;
