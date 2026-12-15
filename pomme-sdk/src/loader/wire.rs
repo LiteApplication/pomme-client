@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// The longest string vanilla reads from a packet, in characters, which is up to three bytes each.
+/// The longest string vanilla reads from a packet, in characters, which is up
+/// to three bytes each.
 const MAX_STRING_BYTES: usize = 32_767 * 3;
 const VARINT_BYTES: usize = 5;
 const CONTINUE_BIT: u8 = 0x80;
@@ -177,7 +178,10 @@ mod tests {
         assert_eq!(read(&[0x80, 0x01]), Ok(128));
         assert_eq!(read(&[0xff, 0xff, 0x7f]), Ok(2_097_151));
         assert_eq!(read(&[0xfd, 0xff, 0xff, 0xff, 0x0f]), Ok(-3));
-        assert_eq!(read(&[0x80, 0x80, 0x80, 0x80, 0x80]), Err(WireError::VarIntTooLong));
+        assert_eq!(
+            read(&[0x80, 0x80, 0x80, 0x80, 0x80]),
+            Err(WireError::VarIntTooLong)
+        );
         assert_eq!(read(&[0x80]), Err(WireError::Truncated));
     }
 
@@ -193,16 +197,29 @@ mod tests {
 
     #[test]
     fn an_identifier_without_a_namespace_is_vanillas() {
-        assert_eq!(Reader::new(b"\x05stone").identifier().as_deref(), Ok("minecraft:stone"));
-        assert_eq!(Reader::new(b"\x09gems:ruby").identifier().as_deref(), Ok("gems:ruby"));
+        assert_eq!(
+            Reader::new(b"\x05stone").identifier().as_deref(),
+            Ok("minecraft:stone")
+        );
+        assert_eq!(
+            Reader::new(b"\x09gems:ruby").identifier().as_deref(),
+            Ok("gems:ruby")
+        );
         assert_eq!(named("", "stone"), "minecraft:stone");
         assert_eq!(named("gems", "ruby"), "gems:ruby");
     }
 
     #[test]
     fn a_count_cannot_promise_more_than_the_packet_holds() {
-        assert_eq!(Reader::new(&[0x05, 0x01]).count(), Err(WireError::Truncated));
-        assert!(Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]).count().is_err());
+        assert_eq!(
+            Reader::new(&[0x05, 0x01]).count(),
+            Err(WireError::Truncated)
+        );
+        assert!(
+            Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f])
+                .count()
+                .is_err()
+        );
         assert_eq!(Reader::new(&[0x01, 0x01]).count(), Ok(1));
     }
 

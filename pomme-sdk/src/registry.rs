@@ -80,16 +80,17 @@ pub fn bound_items() -> Vec<(String, u32)> {
     registry::bound_items()
 }
 
-/// How many states each block the client knows has: the vanilla blocks of the connection's
-/// version in registry order, then the blocks of the installed mods. A loader's registry sync names
-/// the blocks by raw id without their states, so a bridge adds these up (see `loader::plan`).
+/// How many states each block the client knows has: the vanilla blocks of the
+/// connection's version in registry order, then the blocks of the installed
+/// mods. A loader's registry sync names the blocks by raw id without their
+/// states, so a bridge adds these up (see `loader::plan`).
 #[must_use]
 pub fn state_counts() -> Vec<(String, u32)> {
     registry::state_counts()
 }
 
-/// The properties, with their values in the order the states are numbered, that an installed
-/// mod's block file declares for `block` (`<mod id>:<block id>`).
+/// The properties, with their values in the order the states are numbered, that
+/// an installed mod's block file declares for `block` (`<mod id>:<block id>`).
 #[must_use]
 pub fn declared_layout(block: &str) -> Option<Vec<(String, Vec<String>)>> {
     registry::declared_layout(block)

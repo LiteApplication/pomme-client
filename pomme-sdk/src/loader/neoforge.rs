@@ -1,13 +1,16 @@
 //! NeoForge's frozen registry sync, read from the layouts its source writes
-//! (`FrozenRegistrySyncStartPayload`, `FrozenRegistryPayload`, `RegistrySnapshot`). It runs in the
-//! configuration phase as the server's `SyncRegistries` task, which ends when the client sends
+//! (`FrozenRegistrySyncStartPayload`, `FrozenRegistryPayload`,
+//! `RegistrySnapshot`). It runs in the configuration phase as the server's
+//! `SyncRegistries` task, which ends when the client sends
 //! `neoforge:frozen_registry_sync_completed` back.
 //!
-//! `neoforge:frozen_registry_sync_start` is a varint count and that many identifiers: the registries
-//! to expect. `neoforge:frozen_registry` is one registry: its identifier, then a varint count and
-//! pairs of (varint raw id, identifier) for its entries, then a varint count and pairs of
-//! (alias identifier, identifier it stands for). `neoforge:frozen_registry_sync_completed` is empty.
-//! An identifier is a string (`ns:path`).
+//! `neoforge:frozen_registry_sync_start` is a varint count and that many
+//! identifiers: the registries to expect. `neoforge:frozen_registry` is one
+//! registry: its identifier, then a varint count and pairs of (varint raw id,
+//! identifier) for its entries, then a varint count and pairs of
+//! (alias identifier, identifier it stands for).
+//! `neoforge:frozen_registry_sync_completed` is empty. An identifier is a
+//! string (`ns:path`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -68,9 +71,9 @@ pub fn parse_frozen(body: &[u8]) -> Result<Frozen, WireError> {
     })
 }
 
-/// Collects the registries the server sends, binds them when it says it is done and answers it.
-/// The manifest declares `SYNC_START`, `FROZEN_REGISTRY` and `SYNC_COMPLETED` under the
-/// `neoforge` namespace.
+/// Collects the registries the server sends, binds them when it says it is done
+/// and answers it. The manifest declares `SYNC_START`, `FROZEN_REGISTRY` and
+/// `SYNC_COMPLETED` under the `neoforge` namespace.
 pub fn install() {
     let received = Rc::new(RefCell::new(Registries::new()));
     let start = Rc::clone(&received);
@@ -84,7 +87,9 @@ pub fn install() {
     ClientPlayNetworking::register_global_receiver(channel(FROZEN_REGISTRY), move |body| {
         match parse_frozen(body) {
             Ok(registry) => {
-                frozen.borrow_mut().insert(registry.registry, registry.entries);
+                frozen
+                    .borrow_mut()
+                    .insert(registry.registry, registry.entries);
             }
             Err(error) => warn(&format!("a frozen registry cannot be read: {error}")),
         }

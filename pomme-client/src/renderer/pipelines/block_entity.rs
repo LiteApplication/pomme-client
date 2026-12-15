@@ -41,7 +41,8 @@ pub struct BlockEntityRenderInfo {
 /// A block drawn by an animated model of a mod.
 pub struct ModModelRender {
     pub pos: BlockPos,
-    /// The turn about the block's centre, clockwise from above, of a model drawn facing north.
+    /// The turn about the block's centre, clockwise from above, of a model
+    /// drawn facing north.
     pub yaw: f32,
     /// The model's `mod id:name`.
     pub model: String,
@@ -294,7 +295,8 @@ fn model_matrix(
     }
 }
 
-/// The turn of a block-sized model is about this point of its block-local space.
+/// The turn of a block-sized model is about this point of its block-local
+/// space.
 const BLOCK_CENTER: glam::Vec3 = glam::Vec3::new(0.5, 0.0, 0.5);
 
 /// One part's draw constants, the shared entity shader's push block: its

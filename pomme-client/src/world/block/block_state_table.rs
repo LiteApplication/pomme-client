@@ -7,8 +7,6 @@ use std::collections::HashMap;
 use pomme_block::BlockState;
 use pomme_mods::BlockCache;
 
-use crate::app::mod_host::namespaced;
-
 use super::dynamic_blocks::{DynamicStates, EntityModelBlock, SoundOverrides};
 use super::render_assets::StateRender;
 use super::{
@@ -16,6 +14,7 @@ use super::{
     NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
     block_data_slot, build_table, find_sibling,
 };
+use crate::app::mod_host::namespaced;
 
 /// A cheap, immutable handle to one cached version-selected state-ID table.
 /// Aliases share data; unsupported protocols use the native table.
@@ -134,8 +133,9 @@ impl BlockStateTable {
         self.table.len()
     }
 
-    /// How many states each vanilla block has, in registry order, for the loaders' registry sync
-    /// (a block's first state is the number of states before it).
+    /// How many states each vanilla block has, in registry order, for the
+    /// loaders' registry sync (a block's first state is the number of states
+    /// before it).
     pub(crate) fn vanilla_state_counts(self) -> Vec<(String, u32)> {
         self.table
             .chunk_by(|a, b| a.id == b.id)

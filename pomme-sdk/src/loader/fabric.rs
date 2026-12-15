@@ -1,18 +1,21 @@
 //! Fabric API's registry sync (`fabric-registry-sync-v0`), read from the
 //! layouts its source writes.
 //!
-//! Fabric 1.20.5 to 1.21.x sends the body in slices on `fabric:registry/sync/direct`, 1 MiB at
-//! most, and ends it with an empty slice; 26.x sends it whole on `fabric:registry/sync`. Either way
-//! the client answers `fabric:registry/sync/complete` with an empty payload, and the server waits
-//! for that before it ends the configuration phase.
+//! Fabric 1.20.5 to 1.21.x sends the body in slices on
+//! `fabric:registry/sync/direct`, 1 MiB at most, and ends it with an empty
+//! slice; 26.x sends it whole on `fabric:registry/sync`. Either way the client
+//! answers `fabric:registry/sync/complete` with an empty payload, and the
+//! server waits for that before it ends the configuration phase.
 //!
-//! The body is a varint count of registry namespaces. Each has its namespace (the empty string for
-//! `minecraft`), a varint count of registries, and per registry: its path, an attribute byte
-//! (bit 0 is `OPTIONAL`; the 1.21.1 layout has none), a varint count of entry namespaces, and
-//! per entry namespace its name, a varint count of bulks, and per bulk the raw id of its first
-//! entry minus the raw id of the last entry before it (the previous bulk's, in any entry namespace
-//! of the registry, 0 at the start of a registry; it may be negative), a varint size and the
-//! entries' paths in raw id order.
+//! The body is a varint count of registry namespaces. Each has its namespace
+//! (the empty string for `minecraft`), a varint count of registries, and per
+//! registry: its path, an attribute byte (bit 0 is `OPTIONAL`; the 1.21.1
+//! layout has none), a varint count of entry namespaces, and
+//! per entry namespace its name, a varint count of bulks, and per bulk the raw
+//! id of its first entry minus the raw id of the last entry before it (the
+//! previous bulk's, in any entry namespace of the registry, 0 at the start of a
+//! registry; it may be negative), a varint size and the entries' paths in raw
+//! id order.
 
 use std::cell::RefCell;
 
@@ -29,7 +32,8 @@ pub const DIRECT: &str = "registry/sync/direct";
 /// What the client answers when it has the sync.
 pub const COMPLETE: &str = "registry/sync/complete";
 
-/// The most a sync may add up to; a registry of a heavily modded server is a few hundred KiB.
+/// The most a sync may add up to; a registry of a heavily modded server is a
+/// few hundred KiB.
 pub const MAX_BODY_BYTES: usize = 16 << 20;
 
 #[must_use]
@@ -37,8 +41,9 @@ pub const fn channel(path: &'static str) -> Identifier {
     Identifier::new(NAMESPACE, path)
 }
 
-/// Reads a sync body, with or without the attribute byte after each registry's path: the layout
-/// with it is tried first, and the one without it only when that fails to read every byte.
+/// Reads a sync body, with or without the attribute byte after each registry's
+/// path: the layout with it is tried first, and the one without it only when
+/// that fails to read every byte.
 pub fn parse_sync(body: &[u8]) -> Result<Registries, WireError> {
     parse_with(body, true).or_else(|_| parse_with(body, false))
 }
@@ -74,7 +79,12 @@ fn read_entries(reader: &mut Reader<'_>, registry: &str) -> Result<Entries, Wire
             for _ in 0..size {
                 current += 1;
                 let path = reader.utf()?;
-                insert(&mut entries, registry, raw_id(current)?, named(&namespace, path))?;
+                insert(
+                    &mut entries,
+                    registry,
+                    raw_id(current)?,
+                    named(&namespace, path),
+                )?;
             }
             last = current;
         }
@@ -89,7 +99,8 @@ pub struct DirectAssembler {
 }
 
 impl DirectAssembler {
-    /// Takes one slice. An empty one ends the sync, which is then read; the assembler starts over.
+    /// Takes one slice. An empty one ends the sync, which is then read; the
+    /// assembler starts over.
     pub fn push(&mut self, slice: &[u8]) -> Result<Option<Registries>, WireError> {
         if !slice.is_empty() {
             if self.body.len() + slice.len() > MAX_BODY_BYTES {
@@ -103,8 +114,9 @@ impl DirectAssembler {
     }
 }
 
-/// Listens for the sync on both channels, binds it and answers the server. The manifest declares
-/// `SYNC`, `DIRECT` and `COMPLETE` under the `fabric` namespace.
+/// Listens for the sync on both channels, binds it and answers the server. The
+/// manifest declares `SYNC`, `DIRECT` and `COMPLETE` under the `fabric`
+/// namespace.
 pub fn install() {
     ClientPlayNetworking::register_global_receiver(channel(SYNC), |body| {
         finish(parse_sync(body));
@@ -119,8 +131,9 @@ pub fn install() {
     });
 }
 
-/// The server holds the configuration phase until it hears `COMPLETE`, so it is sent even when the
-/// sync could not be read: the player joins, and the mod blocks stay unavailable.
+/// The server holds the configuration phase until it hears `COMPLETE`, so it is
+/// sent even when the sync could not be read: the player joins, and the mod
+/// blocks stay unavailable.
 fn finish(sync: Result<Registries, WireError>) {
     match sync {
         Ok(registries) => plan::bind(&registries),
@@ -137,7 +150,8 @@ mod tests {
     use super::*;
 
     const SYNC_26: &str = include_str!("../../tests/fixtures/loader/fabric_sync.hex");
-    const DIRECT_1_21_1: &str = include_str!("../../tests/fixtures/loader/fabric_direct_legacy.hex");
+    const DIRECT_1_21_1: &str =
+        include_str!("../../tests/fixtures/loader/fabric_direct_legacy.hex");
 
     fn names(registries: &Registries, registry: &str) -> Vec<(u32, String)> {
         registries[registry]
@@ -167,7 +181,12 @@ mod tests {
         let registries = parse_sync(&hex(SYNC_26)).unwrap();
         assert_eq!(
             registries.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["gems:kind", "minecraft:block", "minecraft:item", "minecraft:menu"]
+            [
+                "gems:kind",
+                "minecraft:block",
+                "minecraft:item",
+                "minecraft:menu"
+            ]
         );
         assert_eq!(names(&registries, "minecraft:block"), expected_blocks());
         assert_eq!(
@@ -178,17 +197,24 @@ mod tests {
                 (2, "gems:crusher".to_owned()),
             ]
         );
-        assert_eq!(names(&registries, "gems:kind"), [(0, "gems:ruby".to_owned())]);
+        assert_eq!(
+            names(&registries, "gems:kind"),
+            [(0, "gems:ruby".to_owned())]
+        );
     }
 
     #[test]
     fn a_namespace_after_a_higher_raw_id_starts_with_a_negative_diff() {
         let body = hex(SYNC_26);
         assert!(
-            body.windows(5).any(|window| window == [0xfd, 0xff, 0xff, 0xff, 0x0f]),
+            body.windows(5)
+                .any(|window| window == [0xfd, 0xff, 0xff, 0xff, 0x0f]),
             "the fixture was meant to hold the diff -3"
         );
-        assert_eq!(parse_sync(&body).unwrap()["minecraft:block"][&3], "gems:ruby_block");
+        assert_eq!(
+            parse_sync(&body).unwrap()["minecraft:block"][&3],
+            "gems:ruby_block"
+        );
     }
 
     #[test]
