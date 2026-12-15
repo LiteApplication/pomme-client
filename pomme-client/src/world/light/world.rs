@@ -111,7 +111,7 @@ impl LightBlockGetter for LightWorld {
             return self.bedrock;
         };
         let chunk = chunk.read();
-        chunk.block_state(pos.x, pos.y, pos.z, self.min_y)
+        chunk.light_state(pos.x, pos.y, pos.z, self.min_y, self.block_state_table)
     }
 
     fn clear_cache(&self) {
