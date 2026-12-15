@@ -73,7 +73,7 @@ pub use block_cache::{CacheQuery, DIAGONALS, Neighbour};
 pub use blocks::{
     BLOCKS_DIR, BlockCache, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, BlockTint,
     CacheError, CacheField, CacheType, CacheValue, Invalidation, MAX_CACHE_COMBINATIONS,
-    MAX_CACHE_FIELDS, PushReaction, ShapeBox, StateShape,
+    MAX_CACHE_FIELDS, PushReaction, ShapeBox, SoundEvents, StateShape,
 };
 #[cfg(feature = "host")]
 pub use cancel::{ActionResult, Outcome};

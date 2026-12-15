@@ -29,6 +29,19 @@ pub struct StateShape {
     pub outline: Option<&'static [LocalBox]>,
 }
 
+/// The sound events and levels a block makes of its own, over the ones of the
+/// vanilla block it takes its sounds from; an empty event is silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SoundOverrides {
+    pub volume: Option<f32>,
+    pub pitch: Option<f32>,
+    pub break_event: Option<&'static str>,
+    pub step_event: Option<&'static str>,
+    pub place_event: Option<&'static str>,
+    pub hit_event: Option<&'static str>,
+    pub fall_event: Option<&'static str>,
+}
+
 /// What a block's data gives its states. `None` shapes are a full cube, as
 /// in the vanilla table, and an empty slice is no shape at all.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +55,9 @@ pub struct DynamicBlockData {
     pub push_reaction: PushReaction,
     /// The vanilla block whose sounds the block makes.
     pub sounds: Option<&'static str>,
+    pub sound_events: Option<&'static SoundOverrides>,
+    /// The block tags the block is in.
+    pub tags: &'static [&'static str],
     /// Shapes of the states that differ from the block's own, first match
     /// first.
     pub state_shapes: &'static [StateShape],
@@ -60,6 +76,8 @@ impl Default for DynamicBlockData {
             outline: None,
             push_reaction: PushReaction::Normal,
             sounds: None,
+            sound_events: None,
+            tags: &[],
             state_shapes: &[],
             cache: None,
         }
@@ -296,6 +314,14 @@ impl DynamicBlocks {
         self.generation = generation;
     }
 
+    /// Every (tag, block name) the loaded blocks declare.
+    pub(crate) fn mod_tags(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.entries.iter().flat_map(|entry| {
+            let tags = entry.data.map_or(&[][..], |data| data.tags);
+            tags.iter().map(|tag| (*tag, entry.name))
+        })
+    }
+
     pub fn id_of(&self, name: &str) -> Option<DynamicBlockId> {
         self.ids.get(name).copied().map(DynamicBlockId)
     }
@@ -334,6 +360,7 @@ impl DynamicBlocks {
                     entry: id,
                     states: build_states(entry, data),
                     sounds: data.sounds,
+                    sound_events: data.sound_events,
                     render: OnceLock::new(),
                     cache: data.cache,
                     variants: Box::default(),
@@ -522,6 +549,7 @@ struct DynamicBlockStates {
     entry: usize,
     states: Box<[BlockStateData]>,
     sounds: Option<&'static str>,
+    sound_events: Option<&'static SoundOverrides>,
     render: OnceLock<Box<[StateRender]>>,
     cache: Option<&'static BlockCache>,
     /// One state per (state, cache combination), numbered from `variant_first`
@@ -637,6 +665,13 @@ impl DynamicStates {
             .iter()
             .find(|block| block.states[0].id == name)?
             .sounds
+    }
+
+    pub(crate) fn sound_overrides(&self, name: &str) -> Option<&'static SoundOverrides> {
+        self.blocks
+            .iter()
+            .find(|block| block.states[0].id == name)?
+            .sound_events
     }
 
     pub(crate) fn first_state_of(&self, name: &str) -> Option<BlockState> {
