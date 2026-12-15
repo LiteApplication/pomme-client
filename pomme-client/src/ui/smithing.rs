@@ -13,6 +13,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, gesture_result, push_cursor_stack,
     push_panel,
 };
+use super::container_geometry::SMITHING_TITLE;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::EntityPreview;
 use crate::renderer::pipelines::entity_renderer::EntityRenderInfo;
@@ -196,7 +197,7 @@ pub fn build_smithing(
         166.0,
         SpriteId::SmithingBackground,
     );
-    panel.label(elements, 44.0, 15.0, title);
+    panel.label(elements, SMITHING_TITLE.0, SMITHING_TITLE.1, title);
     panel.inventory_label(elements, 72.0);
 
     let item = |num: usize| slots.get(num).unwrap_or(&ItemStack::Empty);

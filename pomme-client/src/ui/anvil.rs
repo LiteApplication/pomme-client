@@ -11,6 +11,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, gesture_result, push_cursor_stack,
     push_panel,
 };
+use super::container_geometry::ANVIL_TITLE;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 use crate::ui::text_edit::{SystemClipboard, TextFieldState, TextInputEvent};
@@ -121,7 +122,7 @@ pub fn build_anvil(
         166.0,
         SpriteId::AnvilBackground,
     );
-    panel.label(elements, 60.0, 6.0, title);
+    panel.label(elements, ANVIL_TITLE.0, ANVIL_TITLE.1, title);
     panel.inventory_label(elements, 72.0);
 
     let item = |num: u16| slots.get(num as usize).unwrap_or(&ItemStack::Empty);

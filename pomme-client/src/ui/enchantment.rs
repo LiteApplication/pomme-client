@@ -14,6 +14,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_cursor_stack, push_panel,
     resolve_gesture,
 };
+use super::container_geometry::DEFAULT_TITLE;
 use super::text::TextSpan;
 use crate::net::registry_holder::RegistryHolder;
 use crate::player::menu_click::ContainerKind;
@@ -228,7 +229,7 @@ pub fn build_enchantment(
         SpriteId::EnchantingTableBackground,
     );
     elements.push(MenuElement::PictureInPicture);
-    panel.label(elements, 8.0, 6.0, title);
+    panel.label(elements, DEFAULT_TITLE.0, DEFAULT_TITLE.1, title);
     panel.inventory_label(elements, 72.0);
 
     let item = |num: u16| slots.get(num as usize).unwrap_or(&ItemStack::Empty);

@@ -462,6 +462,16 @@ impl<'e> SlotCtx<'e> {
     }
 }
 
+/// Puts `extra` before the carried stack `push_cursor_stack` drew, or at the
+/// end when nothing is carried.
+pub fn extend_under_cursor_stack(elements: &mut Vec<MenuElement>, extra: Vec<MenuElement>) {
+    let at = elements
+        .iter()
+        .rposition(|element| matches!(element, MenuElement::CarriedStack))
+        .unwrap_or(elements.len());
+    elements.splice(at..at, extra);
+}
+
 /// The carried stack rides the cursor, on top of everything.
 pub fn push_cursor_stack(
     elements: &mut Vec<MenuElement>,
@@ -470,6 +480,7 @@ pub fn push_cursor_stack(
     item: &ItemStack,
 ) {
     if let ItemStack::Present(data) = item {
+        elements.push(MenuElement::CarriedStack);
         let size = SLOT_SIZE * scale;
         push_item_icon(
             elements,
@@ -928,5 +939,38 @@ mod tests {
             ]
         ));
         assert!(drag.is_none());
+    }
+
+    #[test]
+    fn what_a_screen_adds_goes_under_the_carried_stack() {
+        let marker = || MenuElement::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            corner_radius: 0.0,
+            color: [0.0; 4],
+        };
+        let mut elements = vec![marker()];
+        push_cursor_stack(
+            &mut elements,
+            (5.0, 5.0),
+            1.0,
+            &ItemStack::new(ItemKind::OakPlanks, 4),
+        );
+        let carried = elements
+            .iter()
+            .position(|element| matches!(element, MenuElement::CarriedStack))
+            .expect("the stack is marked");
+        let drawn = elements.len();
+        extend_under_cursor_stack(&mut elements, vec![marker(), marker()]);
+        assert_eq!(elements.len(), drawn + 2);
+        assert!(matches!(elements[carried], MenuElement::Rect { .. }));
+        assert!(matches!(elements[carried + 2], MenuElement::CarriedStack));
+
+        let mut empty_handed = vec![marker()];
+        push_cursor_stack(&mut empty_handed, (5.0, 5.0), 1.0, &ItemStack::Empty);
+        extend_under_cursor_stack(&mut empty_handed, vec![marker()]);
+        assert_eq!(empty_handed.len(), 2);
     }
 }
