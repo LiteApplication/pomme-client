@@ -76,7 +76,7 @@ const WALL_CLOCK_BUDGET: Duration = Duration::from_millis(500);
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 pub(crate) const MEMORY_LIMIT_BYTES: usize = 64 << 20;
 const WORKER_MESSAGES_PER_TICK: usize = 64;
-const STATE_FLUSH_TICKS: u32 = 200;
+const STATE_FLUSH_TICKS: u32 = 20;
 
 /// What one call into a mod may spend: instructions (fuel) and wall-clock
 /// time (epochs). Overrunning either traps the call and disables the mod. Each
@@ -96,13 +96,22 @@ impl Default for Budgets {
     }
 }
 
-pub(crate) type SharedBudgets = Arc<RwLock<Budgets>>;
+/// The budgets of every kind of call: one fallback and the kinds that have
+/// their own.
+#[derive(Debug, Default)]
+pub(crate) struct BudgetTable {
+    fallback: Budgets,
+    kinds: HashMap<CallKind, Budgets>,
+}
+
+pub(crate) type SharedBudgets = Arc<RwLock<BudgetTable>>;
 
 impl Budgets {
-    pub(crate) fn current(shared: &SharedBudgets) -> Self {
-        *shared
+    pub(crate) fn current(shared: &SharedBudgets, kind: CallKind) -> Self {
+        let table = shared
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.kinds.get(&kind).copied().unwrap_or(table.fallback)
     }
 
     /// Gives `store` a fresh budget for the next call into it.
@@ -620,7 +629,7 @@ impl LoadedMod {
             },
         );
         store.limiter(|state| &mut state.limits);
-        Budgets::current(budgets).arm(&mut store)?;
+        Budgets::current(budgets, CallKind::Lifecycle(Lifecycle::Register)).arm(&mut store)?;
         let instance = pre.instantiate(&mut store)?;
         let lifecycle = match interface_export(&instance, &mut store, "lifecycle") {
             Some(iface) => Some(LifecycleFuncs {
@@ -789,7 +798,7 @@ impl LoadedMod {
         self.store.data_mut().actions.reset_call();
         self.store.data_mut().overlay.reset_call();
         let started = Instant::now();
-        let result = Budgets::current(&self.budgets)
+        let result = Budgets::current(&self.budgets, kind)
             .arm(&mut self.store)
             .and_then(|()| call(&mut self.store));
         self.timings.record(kind, started.elapsed());
@@ -1625,12 +1634,22 @@ impl ModHost {
         Ok(engine)
     }
 
-    /// What each call into a mod may spend, from now on.
+    /// What each call into a mod may spend, from now on, except the kinds
+    /// that were given their own budget.
     pub fn set_budgets(&self, budgets: Budgets) {
-        *self
-            .budgets
+        self.budgets
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = budgets;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fallback = budgets;
+    }
+
+    /// What a call of one kind may spend, from now on.
+    pub fn set_kind_budgets(&self, kind: CallKind, budgets: Budgets) {
+        self.budgets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .kinds
+            .insert(kind, budgets);
     }
 
     /// The bytes of a mod's state segment as the mods share it, or none when
@@ -2870,6 +2889,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(host.mods[0].is_disabled());
         assert!(!host.wants(Hook::BuildView));
+    }
+
+    #[test]
+    fn a_kind_with_its_own_budget_leaves_the_others_on_the_fallback() {
+        let host = ModHost::default();
+        let own = Budgets {
+            fuel: 10,
+            wall_clock: Duration::from_millis(5),
+        };
+        let fallback = Budgets {
+            fuel: 20,
+            wall_clock: Duration::from_millis(7),
+        };
+        let view = CallKind::Hook(Hook::BuildView);
+        let tick = CallKind::Lifecycle(Lifecycle::TickEnd);
+        host.set_kind_budgets(view, own);
+        host.set_budgets(fallback);
+        assert_eq!(Budgets::current(&host.budgets, view), own);
+        assert_eq!(Budgets::current(&host.budgets, tick), fallback);
     }
 
     #[test]
