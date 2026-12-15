@@ -8,6 +8,7 @@ use crate::bindings::exports::pomme::mods::events::Event as WireEvent;
 pub use crate::bindings::exports::pomme::mods::events::{
     BlockChange, ChatMessage, EntitySpawn, PlayerExperience, PlayerHealth,
 };
+use crate::screens::{ScreenFrame, ScreenUi};
 use crate::{Identifier, InputFrame, RenderView, error};
 
 /// The phase of a listener registered without one.
@@ -18,14 +19,16 @@ const HOOK_BUILD_VIEW: &str = "build_view";
 const HOOK_FILTER_INPUT: &str = "filter_input";
 const HOOK_DRAW_HUD: &str = "draw_hud";
 const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
+const HOOK_SCREENS: &str = "screens";
 
 /// The hooks the host calls a mod for: each needs a handler or a listener.
-const HANDLED_HOOKS: [&str; 5] = [
+const HANDLED_HOOKS: [&str; 6] = [
     HOOK_EVENTS,
     HOOK_BUILD_VIEW,
     HOOK_FILTER_INPUT,
     HOOK_DRAW_HUD,
     HOOK_ITEM_TOOLTIP,
+    HOOK_SCREENS,
 ];
 
 struct Entry<L> {
@@ -365,6 +368,8 @@ pub struct ClientEntityEvents;
 pub struct ClientPlayerEvents;
 pub struct WorldRenderEvents;
 pub struct ClientInputEvents;
+pub struct ClientScreenEvents;
+pub struct ScreenEvents;
 
 event!(
     /// Before the game ticks.
@@ -435,6 +440,25 @@ event!(
     /// An input frame, before the player uses it. Needs the `filter_input` hook.
     ClientInputEvents::filter_input -> FilterInputEvent, Some(HOOK_FILTER_INPUT), (frame: &mut InputFrame)
 );
+event!(
+    /// A screen opened: `minecraft:pause`, `minecraft:container` for the game's
+    /// own container menus, the menu of a mod, or a screen of a mod. Needs the
+    /// `events` hook.
+    ClientScreenEvents::opened -> ScreenOpened, Some(HOOK_EVENTS), (screen: &str)
+);
+event!(
+    /// A screen closed, named as when it opened. Needs the `events` hook.
+    ClientScreenEvents::closed -> ScreenClosed, Some(HOOK_EVENTS), (screen: &str)
+);
+event!(
+    /// A screen is drawn: add what it should show. Needs the `screens` hook.
+    ScreenEvents::draw -> DrawScreen, Some(HOOK_SCREENS), (frame: &ScreenFrame, ui: &mut ScreenUi)
+);
+event!(
+    /// The player pressed a button this mod added to `screen`. Needs the
+    /// `screens` hook.
+    ScreenEvents::button_clicked -> ButtonClicked, Some(HOOK_SCREENS), (screen: &str, button: &str)
+);
 
 #[doc(hidden)]
 pub fn dispatch(event: WireEvent) {
@@ -451,6 +475,8 @@ pub fn dispatch(event: WireEvent) {
         WireEvent::DimensionChanged(name) => {
             ClientPlayerEvents::dimension_changed().invoke(&name);
         }
+        WireEvent::ScreenOpened(name) => ClientScreenEvents::opened().invoke(&name),
+        WireEvent::ScreenClosed(name) => ClientScreenEvents::closed().invoke(&name),
     }
 }
 

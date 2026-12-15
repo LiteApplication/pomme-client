@@ -4,15 +4,16 @@
 //! HUD uses; colors are ARGB. Needs the `draw_hud` hook.
 
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::hud::{
     Clip, Element, Frame, Layer, LayerBounds, Placement,
 };
-use crate::bindings::pomme::mods::draw::{Op, Rect, Sprite, Text};
+use crate::canvas::Canvas;
 use crate::{Identifier, events};
 
 const HOOK_DRAW_HUD: &str = "draw_hud";
-pub const OPAQUE_WHITE: u32 = 0xFFFF_FFFF;
+pub use crate::canvas::OPAQUE_WHITE;
 
 /// A vanilla HUD layer a mod can attach to.
 pub struct VanillaHudElements;
@@ -37,8 +38,22 @@ pub struct Bounds {
 
 pub struct DrawContext<'a> {
     frame: &'a Frame,
-    ops: Vec<Op>,
+    canvas: Canvas,
     clip: Option<Clip>,
+}
+
+impl Deref for DrawContext<'_> {
+    type Target = Canvas;
+
+    fn deref(&self) -> &Canvas {
+        &self.canvas
+    }
+}
+
+impl DerefMut for DrawContext<'_> {
+    fn deref_mut(&mut self) -> &mut Canvas {
+        &mut self.canvas
+    }
 }
 
 impl DrawContext<'_> {
@@ -72,57 +87,6 @@ impl DrawContext<'_> {
                 width: bounds.w,
                 height: bounds.h,
             })
-    }
-
-    pub fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
-        self.ops.push(Op::Rect(Rect {
-            x,
-            y,
-            w: width,
-            h: height,
-            color,
-        }));
-    }
-
-    /// The whole of `texture` (`namespace:path`) over the rectangle. A texture
-    /// in the mod's own namespace is the file `assets/<namespace>/<path>` of
-    /// the package.
-    pub fn blit(&mut self, texture: &str, x: i32, y: i32, width: i32, height: i32) {
-        self.blit_region(
-            texture,
-            [x, y, width, height],
-            [0.0, 0.0, 1.0, 1.0],
-            OPAQUE_WHITE,
-        );
-    }
-
-    /// The part `uv` (`[u0, v0, u1, v1]`, fractions of the texture) of
-    /// `texture` over `rect` (`[x, y, width, height]`), multiplied by `tint`.
-    pub fn blit_region(&mut self, texture: &str, rect: [i32; 4], uv: [f32; 4], tint: u32) {
-        let [x, y, w, h] = rect;
-        let [u0, v0, u1, v1] = uv;
-        self.ops.push(Op::Sprite(Sprite {
-            texture: texture.to_owned(),
-            x,
-            y,
-            w,
-            h,
-            u0,
-            v0,
-            u1,
-            v1,
-            tint,
-        }));
-    }
-
-    pub fn draw_text(&mut self, text: &str, x: i32, y: i32, color: u32, shadow: bool) {
-        self.ops.push(Op::Text(Text {
-            x,
-            y,
-            text: text.to_owned(),
-            color,
-            shadow,
-        }));
     }
 
     /// Clips everything this element draws to the rectangle.
@@ -211,16 +175,16 @@ pub fn draw(frame: &Frame) -> Vec<Element> {
             .filter_map(|(order, attached)| {
                 let mut context = DrawContext {
                     frame,
-                    ops: Vec::new(),
+                    canvas: Canvas::default(),
                     clip: None,
                 };
                 (attached.callback)(&mut context);
-                (!context.ops.is_empty()).then_some(Element {
+                (!context.canvas.is_empty()).then_some(Element {
                     layer: attached.layer,
                     placement: attached.placement,
                     order: i32::try_from(order).unwrap_or(i32::MAX),
                     clip: context.clip,
-                    ops: context.ops,
+                    ops: context.canvas.into_ops(),
                 })
             })
             .collect()
