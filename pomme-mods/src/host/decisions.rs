@@ -7,11 +7,11 @@ use wasmtime::component::{ComponentNamedList, ComponentType, Instance, Lift, Low
 
 use super::{LoadedMod, ModHost, ModState, each_in_chain, interface_export, typed_export};
 use crate::cancel::{ActionResult, Outcome};
-use crate::events::{EventCall, ModEvent};
 use crate::chat::{
     ChatOutcome, ChatVerdict, ClientCommand, CommandCall, CommandRun, ReceivedCall, ReceivedChat,
     SentCall, SentChat,
 };
+use crate::events::{EventCall, ModEvent};
 use crate::interaction::{InteractCall, Interaction};
 use crate::manifest::{Hook, Manifest};
 use crate::raw_input::{RawCall, RawEvent};

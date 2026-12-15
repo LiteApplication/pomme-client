@@ -90,9 +90,7 @@ impl ExhaustionEstimate {
     /// `ServerPlayer.checkMovementStatistics`: swimming and water travel and
     /// sprinting on the ground cost exhaustion, walking and sneaking cost none.
     pub fn travelled(&mut self, game_mode: u8, travel: Travel) {
-        let Travel {
-            dx, dy, dz, ..
-        } = travel;
+        let Travel { dx, dy, dz, .. } = travel;
         if travel.passenger || (dx == 0.0 && dy == 0.0 && dz == 0.0) {
             return;
         }
@@ -257,7 +255,10 @@ mod tests {
         }
         assert_eq!(estimate.value(), SLOW_REGEN_EXHAUSTION);
         estimate.tick(SURVIVAL, hurt);
-        assert_eq!(estimate.value(), SLOW_REGEN_EXHAUSTION - FOOD_EXHAUSTION_LIMIT);
+        assert_eq!(
+            estimate.value(),
+            SLOW_REGEN_EXHAUSTION - FOOD_EXHAUSTION_LIMIT
+        );
     }
 
     #[test]
