@@ -218,7 +218,6 @@ fn minecart_interact(kind: EntityKind, passengers: usize, clicker: Clicker) -> O
         EntityKind::CommandBlockMinecart => swing_if(clicker.game_master),
         _ => None,
     }
-    swing_if(is_item_frame(entity.kind) && (entity.item.is_some() || held.is_some()))
 }
 
 /// Vanilla `AbstractBoat.interact` and `AbstractChestBoat.interact`.

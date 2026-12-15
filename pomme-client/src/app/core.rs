@@ -26,10 +26,12 @@ use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::minecart::is_minecart;
+use crate::entity::ravager;
 use crate::entity::ridden::Rider;
 use crate::entity::{camel, horse, is_camel, is_equine};
 use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, NetworkEvent};
+use crate::particle::{ServerParticleKind, next_gaussian};
 use crate::physics::collision::CollisionWorld;
 use crate::physics::movement;
 use crate::player::LocalPlayer;
@@ -3852,8 +3854,12 @@ impl AppCore {
                     on_ground,
                 } => {
                     if game.steered_vehicle() != Some(id) {
-                        game.entity_store
-                            .rotate_living(id, y_rot_deg, x_rot_deg, on_ground);
+                        game.entity_store.move_living(
+                            id,
+                            None,
+                            Some((y_rot_deg, x_rot_deg)),
+                            on_ground,
+                        );
                         game.non_living_store
                             .rotate(id, y_rot_deg, x_rot_deg, on_ground);
                     }
