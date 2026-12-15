@@ -34,6 +34,9 @@ expect = { chat = "this one is allowed" }
 timeout_ms = 15000
 
 [[step]]
+expect = { chat_absent = "this one is forbidden" }
+
+[[step]]
 chat = "/tellraw @s \"[shout] hello there\""
 
 [[step]]
