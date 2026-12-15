@@ -35,7 +35,7 @@ use chunk::mesher::{ChunkMeshData, TerrainFormat};
 use chunk::moving_blocks::{MovingBlockBuffers, MovingBlockRender};
 use glam::{Mat4, Vec3, dvec3};
 use pipelines::block_entity::BlockEntityPipeline;
-pub use pipelines::block_entity::{BlockEntityList, BlockEntityRenderInfo};
+pub use pipelines::block_entity::{BlockEntityList, BlockEntityRenderInfo, ModModelRender};
 use pipelines::block_outline::BlockOutlinePipeline;
 use pipelines::block_overlay::BlockOverlayPipeline;
 use pipelines::book_preview::BookPreviewPipeline;
@@ -1155,12 +1155,13 @@ impl Renderer {
             if let Some((mut pass, binding)) = pack.begin_geometry(device, encoder, frame, geometry)
             {
                 block_entity_pipeline.pack_binding = Some(binding);
-                let items = if geometry == PackGeometry::ShadowBlockEntities {
-                    block_entities.items
+                let (items, modded) = if geometry == PackGeometry::ShadowBlockEntities {
+                    (block_entities.items, block_entities.modded)
                 } else {
-                    block_entities.camera()
+                    (block_entities.camera(), block_entities.camera_modded())
                 };
                 block_entity_pipeline.draw(&mut pass, frame, anchor, items);
+                block_entity_pipeline.draw_modded(&mut pass, frame, anchor, modded);
                 block_entity_pipeline.pack_binding = None;
                 pack.end_geometry(encoder, pass, geometry);
             }
@@ -3084,6 +3085,12 @@ impl Renderer {
                         frame,
                         anchor,
                         block_entities.camera(),
+                    );
+                    self.block_entity_pipeline.draw_modded(
+                        &mut pass,
+                        frame,
+                        anchor,
+                        block_entities.camera_modded(),
                     );
 
                     self.item_entity_pipeline.draw(

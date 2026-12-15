@@ -6410,6 +6410,19 @@ pub fn update_game(
             camera_len,
         )
     };
+    let (mod_model_renders, camera_mod_models) = if benchmark_running {
+        (Vec::new(), 0)
+    } else {
+        crate::app::mod_block_models::renders(
+            &game.chunk_store,
+            game.block_registry.block_state_table(),
+            eye,
+            (game.sky_state.game_time as f64 + f64::from(partial_tick))
+                * f64::from(crate::app::TICK_RATE),
+            &block_entity_shown,
+            |p| block_lighter::light_coords(&world_light, [p.x, p.y, p.z]),
+        )
+    };
     if !benchmark_running {
         for (pos, be) in game.chunk_store.block_entities.near(eye, 256.0) {
             let Some(view_distance) = super::end_portal::view_distance(be.kind) else {
@@ -6673,6 +6686,8 @@ pub fn update_game(
         crate::renderer::BlockEntityList {
             items: &block_entity_renders,
             camera_len: camera_block_entities,
+            modded: &mod_model_renders,
+            modded_camera_len: camera_mod_models,
         },
         &particle_quads,
         &nameplate_renders,
