@@ -11,7 +11,7 @@ use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{Fields, ItemFn, ItemStruct, LitStr, Type, parse_macro_input};
 
-const SUPPORTED_HOOKS: [Hook; 8] = [
+const SUPPORTED_HOOKS: [Hook; 12] = [
     Hook::Events,
     Hook::BuildView,
     Hook::FilterInput,
@@ -20,6 +20,10 @@ const SUPPORTED_HOOKS: [Hook; 8] = [
     Hook::ItemTooltip,
     Hook::BlockCache,
     Hook::Screens,
+    Hook::RawInput,
+    Hook::Interaction,
+    Hook::Chat,
+    Hook::Sound,
 ];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
 const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
@@ -385,6 +389,43 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     } else {
         quote! {}
     };
+    let raw_input = if manifest.declares(Hook::RawInput) {
+        quote! { ::pomme_sdk::raw_input::dispatch(call) }
+    } else {
+        quote! { ::pomme_sdk::ActionResult::Pass }
+    };
+    let interact = if manifest.declares(Hook::Interaction) {
+        quote! { ::pomme_sdk::interaction::dispatch(call) }
+    } else {
+        quote! { ::pomme_sdk::ActionResult::Pass }
+    };
+    let pass_verdict = quote! { chat::Verdict { result: ::pomme_sdk::ActionResult::Pass, text: ::std::option::Option::None } };
+    let chat = manifest.declares(Hook::Chat);
+    let chat_received = if chat {
+        quote! { ::pomme_sdk::chat::dispatch_received(call) }
+    } else {
+        pass_verdict.clone()
+    };
+    let chat_send = if chat {
+        quote! { ::pomme_sdk::chat::dispatch_send(call) }
+    } else {
+        pass_verdict
+    };
+    let run_command = if chat {
+        quote! { ::pomme_sdk::chat::run_command(call) }
+    } else {
+        quote! { ::std::result::Result::Err(::std::string::String::from("the mod registers no commands")) }
+    };
+    let register_commands = if chat {
+        quote! { ::pomme_sdk::chat::register_commands(); }
+    } else {
+        quote! {}
+    };
+    let sound = if manifest.declares(Hook::Sound) {
+        quote! { ::pomme_sdk::sound::dispatch(call) }
+    } else {
+        quote! { sound::SoundVerdict { result: ::pomme_sdk::ActionResult::Pass, sound: call.sound } }
+    };
     let handlers = HANDLER_HOOKS
         .iter()
         .filter(|hook| manifest.declares(**hook))
@@ -419,7 +460,9 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     #(#block_checks)*
                     ::pomme_sdk::events::begin(ids::MOD_ID, ids::HOOKS, ids::KEYBINDS);
                     #(#handlers)*
-                    ::pomme_sdk::events::finish(PommeMod::#hidden())
+                    let own = PommeMod::#hidden();
+                    #register_commands
+                    ::pomme_sdk::events::finish(own)
                 }
             };
         }
@@ -464,8 +507,8 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                block_handler, events, hud, input, lifecycle, payload_handler, screens, tooltip,
-                view, worker_handler,
+                block_handler, chat, events, hud, input, interaction, lifecycle, payload_handler,
+                raw_input, screens, sound, tooltip, view, worker_handler,
             };
 
             #[doc(hidden)]
@@ -557,6 +600,40 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
 
                 fn clicked(screen: ::std::string::String, button: ::std::string::String) {
                     #screen_clicked
+                }
+            }
+
+            impl raw_input::Guest for PommeMod {
+                fn on_raw_input(call: raw_input::RawCall) -> ::pomme_sdk::ActionResult {
+                    #raw_input
+                }
+            }
+
+            impl interaction::Guest for PommeMod {
+                fn on_interact(call: interaction::InteractCall) -> ::pomme_sdk::ActionResult {
+                    #interact
+                }
+            }
+
+            impl chat::Guest for PommeMod {
+                fn on_received(call: chat::ReceivedCall) -> chat::Verdict {
+                    #chat_received
+                }
+
+                fn on_send(call: chat::SentCall) -> chat::Verdict {
+                    #chat_send
+                }
+
+                fn run_command(
+                    call: chat::CommandCall,
+                ) -> ::std::result::Result<(), ::std::string::String> {
+                    #run_command
+                }
+            }
+
+            impl sound::Guest for PommeMod {
+                fn on_sound(call: sound::SoundCall) -> sound::SoundVerdict {
+                    #sound
                 }
             }
 
