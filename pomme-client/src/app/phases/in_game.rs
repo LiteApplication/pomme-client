@@ -16,7 +16,9 @@ use crate::app::input;
 use crate::app::input::{Action, InputKey, KeyBindings};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::{Gfx, spawner};
-use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, CATEGORY_WEATHER, SoundRef};
+use crate::app::{TICK_RATE, input};
+use crate::attribute::AttributeKind;
+use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
@@ -26,9 +28,10 @@ use crate::entity::components::{LookDirection, Position};
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::{entity_light, is_on_fire};
 use crate::entity::minecart::is_minecart;
+use crate::entity::ridden::attribute;
 use crate::entity::{
-    EntityStore, ItemEntityStore, LivingEntity, is_container_entity, is_living_mob, lerp_angle,
-    living_entity_dimensions,
+    EntityStore, ItemEntityStore, LivingEntity, is_camel, is_container_entity, is_equine,
+    is_living_mob, is_nautilus, lerp_angle, living_entity_dimensions,
 };
 use crate::net::connection::ConnectionHandle;
 use crate::net::user_properties;
@@ -783,17 +786,32 @@ impl GameState {
         }
     }
 
-    /// Vanilla `LocalPlayer.jumpableVehicle() != null`: controlling a saddled
-    /// equine or nautilus.
-    // TODO: camels (`Camel.canJump`) once their dash cooldown is tracked.
-    pub fn riding_jumpable_vehicle(&self) -> bool {
+    /// Vanilla `LocalPlayer.jumpableVehicle()`'s `getJumpCooldown()` for the
+    /// controlled vehicle.
+    pub fn jumpable_vehicle_cooldown(&self) -> Option<i32> {
         self.controlled_vehicle_id
             .and_then(|id| self.entity_store.living.get(&id))
-            .is_some_and(|e| {
-                (crate::entity::is_equine(&e.entity_type)
-                    || crate::entity::is_nautilus(e.entity_type))
-                    && e.equipment(EquipmentSlot::Saddle).is_some()
-            })
+            .and_then(jumpable_vehicle_cooldown)
+    }
+
+    /// Vanilla `LocalPlayer.jumpableVehicle() != null`.
+    pub fn riding_jumpable_vehicle(&self) -> bool {
+        self.jumpable_vehicle_cooldown().is_some()
+    }
+
+    /// The saddled mount this client moves (`isLocalInstanceAuthoritative`).
+    pub fn steered_mount(&self) -> Option<i32> {
+        self.controlled_vehicle_id.filter(|id| {
+            self.entity_store
+                .living
+                .get(id)
+                .is_some_and(crate::entity::LivingEntity::is_steerable)
+        })
+    }
+
+    /// The vehicle this client moves and reports with `MoveVehicle`.
+    pub fn steered_vehicle(&self) -> Option<i32> {
+        self.steered_boat().or_else(|| self.steered_mount())
     }
 
     /// `PlayerRideableJumping.getJumpCooldown` of the jumpable vehicle. An
@@ -858,7 +876,7 @@ impl GameState {
     /// Where passenger `id` (a `kind`) of `vehicle_id` rides: its feet, for
     /// a rider facing `rider_yaw`, and how a boat turns it.
     // TODO: the vehicles whose `positionRider` adds more (horses rearing,
-    // camels, striders, `Minecart.positionRider`'s `rotateWithMinecart` turn).
+    // striders, `Minecart.positionRider`'s `rotateWithMinecart` turn).
     fn seat(&self, vehicle_id: i32, id: i32, kind: EntityKind, rider_yaw: f32) -> Option<Seat> {
         let passengers = self.vehicle_passengers.get(&vehicle_id)?;
         let index = passengers.iter().position(|&p| p == id)?;
@@ -896,18 +914,33 @@ impl GameState {
         };
         let animal = crate::entity::is_animal(kind);
         let boat = vehicle.filter(|v| crate::entity::is_boat(v.entity_type));
-        let point = match (boat, non_living) {
-            (Some(v), _) => {
+        let camel = vehicle.filter(|v| is_camel(v.entity_type));
+        let point = match (boat, camel, non_living) {
+            (Some(v), _, _) => {
                 crate::entity::boat::passenger_attachment(v, index, passengers.len(), animal)
             }
-            (None, Some(v)) => v.passenger_attachment(index, kind),
-            (None, None) => {
+            (None, Some(v), _) => {
+                let scale = attribute(v, AttributeKind::Scale) as f32;
+                v.camel.passenger_attachment(
+                    index,
+                    passengers.len(),
+                    animal,
+                    living_entity_dimensions(v).height * scale,
+                    scale,
+                    v.is_baby,
+                    yaw,
+                )
+            }
+            (None, None, Some(v)) => v.passenger_attachment(index, kind),
+            (None, None, None) => {
                 EntityDimensions::passenger_attachment(vehicle_kind, height, index, yaw)
             }
         };
         let full = passengers.len() == crate::entity::boat::max_passengers(vehicle_kind);
         Some(Seat {
             feet: position + point - EntityDimensions::vehicle_attachment(kind, rider_yaw),
+            // `AbstractHorse.positionRider`.
+            mount_body: camel.map(|v| v.body_y_rot_deg),
             // `EntityTypeTags.CAN_TURN_IN_BOATS` holds only the breeze.
             boat: boat
                 .filter(|_| kind != EntityKind::Breeze)
@@ -936,6 +969,9 @@ impl GameState {
             return;
         };
         self.player.position = seat.feet.into();
+        if let Some(body) = seat.mount_body {
+            self.player.body_y_rot = body;
+        }
         if let Some(boat) = seat.boat {
             let turned = clamp_rider_yaw(yaw + boat.delta_rotation, boat.body);
             self.rider_yaw_turn = turned - yaw;
@@ -1031,6 +1067,9 @@ impl GameState {
             return;
         };
         e.position = seat.feet.into();
+        if let Some(body) = seat.mount_body {
+            e.body_y_rot_deg = body;
+        }
         let Some(boat) = seat.boat else {
             return;
         };
@@ -3191,6 +3230,8 @@ fn block_outline(
 /// A rider's place, from [`GameState::seat`].
 struct Seat {
     feet: glam::DVec3,
+    /// The body yaw a mount gives its rider.
+    mount_body: Option<f32>,
     boat: Option<BoatSeat>,
 }
 
@@ -4096,13 +4137,14 @@ pub fn update_game(
             Locator,
             Empty,
         }
-        let can_jump_bar = game.riding_jumpable_vehicle();
+        let jump_cooldown = game.jumpable_vehicle_cooldown();
+        let can_jump_bar = jump_cooldown.is_some();
         let jump_charge = game.player.jump_riding_scale;
         let jump_cooldown = game.riding_jump_cooldown() > 0;
         let xp_prioritized =
             is_survival && game.xp_display_start_tick + 100 > game.tick_count as i64;
         let bar_choice = if game.waypoints.has_waypoints() {
-            if can_jump_bar && (jump_charge > 0.0 || jump_cooldown) {
+            if can_jump_bar && (jump_charge > 0.0 || jump_cooldown > Some(0)) {
                 BarChoice::Jump
             } else if xp_prioritized {
                 BarChoice::Xp
@@ -4149,7 +4191,7 @@ pub fn update_game(
         let bar = match bar_choice {
             BarChoice::Jump => hud::ContextualBarKind::JumpableVehicle {
                 charge: jump_charge,
-                cooldown: jump_cooldown,
+                cooldown: jump_cooldown > Some(0),
             },
             BarChoice::Xp => hud::ContextualBarKind::Experience,
             BarChoice::Locator => hud::ContextualBarKind::Locator {
@@ -5690,7 +5732,7 @@ pub fn update_game(
                     axolotl: extras.axolotl,
                     panda: extras.panda,
                     armadillo: extras.armadillo,
-                    frog: extras.frog,
+                    camel: extras.camel,
                     goat: extras.goat,
                     ender_dragon: extras.ender_dragon,
                     wither: extras.wither,
@@ -7306,7 +7348,7 @@ struct EntityExtras {
     axolotl: crate::renderer::entity_model::AxolotlAnims,
     panda: crate::renderer::entity_model::PandaAnims,
     armadillo: crate::renderer::entity_model::ArmadilloAnims,
-    frog: crate::renderer::entity_model::FrogAnims,
+    camel: crate::renderer::entity_model::CamelAnims,
     goat: crate::renderer::entity_model::GoatAnims,
     ender_dragon: crate::renderer::entity_model::EnderDragonAnims,
     /// A renderer's own yaw, in place of the interpolated body yaw.
@@ -7756,16 +7798,11 @@ fn entity_extras(
             armadillo: armadillo_anims(e, alpha),
             ..Default::default()
         },
-        // `FrogRenderer.extractRenderState`.
-        EntityKind::Frog => EntityExtras {
-            variant_index: e.variant,
-            frog: crate::renderer::entity_model::FrogAnims {
-                swimming: e.is_in_water,
-                jump: e.frog.jump_start.map(|s| anim_clock_secs(e, s, alpha)),
-                croak: e.frog.croak_start.map(|s| anim_clock_secs(e, s, alpha)),
-                tongue: e.frog.tongue_start.map(|s| anim_clock_secs(e, s, alpha)),
-                swim_idle: e.frog.swim_idle_start.map(|s| anim_clock_secs(e, s, alpha)),
-            },
+        EntityKind::Camel | EntityKind::CamelHusk => EntityExtras {
+            camel: camel_anims(e, alpha),
+            saddle: e
+                .equipment(EquipmentSlot::Saddle)
+                .and_then(crate::renderer::pipelines::entity_renderer::equipment_render_info),
             ..Default::default()
         },
         // `GoatRenderer.extractRenderState`.
@@ -8363,17 +8400,40 @@ fn armadillo_anims(
     alpha: f32,
 ) -> crate::renderer::entity_model::ArmadilloAnims {
     let a = &e.armadillo;
-    // `AnimationState.getTimeInMillis`, whose start may sit before tick 0
-    // after a `fastForward`.
-    let clock = |start: Option<i64>| {
-        start.map(|s| ((e.age_in_ticks as f32 + alpha - s as f32) * 50.0) as i64 as f32 / 1000.0)
-    };
+    let clock = |start| animation_state_secs(e, start, alpha);
     crate::renderer::entity_model::ArmadilloAnims {
         hiding_in_shell: a.hiding_in_shell(),
         roll_out: clock(a.roll_out_start),
         roll_up: clock(a.roll_up_start),
         peek: clock(a.peek_start),
     }
+}
+
+/// Vanilla `CamelRenderer.extractAdditionalState`.
+fn camel_anims(
+    e: &crate::entity::LivingEntity,
+    alpha: f32,
+) -> crate::renderer::entity_model::CamelAnims {
+    let c = &e.camel;
+    let clock = |start| animation_state_secs(e, start, alpha);
+    crate::renderer::entity_model::CamelAnims {
+        jump_cooldown: (c.jump_cooldown() as f32 - alpha).max(0.0),
+        sit: clock(c.sit_start),
+        sit_pose: clock(c.sit_pose_start),
+        stand_up: clock(c.stand_up_start),
+        idle: clock(c.idle_start),
+        dash: clock(c.dash_start),
+    }
+}
+
+/// `AnimationState.getTimeInMillis` in seconds, whose start may sit before
+/// tick 0 after a `fastForward`; `None` while the state is stopped.
+fn animation_state_secs(
+    e: &crate::entity::LivingEntity,
+    start: Option<i64>,
+    alpha: f32,
+) -> Option<f32> {
+    start.map(|s| ((e.age_in_ticks as f32 + alpha - s as f32) * 50.0) as i64 as f32 / 1000.0)
 }
 
 /// Vanilla `SnifferRenderer.extractRenderState`.
@@ -8880,10 +8940,17 @@ fn lightmap_info(game: &GameState, brightness: f32, partial_tick: f32) -> Lightm
 
 #[cfg(test)]
 mod tests {
+    use pomme_item::ItemStack;
+    use pomme_item::components::EquipmentSlot;
+    use pomme_registry::builtin::{EntityKind, ItemKind};
+
     use super::{
-        MeshGate, detached_distance, has_red_overlay, scroll_wheel, section_bit, section_bits,
-        tick_block_light_flicker, ticks_to_run, vehicle_chain,
+        MeshGate, detached_distance, has_red_overlay, jumpable_vehicle_cooldown, scroll_wheel,
+        section_bit, section_bits, tick_block_light_flicker, ticks_to_run, vehicle_chain,
     };
+    use crate::app::TICK_RATE;
+    use crate::entity::LivingEntity;
+    use crate::entity::components::{LookDirection, Position};
 
     /// The chain climbs from a rider to its root vehicle, and a loop stops
     /// after as many steps as there are riders.
@@ -8894,6 +8961,66 @@ mod tests {
         assert_eq!(vehicle_chain(&stack, 3).count(), 0);
         let looped = std::collections::HashMap::from([(1, 2), (2, 1)]);
         assert_eq!(vehicle_chain(&looped, 1).count(), 2);
+    }
+
+    /// A saddled nautilus is a jumpable vehicle at its dash cooldown; an
+    /// unsaddled one never is, and a camel keeps its own cooldown.
+    #[test]
+    fn only_a_saddled_nautilus_is_a_jumpable_vehicle() {
+        let vehicle = |kind, saddled| {
+            let mut entity = LivingEntity::new(
+                kind,
+                Position::default(),
+                LookDirection::default(),
+                uuid::Uuid::nil(),
+            );
+            if saddled {
+                entity.set_equipment(EquipmentSlot::Saddle, ItemStack::new(ItemKind::Saddle, 1));
+            }
+            entity
+        };
+        let nautilus = jumpable_vehicle_cooldown(&vehicle(EntityKind::Nautilus, true));
+        assert_eq!(nautilus, Some(0));
+        assert_eq!(
+            jumpable_vehicle_cooldown(&vehicle(EntityKind::ZombieNautilus, true)),
+            Some(0)
+        );
+        assert_eq!(
+            jumpable_vehicle_cooldown(&vehicle(EntityKind::Nautilus, false)),
+            None
+        );
+
+        let mut dashing = vehicle(EntityKind::Nautilus, true);
+        dashing.dash_cooldown = 40;
+        assert_eq!(jumpable_vehicle_cooldown(&dashing), Some(40));
+
+        let mut camel = vehicle(EntityKind::Camel, true);
+        camel.camel.set_last_pose_change_tick(1);
+        camel.camel.game_time = 54;
+        camel.camel.set_dashing(true, false);
+        assert_eq!(
+            jumpable_vehicle_cooldown(&camel),
+            Some(camel.camel.jump_cooldown())
+        );
+
+        // `LocalPlayer.aiStep` only charges a jump while the cooldown is 0,
+        // so a dashing nautilus takes none until its cooldown runs out.
+        let mut cooling = vehicle(EntityKind::Nautilus, true);
+        cooling.dash_cooldown = 39;
+        assert_ne!(jumpable_vehicle_cooldown(&cooling), Some(0));
+        cooling.dash_cooldown = 0;
+        assert_eq!(jumpable_vehicle_cooldown(&cooling), Some(0));
+
+        assert_eq!(
+            jumpable_vehicle_cooldown(&vehicle(EntityKind::Horse, true)),
+            Some(0),
+            "an equine's cooldown is always 0"
+        );
+        assert_eq!(
+            jumpable_vehicle_cooldown(&vehicle(EntityKind::Llama, true)),
+            None,
+            "a llama is not a jumpable vehicle"
+        );
     }
 
     #[test]
@@ -9048,6 +9175,25 @@ pub(crate) fn pickup_target(
         (entity.position, entity.eye_position(1.0))
     };
     Some(feet.lerp(eye, 0.5))
+}
+
+/// `PlayerRideableJumping`: the cooldown of the vehicle the local player
+/// controls, or `None` when it does not let one jump. An equine's
+/// `getJumpCooldown` is always 0; a nautilus' is its dash cooldown.
+fn jumpable_vehicle_cooldown(vehicle: &LivingEntity) -> Option<i32> {
+    let saddled = vehicle.equipment(EquipmentSlot::Saddle).is_some();
+    if is_equine(&vehicle.entity_type) {
+        crate::entity::horse::can_jump(saddled).then_some(0)
+    } else if is_camel(vehicle.entity_type) {
+        vehicle
+            .camel
+            .can_jump(saddled)
+            .then(|| vehicle.camel.jump_cooldown())
+    } else if is_nautilus(vehicle.entity_type) {
+        saddled.then_some(vehicle.dash_cooldown as i32)
+    } else {
+        None
+    }
 }
 
 /// `Entity.getRootVehicle`: the bottom of `id`'s stack, or `id` itself.
