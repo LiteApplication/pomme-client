@@ -35,7 +35,7 @@ pub struct ModSprites {
 }
 
 impl ModSprites {
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         texture: &str,
         mods: &ModHost,
@@ -125,19 +125,24 @@ fn argb(color: u32) -> [f32; 4] {
     [channel(16), channel(8), channel(0), channel(24)]
 }
 
-fn convert_op(
+/// A mod's draw ops as elements at `gs`, their gui units offset by `origin`
+/// (screen pixels).
+pub(crate) fn convert_op(
     op: &DrawOp,
+    origin: (f32, f32),
     gs: f32,
     sprites: &mut ModSprites,
     mods: &ModHost,
     resources: &dyn ResourceManager,
     out: &mut Vec<MenuElement>,
 ) {
+    let px_x = |value: i32| origin.0 + value as f32 * gs;
+    let px_y = |value: i32| origin.1 + value as f32 * gs;
     let px = |value: i32| value as f32 * gs;
     match op {
         DrawOp::Rect(rect) => out.push(MenuElement::Rect {
-            x: px(rect.x),
-            y: px(rect.y),
+            x: px_x(rect.x),
+            y: px_y(rect.y),
             w: px(rect.w),
             h: px(rect.h),
             corner_radius: 0.0,
@@ -146,8 +151,8 @@ fn convert_op(
         DrawOp::Sprite(sprite) => {
             if let Some(id) = sprites.resolve(&sprite.texture, mods, resources) {
                 out.push(MenuElement::SubImage {
-                    x: px(sprite.x),
-                    y: px(sprite.y),
+                    x: px_x(sprite.x),
+                    y: px_y(sprite.y),
                     w: px(sprite.w),
                     h: px(sprite.h),
                     sprite: id,
@@ -157,8 +162,8 @@ fn convert_op(
             }
         }
         DrawOp::Text(text) => out.push(MenuElement::McText {
-            x: px(text.x),
-            y: px(text.y),
+            x: px_x(text.x),
+            y: px_y(text.y),
             spans: vec![TextSpan::new(text.text.clone(), argb(text.color))],
             scale: FONT_SIZE * gs,
             centered: false,
@@ -184,7 +189,7 @@ fn convert_element(
         });
     }
     for op in &element.ops {
-        convert_op(op, gs, sprites, mods, resources, &mut out);
+        convert_op(op, (0.0, 0.0), gs, sprites, mods, resources, &mut out);
     }
     if element.clip.is_some() {
         out.push(MenuElement::ScissorPop);
