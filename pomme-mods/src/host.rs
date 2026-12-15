@@ -1576,7 +1576,12 @@ impl ModHost {
     fn refresh_frames(&self) {
         let targets = |hook| {
             self.chained(hook)
-                .filter_map(|loaded| loaded.workers.as_ref()?.frame_target(loaded.id()))
+                .filter_map(|loaded| {
+                    loaded
+                        .workers
+                        .as_ref()?
+                        .frame_target(loaded.id(), loaded.package.manifest.frame_timeout())
+                })
                 .collect::<Vec<_>>()
         };
         self.frames.set(FrameTargets::new(
@@ -4522,7 +4527,15 @@ mod tests {
         assert_eq!(functions("chat"), ["on-received", "on-send", "run-command"]);
         assert_eq!(functions("chat-control"), ["register-command", "feedback"]);
         assert_eq!(functions("sound"), ["on-sound"]);
-        assert_eq!(functions("frames"), ["on-frame-in", "on-frame-out"]);
+        assert_eq!(
+            functions("frames"),
+            [
+                "on-frame-in",
+                "on-frame-out",
+                "on-config-frame-in",
+                "on-config-frame-out"
+            ]
+        );
         assert_eq!(
             functions("registry"),
             [

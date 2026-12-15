@@ -1,10 +1,12 @@
 //! Frames: a mod with the `frames_in` or `frames_out` hook is shown the
-//! game-phase packets as the connection reads and writes them, in the
-//! server's wire version, and may drop or replace each with a function marked
-//! `#[frames(inbound)]` or `#[frames(outbound)]`. The handlers run on the
-//! mod's `frames` instance: it is the mod again, with its own memory, and it
-//! does not run `register`, so a handler keeps what it needs in its own
-//! statics and talks to the main instance with `worker::post`.
+//! game and configuration phase packets as the connection reads and writes
+//! them, in the server's wire version, and may drop or replace each with a
+//! function marked `#[frames(inbound)]` or `#[frames(outbound)]` (game phase)
+//! and `#[frames(config_inbound)]` or `#[frames(config_outbound)]`
+//! (configuration phase, never called for a server older than 1.20.2). The
+//! handlers run on the mod's `frames` instance: it is the mod again, with its
+//! own memory, and it does not run `register`, so a handler keeps what it needs
+//! in its own statics and talks to the main instance with `worker::post`.
 
 pub use crate::bindings::exports::pomme::mods::frames::FrameVerdict;
 
@@ -13,12 +15,22 @@ pub use crate::bindings::exports::pomme::mods::frames::FrameVerdict;
 pub trait Defaults {
     const __POMME_HAS_FRAMES_IN: bool = false;
     const __POMME_HAS_FRAMES_OUT: bool = false;
+    const __POMME_HAS_CONFIG_FRAMES_IN: bool = false;
+    const __POMME_HAS_CONFIG_FRAMES_OUT: bool = false;
 
     fn __pomme_frames_in(_: &[u8]) -> FrameVerdict {
         FrameVerdict::Pass
     }
 
     fn __pomme_frames_out(_: &[u8]) -> FrameVerdict {
+        FrameVerdict::Pass
+    }
+
+    fn __pomme_config_frames_in(_: &[u8]) -> FrameVerdict {
+        FrameVerdict::Pass
+    }
+
+    fn __pomme_config_frames_out(_: &[u8]) -> FrameVerdict {
         FrameVerdict::Pass
     }
 }
