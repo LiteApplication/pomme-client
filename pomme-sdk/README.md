@@ -466,6 +466,25 @@ first release freezes 1.0.0. After it an addition (a new interface, function or 
 changes or removes what a 1.0 mod uses raises the major number, with the host loading the
 versions it supports.
 
+## Mobile
+
+Mods are user wasm, so the device always compiles them at runtime and Cranelift ships in every build. On iOS, which forbids JIT, the host selects wasmtime's Pulley interpreter (`Config::target("pulley64")`). On Android it keeps native code. The `interpreter` feature of `pomme-mods` forces Pulley on any platform, which is how it is measured here.
+
+Measured on a Linux desktop with `cargo test -p pomme-sdk -p pomme-mods --test engine_speed -- --ignored --nocapture`, with and without `--features pomme-mods/interpreter`:
+
+| | native | Pulley |
+|---|---|---|
+| load of a small mod | 352 ms | 360 ms |
+| `raw_input` call | 0.42 us | 3.1 us |
+| `chat_received` call | 0.64 us | 5.1 us |
+| test binary, stripped | 21.8 MB | 22.0 MB |
+
+Pulley costs about 7 to 8 times more per call, which is far below a frame budget for event hooks. A mod doing heavy work every frame (Freecam's `build_view`, a bundled Opus encoder) has not been measured on a device. There is no size saving, because the compiler stays in the build to compile user wasm. A Pulley-only build without Cranelift would need mods precompiled ahead of time, which user-supplied wasm does not allow.
+
+The file watcher is not started on mobile, so there is no hot reload there. The touch layout shows a button for every mod action, and finger events reach `raw_input` as `RawEvent::Touch`. A consumed touch start keeps that finger from the game.
+
+Not verified: the cross-compile to Android and iOS (the build node has no NDK or Xcode, only a `--cfg mobile` check of pomme-client on Linux, which still stops in platform code (Vulkan surface, clipboard) that needs a real mobile target), and any run on a device.
+
 ## Types
 
 Types that carry data keep the names of Minecraft and the WIT: `RenderView`
