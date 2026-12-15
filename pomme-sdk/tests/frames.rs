@@ -1,17 +1,35 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use pomme_mods::{FrameOutcome, Hook};
+use pomme_mods::{FrameFilter, FrameOutcome, Hook, ModHost};
 
 mod common;
 
 use common::{Installed, build, install};
 
 const TRANSLATOR: &str = "translator";
+const SPLIT_ID: u8 = 0x70;
+const WAIT: Duration = Duration::from_secs(30);
 
 fn translator_wasm() -> &'static Path {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| build(TRANSLATOR, ""))
+}
+
+/// The filter once the mod's frames instance is up: it starts on its own
+/// thread.
+fn ready_filter(host: &ModHost) -> FrameFilter {
+    let filter = host.frame_filter().expect("a filter");
+    let started = Instant::now();
+    while filter.inbound(&[SPLIT_ID]) == FrameOutcome::Pass {
+        assert!(
+            started.elapsed() < WAIT,
+            "the frames instance never answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    filter
 }
 
 fn replaced(frames: &[&[u8]]) -> FrameOutcome {
@@ -28,14 +46,14 @@ fn a_mod_with_frames_hooks_gets_a_filter_and_others_do_not() {
         [TRANSLATOR]
     );
     assert!(host.frame_filter().is_some());
-    assert!(pomme_mods::ModHost::default().frame_filter().is_none());
+    assert!(ModHost::default().frame_filter().is_none());
 }
 
 #[test]
 #[ignore = "builds the examples for wasm32-wasip2"]
 fn inbound_frames_are_passed_split_or_dropped() {
     let Installed { host, .. } = install(TRANSLATOR, translator_wasm());
-    let filter = host.frame_filter().expect("a filter");
+    let filter = ready_filter(&host);
     assert_eq!(filter.inbound(&[0x20, 1, 2]), FrameOutcome::Pass);
     assert_eq!(
         filter.inbound(&[0x70, 9, 8]),
@@ -48,7 +66,7 @@ fn inbound_frames_are_passed_split_or_dropped() {
 #[ignore = "builds the examples for wasm32-wasip2"]
 fn outbound_frames_are_passed_renamed_or_dropped() {
     let Installed { host, .. } = install(TRANSLATOR, translator_wasm());
-    let filter = host.frame_filter().expect("a filter");
+    let filter = ready_filter(&host);
     assert_eq!(filter.outbound(&[0x20, 1]), FrameOutcome::Pass);
     assert_eq!(filter.outbound(&[0x60, 5]), replaced(&[&[0x61, 5]]));
     assert_eq!(filter.outbound(&[0x6e]), replaced(&[]));
@@ -59,7 +77,7 @@ fn outbound_frames_are_passed_renamed_or_dropped() {
 fn a_filter_whose_mod_was_unloaded_lets_every_frame_through() {
     let filter = {
         let Installed { host, .. } = install(TRANSLATOR, translator_wasm());
-        host.frame_filter().expect("a filter")
+        ready_filter(&host)
     };
     assert_eq!(filter.inbound(&[0x7e, 1]), FrameOutcome::Pass);
 }
