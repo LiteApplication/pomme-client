@@ -8,8 +8,10 @@ mod install;
 pub mod level_load;
 pub(crate) mod mod_block_cache;
 pub(crate) mod mod_blocks;
+pub(crate) mod mod_chat;
 pub mod mod_host;
 pub(crate) mod mod_hud;
+pub(crate) mod mod_input;
 pub(crate) mod mod_screens;
 pub(crate) mod phantom;
 pub mod phases;
@@ -861,7 +863,7 @@ impl ApplicationHandler for App {
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
-        event: WindowEvent,
+        mut event: WindowEvent,
     ) {
         if let Some(install) = &mut self.install {
             match event {
@@ -912,6 +914,26 @@ impl ApplicationHandler for App {
                 || !matches!(event, WindowEvent::CursorMoved { .. }))
         {
             self.last_input = Instant::now();
+        }
+        let modifiers = self.core.input.modifiers_state();
+        if !self
+            .core
+            .input
+            .raw_gate
+            .delivers_window(&mut self.core.mods, &event, modifiers)
+        {
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event: key, .. } = &mut event
+            && key.state.is_pressed()
+            && let Some(text) = &key.text
+            && !self
+                .core
+                .input
+                .raw_gate
+                .delivers_text(&mut self.core.mods, text)
+        {
+            key.text = None;
         }
         let binding_capture = self.core.menu.binding_capture_active()
             && self.core.unfocused_since.is_none()
@@ -1236,17 +1258,10 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                // In GLFW's units, which vanilla reads: lines, with precise
-                // (trackpad) deltas at a tenth of a pixel on macOS and Wayland.
                 // TODO: vanilla then applies `mouseWheelSensitivity` and
                 // `discreteMouseScroll` (MouseHandler.onScroll); pomme has
                 // neither option, so these act as their defaults (1.0, off).
-                let (scroll_x, scroll_y) = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    winit::event::MouseScrollDelta::PixelDelta(p) => {
-                        (p.x as f32 / 10.0, p.y as f32 / 10.0)
-                    }
-                };
+                let (scroll_x, scroll_y) = input::scroll_amount(delta);
                 let scroll = scroll_y;
                 match self.phase.get_mut() {
                     AppPhase::InMenu { .. } | AppPhase::Connecting { .. } => {
@@ -1369,7 +1384,7 @@ impl ApplicationHandler for App {
                 if !matches!(self.phase.get(), AppPhase::InGame { .. }) {
                     core.input.set_menu_capture(true);
                 }
-                let should_apply_cursor_grab = core.input.update(&mut self.phase);
+                let should_apply_cursor_grab = core.input.update(&mut self.phase, &mut core.mods);
                 if should_apply_cursor_grab
                     && let AppPhase::InGame { gfx, game, .. } = self.phase.get_mut()
                 {
@@ -1593,6 +1608,11 @@ impl ApplicationHandler for App {
             && !self.core.test_window
             && self.core.input.is_cursor_captured()
             && self.world_has_pointer()
+            && self
+                .core
+                .input
+                .raw_gate
+                .delivers_look(&mut self.core.mods, delta)
         {
             self.core.input.on_mouse_motion(delta);
             self.last_input = Instant::now();
