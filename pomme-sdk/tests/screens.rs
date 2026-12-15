@@ -43,6 +43,7 @@ fn frame(screen: &str, panel: [i32; 4]) -> ScreenFrame {
         mouse_x: 0,
         mouse_y: 0,
         ticks: 0,
+        container: None,
     }
 }
 

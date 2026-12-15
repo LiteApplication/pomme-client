@@ -5,15 +5,18 @@
 //! Needs the `screens` hook.
 //!
 //! A screen is named like the game names it: `minecraft:pause` for the pause
-//! menu, `minecraft:container` for the game's own container menus, the
+//! menu, `minecraft:container` for the game's own container menus (with
+//! `frame.container` naming the menu and giving its slots), the
 //! `<mod id>:<name>` of a mod's container menu, or the id of a plain screen a
 //! mod opened.
 
 use std::ops::{Deref, DerefMut};
 
 use crate::Identifier;
-pub use crate::bindings::exports::pomme::mods::screens::ScreenFrame;
 use crate::bindings::exports::pomme::mods::screens::{Button, ScreenUi as WireUi};
+pub use crate::bindings::exports::pomme::mods::screens::{
+    ContainerLayout, Rect, ScreenFrame, SlotPlace,
+};
 use crate::bindings::pomme::mods::screen_control;
 pub use crate::bindings::pomme::mods::screen_control::ScreenError;
 use crate::canvas::Canvas;
