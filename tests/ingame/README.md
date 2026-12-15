@@ -296,7 +296,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | An entity | `entity` (kind), optional `variant` (asset name, e.g. `cold`, or a painting's, e.g. `kebab`), `name`, `baby`, `glowing`, `villager_type`, `profession` and `item` (what an item frame holds or a thrown item shows) |
 | A dropped item | `item_entity`, optional `count` |
 | An advancement | `advancement` (id) |
-| A chat line | `chat` (text it contains) |
+| A chat line | `chat` (text it contains); `chat_absent` passes while no line contains the text, so put it after a line that shows the one it checks was let through |
 | The recipe book | `recipes`: `at_least` (that many recipes known), `highlighted` (that many still marked new) |
 | A block | `block` (state name, e.g. `air`), `at`, optional `block_entity` (type) |
 | A biome | `biome` (name, e.g. `swamp`), `at` |
@@ -309,7 +309,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | The open menu | `menu` (a container's menu type, e.g. `generic_9x3`, or `inventory`, `creative`, `pause`, `sign` (the sign editor), `win` (the credits after leaving the End), `none`), optional `title`; on the creative screen also `tab` (its vanilla id, e.g. `building_blocks`), `row` (the first catalog row shown) and `search` |
 | A scrolling list | `list`: where an options screen's or Key Binds' list sits, `top`, `end` or `middle` (other lists don't report it yet) |
 | The HUD text | `hud = { ... }` with any of `title`, `subtitle` and `sidebar_title` (`""` when none is shown), `boss_bars` (every name, top to bottom), `sidebar` (every row as `"name number"`, top to bottom), `tab_list` (every listed player as `{ name, game_mode? }`, in tab order), `chat_open` and `action_bar` (`""` when none shows) |
-| A played sound | `sound` (event name, e.g. `block.note_block.harp`), among the last 64 played |
+| A played sound | `sound` (event name, e.g. `block.note_block.harp`), among the last 64 played; `sound_absent` for one that is not among them |
 
 Slots are menu slots. In the player inventory, 5-8 are armor (head to feet),
 9-35 the main inventory, 36-44 the hotbar and 45 the offhand. `/give` fills
