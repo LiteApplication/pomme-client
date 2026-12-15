@@ -34,7 +34,6 @@ use winit::window::{Window, WindowId};
 
 use crate::app::core::AppCore;
 use crate::app::input::Action;
-use crate::app::input::touch::TouchLayout;
 use crate::app::phases::connecting::{ConnectingUpdateResult, update_connecting};
 use crate::app::phases::in_game::{GameState, GameUpdateResult, start_chunk_load, update_game};
 use crate::app::phases::in_menu::{self, MenuUpdateResult, update_menu};
