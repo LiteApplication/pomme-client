@@ -1038,7 +1038,7 @@ fn build_example(name: &str) -> Result<PathBuf, String> {
     if std::env::var_os(NOBUILD_VAR).is_some() && wasm.is_file() {
         return Ok(wasm);
     }
-    let status = Command::new(env!("CARGO"))
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["build", "--release", "--target", "wasm32-wasip2"])
         .current_dir(Path::new(MOD_EXAMPLES).join(name))
         .env(
