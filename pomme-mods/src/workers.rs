@@ -23,6 +23,7 @@ use crate::host::{
 };
 use crate::imports::ModKeys;
 use crate::manifest::{FRAMES_INSTANCE, MAIN_INSTANCE};
+use crate::overlay_control::OverlayControl;
 use crate::payload::ModPayloads;
 use crate::player_control::PlayerControl;
 use crate::registry::ModBindings;
@@ -216,6 +217,7 @@ impl WorkerSeed {
             worker: link,
             text: Arc::clone(&self.text),
             actions: PlayerControl::default(),
+            overlay: OverlayControl::default(),
         })
     }
 

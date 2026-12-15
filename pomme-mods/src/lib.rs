@@ -35,6 +35,8 @@ mod keys;
 mod manifest;
 mod order;
 #[cfg(feature = "host")]
+mod overlay_control;
+#[cfg(feature = "host")]
 mod payload;
 #[cfg(feature = "host")]
 mod player_control;

@@ -295,6 +295,16 @@ send it. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_pla
 player between frames, a few per call; a mod cannot move the player or edit the inventory
 beyond that (input filtering already rewrites movement).
 
+Most things a mod changes are not hook return values: the host also offers imports a mod
+calls from any hook, worker or lifecycle call, each checked against the hooks the manifest
+declares and bounded per call. For the HUD and the tooltip they are
+`hud::set_layer_hidden(layer, hidden)` and `hud::layer_hidden(layer)` (a hidden vanilla layer
+stays hidden until the mod shows it, even from a `config-changed` call; it comes back when the
+mod stops), `tooltip::add_text(text, color)` inside the `item_tooltip` call, and
+`PlayerControl` and `text::width` below. The return value of a hook (`DrawContext::hide_vanilla`,
+`TooltipLines`) stays as the other way to the same result. New capabilities are added as
+imports first, and a hook result is widened only when the host needs the data in order.
+
 A call draws at most 64 elements, 2048 operations in all, texts of 256 bytes, and a tooltip
 gets 32 lines of 16 spans. The rest is dropped. The `appleskin` example (food values on
 the bars and tooltips) uses all of it.

@@ -297,6 +297,24 @@ interface player-control {
     command: func(command: string) -> bool;
 }
 
+interface hud-control {
+    /// Hides a vanilla layer (`hotbar`, `armor-bar`, `health-bar`, `food-bar`,
+    /// `air-bar`, `experience-bar`, `crosshair`, `boss-bars`, `effects`,
+    /// `scoreboard` or `vehicle-hearts`) until the mod shows it again, or
+    /// shows it. Callable from any hook, worker or lifecycle call of a mod
+    /// that declares `draw_hud`; answers whether the game took it. The layer
+    /// comes back at once when the mod stops (trap, unload, turned off).
+    set-layer-hidden: func(layer: string, hidden: bool) -> bool;
+    /// Whether this mod hides the layer now.
+    layer-hidden: func(layer: string) -> bool;
+}
+
+interface tooltip-control {
+    /// Adds a plain line to the item tooltip being built, during the
+    /// `item_tooltip` call of a mod that declares it; false past 32 lines.
+    add-text: func(text: string, color: option<u32>) -> bool;
+}
+
 interface tooltip {
     use draw.{op};
     use item.{item-stack};
@@ -836,6 +854,8 @@ world mod-world {
     import settings;
     import player;
     import player-control;
+    import hud-control;
+    import tooltip-control;
     import text;
     import network;
     import audio-playback;

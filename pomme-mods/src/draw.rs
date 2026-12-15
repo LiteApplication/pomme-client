@@ -80,6 +80,29 @@ pub enum HudLayer {
 }
 
 impl HudLayer {
+    /// The layer called `name` in the WIT, such as `armor-bar`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|layer| layer.name() == name)
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hotbar => "hotbar",
+            Self::ArmorBar => "armor-bar",
+            Self::HealthBar => "health-bar",
+            Self::FoodBar => "food-bar",
+            Self::AirBar => "air-bar",
+            Self::ExperienceBar => "experience-bar",
+            Self::Crosshair => "crosshair",
+            Self::BossBars => "boss-bars",
+            Self::Effects => "effects",
+            Self::Scoreboard => "scoreboard",
+            Self::VehicleHearts => "vehicle-hearts",
+        }
+    }
+
     pub const ALL: [Self; 11] = [
         Self::Hotbar,
         Self::ArmorBar,

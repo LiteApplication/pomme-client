@@ -32,6 +32,7 @@ use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
+use crate::overlay_control::{self, OverlayControl};
 use crate::payload::{self, ModPayloads, OutgoingPayload};
 use crate::player_control::{self, PlayerAction, PlayerControl};
 use crate::registry::{self, BlockBinding, MenuBinding, ModBindings};
@@ -341,6 +342,7 @@ pub(crate) struct ModState {
     pub(crate) worker: WorkerLink,
     pub(crate) text: Arc<TextMetrics>,
     pub(crate) actions: PlayerControl,
+    pub(crate) overlay: OverlayControl,
 }
 
 impl ModState {
@@ -598,6 +600,10 @@ impl LoadedMod {
                 chat: ChatControl::new(id, package.manifest.declares(Hook::Chat), claims),
                 text: Arc::clone(text),
                 actions: PlayerControl::new(package.manifest.declares(Hook::LocalPlayer)),
+                overlay: OverlayControl::new(
+                    package.manifest.declares(Hook::Hud),
+                    package.manifest.declares(Hook::ItemTooltip),
+                ),
                 screens: ScreenControl::new(
                     id,
                     package
@@ -781,6 +787,7 @@ impl LoadedMod {
         self.store.data_mut().payloads.reset_call();
         self.store.data_mut().chat.reset_call();
         self.store.data_mut().actions.reset_call();
+        self.store.data_mut().overlay.reset_call();
         let started = Instant::now();
         let result = Budgets::current(&self.budgets)
             .arm(&mut self.store)
@@ -845,6 +852,9 @@ impl LoadedMod {
             return;
         };
         limit_hud(&mut drawn.elements);
+        drawn
+            .hide_layers
+            .extend_from_slice(self.store.data().overlay.hidden());
         if frame.gui_hidden {
             drawn.elements.retain(|element| element.when_hidden);
             drawn.hide_layers.clear();
@@ -866,6 +876,7 @@ impl LoadedMod {
         }) else {
             return;
         };
+        lines.append(&mut self.store.data_mut().overlay.take_lines());
         limit_tooltip(&mut lines);
         out.append(&mut lines);
     }
@@ -1038,6 +1049,7 @@ impl Runtime {
         segments::add_to_linker(&mut linker)?;
         text::add_to_linker(&mut linker)?;
         player_control::add_to_linker(&mut linker)?;
+        overlay_control::add_to_linker(&mut linker)?;
         workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
         Ok(linker)
@@ -4200,6 +4212,11 @@ mod tests {
             functions("player-control"),
             ["select-slot", "say", "command"]
         );
+        assert_eq!(
+            functions("hud-control"),
+            ["set-layer-hidden", "layer-hidden"]
+        );
+        assert_eq!(functions("tooltip-control"), ["add-text"]);
         assert_eq!(functions("text"), ["width"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
