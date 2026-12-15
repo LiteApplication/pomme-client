@@ -42,7 +42,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
     };
     Outcome::Done(match command {
         Command::Chat { text } => {
-            connection.packet_tx.send_chat(text.clone());
+            core.send_chat_message(game, connection, text.clone());
             Ok(Value::Null)
         }
         Command::OpenInventory | Command::CloseMenu => {
