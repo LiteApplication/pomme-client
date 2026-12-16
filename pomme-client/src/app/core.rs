@@ -5536,6 +5536,17 @@ impl AppCore {
         // the same fixed origin.
         let input_live = game.input_live() && game.chunk_load_bench.is_none();
 
+        // A screen takes the keys, not the hotbar selection: a neutral input
+        // on slot 0 would tell the server the held item changed.
+        let mut neutral = InputState::released();
+        neutral.set_selected_slot(self.input.selected_slot());
+        let consumed = if input_live {
+            frame.filter_and_hold(&mut self.mods, &mut self.input)
+        } else {
+            self.input.unlock_slot();
+            frame.filter_and_hold(&mut self.mods, &mut neutral)
+        };
+
         // Vanilla Minecraft.handleKeybinds: the spectator-effect toggle,
         // offhand-swap then drop consume the queued key presses each tick;
         // spectators consume the last two without acting.
@@ -5548,13 +5559,13 @@ impl AppCore {
                 game.spectator_effect_active = !game.spectator_effect_active;
             }
             while self.input.consume_click(Action::SwapOffhand) {
-                if !spectator {
+                if !spectator && !consumed.swap_hands() {
                     crate::player::interaction::send_swap_offhand(&connection.packet_tx);
                 }
             }
             while self.input.consume_click(Action::DropItem) {
                 let whole_stack = self.input.ctrl_held();
-                if !spectator {
+                if !spectator && !consumed.drop() {
                     // Vanilla `LocalPlayer.drop` always sends the action
                     // packet; only the swing is gated on something actually
                     // dropping.
@@ -5592,9 +5603,11 @@ impl AppCore {
             }
         }
         let clicks = if input_live {
+            let attack = self.input.take_clicks(Action::Destroy);
+            let use_item = self.input.take_clicks(Action::Use);
             crate::player::interaction::Clicks {
-                attack: self.input.take_clicks(Action::Destroy),
-                use_item: self.input.take_clicks(Action::Use),
+                attack: if consumed.attack() { 0 } else { attack },
+                use_item: if consumed.use_item() { 0 } else { use_item },
                 pick: self.input.take_clicks(Action::PickBlock),
             }
         } else {
@@ -5603,13 +5616,7 @@ impl AppCore {
         // A press queued while a menu or chat was open must not fire later.
         self.input.clear_click_counts();
 
-        // A screen takes the keys, not the hotbar selection: a neutral input
-        // on slot 0 would tell the server the held item changed.
-        let mut neutral = InputState::released();
-        neutral.set_selected_slot(self.input.selected_slot());
         let input = if input_live { &self.input } else { &neutral };
-        frame.set_movement(input);
-        frame.filter(&mut self.mods);
 
         // Vanilla LocalPlayer.aiStep ride-jump charge. `was_jump_pressed`
         // still holds last tick's key here (movement::tick overwrites it
@@ -5889,6 +5896,7 @@ impl AppCore {
             self.send_player_command(connection, game, PlayerCommand::StartFallFlying);
         }
         Self::send_input_packet(frame, connection, game);
+        self.input.release_hold();
         if game.riding_vehicle_id.is_some() {
             self.send_passenger_packets(connection, game);
         } else {

@@ -768,7 +768,7 @@ pub struct RenderView {
 }
 
 impl RenderView {
-    pub fn to_mod(self) -> ModView {
+    pub fn to_mod(self, delta_seconds: f32) -> ModView {
         ModView {
             x: self.position.x,
             y: self.position.y,
@@ -776,6 +776,7 @@ impl RenderView {
             yaw: self.look_dir.y_rot_deg(),
             pitch: self.look_dir.x_rot_deg(),
             fov: self.base_fov_degrees,
+            delta_seconds,
         }
     }
 

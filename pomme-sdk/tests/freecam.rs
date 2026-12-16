@@ -9,6 +9,11 @@ use common::{Installed, build, install as install_example, load};
 
 const EXAMPLE: &str = "freecam";
 const SPEED: f64 = 2.0;
+const FRAME: f32 = 0.0625;
+const TICKS_PER_SECOND: f64 = 20.0;
+
+#[path = "../examples/freecam/src/smoothing.rs"]
+mod smoothing;
 
 fn built_wasm() -> &'static Path {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
@@ -24,6 +29,26 @@ fn set_speed(host: &mut ModHost, speed: f64) {
         .expect("speed is in range");
 }
 
+fn set_smoothing(host: &mut ModHost, seconds: f64) {
+    host.set_setting("freecam", "smoothing", SettingValue::Float(seconds))
+        .expect("smoothing is in range");
+}
+
+fn per_frame(speed: f64) -> f64 {
+    speed * TICKS_PER_SECOND * f64::from(FRAME)
+}
+
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-9, "{a} != {b}");
+}
+
+fn frame() -> ModView {
+    ModView {
+        delta_seconds: FRAME,
+        ..view()
+    }
+}
+
 fn view() -> ModView {
     ModView {
         x: 10.0,
@@ -32,11 +57,19 @@ fn view() -> ModView {
         yaw: 90.0,
         pitch: 10.0,
         fov: 70.0,
+        delta_seconds: 0.0,
     }
 }
 
 fn input() -> ModInput {
     ModInput::default()
+}
+
+fn forward() -> ModInput {
+    ModInput {
+        forward: true,
+        ..input()
+    }
 }
 
 fn toggled(host: &mut ModHost) {
@@ -60,7 +93,7 @@ fn declared_hooks_are_loaded() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn the_manifest_keybind_and_setting_are_known_without_running_the_mod() {
+fn the_manifest_keybind_and_settings_are_known_without_running_the_mod() {
     let installed = install();
     let keys: Vec<_> = installed
         .host
@@ -70,33 +103,32 @@ fn the_manifest_keybind_and_setting_are_known_without_running_the_mod() {
     assert_eq!(keys, [("freecam", "toggle", Some("F6"))]);
     let entry = installed.host.entries().next().expect("one mod");
     assert_eq!(entry.settings.get("speed"), Some(&SettingValue::Float(0.5)));
-    assert_eq!(entry.settings.decls().len(), 1);
+    assert_eq!(
+        entry.settings.get("smoothing"),
+        Some(&SettingValue::Float(0.15))
+    );
+    assert_eq!(entry.settings.decls().len(), 2);
 }
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
 fn the_speed_setting_is_read_from_the_host_and_follows_changes() {
     let mut installed = install();
+    set_smoothing(&mut installed.host, 0.0);
     installed.host.build_view(&mut view());
     toggled(&mut installed.host);
-    let mut step = ModInput {
-        forward: true,
-        ..input()
-    };
-    installed.host.filter_input(&mut step);
-    let mut moved = view();
+    installed.host.filter_input(&mut forward());
+    let mut moved = frame();
     installed.host.build_view(&mut moved);
     let yaw = f64::from(view().yaw).to_radians();
-    assert_eq!(moved.x, view().x - yaw.sin() * 0.5);
+    close(moved.x, view().x - yaw.sin() * per_frame(0.5));
 
     set_speed(&mut installed.host, SPEED);
-    let mut step = ModInput {
-        forward: true,
-        ..input()
-    };
-    installed.host.filter_input(&mut step);
     installed.host.build_view(&mut moved);
-    assert_eq!(moved.x, view().x - yaw.sin() * (0.5 + SPEED));
+    close(
+        moved.x,
+        view().x - yaw.sin() * (per_frame(0.5) + per_frame(SPEED)),
+    );
 }
 
 #[test]
@@ -106,30 +138,34 @@ fn a_changed_speed_is_saved_and_read_back_after_a_restart() {
     set_speed(&mut installed.host, SPEED);
     assert!(installed.dir.path().join("config/freecam.json").is_file());
     let mut restarted = load(&installed.dir);
+    set_smoothing(&mut restarted, 0.0);
     restarted.build_view(&mut view());
     toggled(&mut restarted);
-    let mut step = ModInput {
-        forward: true,
-        ..input()
-    };
-    restarted.filter_input(&mut step);
-    let mut moved = view();
+    restarted.filter_input(&mut forward());
+    let mut moved = frame();
     restarted.build_view(&mut moved);
     let yaw = f64::from(view().yaw).to_radians();
-    assert_eq!(moved.x, view().x - yaw.sin() * SPEED);
+    close(moved.x, view().x - yaw.sin() * per_frame(SPEED));
 }
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn a_speed_outside_the_manifest_range_is_refused() {
+fn a_setting_outside_the_manifest_range_is_refused() {
     let mut installed = install();
-    for speed in [0.0, 11.0, f64::NAN] {
+    for (setting, value) in [
+        ("speed", 0.0),
+        ("speed", 11.0),
+        ("speed", f64::NAN),
+        ("smoothing", -0.1),
+        ("smoothing", 1.5),
+        ("smoothing", f64::NAN),
+    ] {
         let result = installed
             .host
-            .set_setting("freecam", "speed", SettingValue::Float(speed));
+            .set_setting("freecam", setting, SettingValue::Float(value));
         assert!(
             matches!(result, Err(SettingError::Invalid { .. })),
-            "{speed}"
+            "{setting} {value}"
         );
     }
 }
@@ -139,65 +175,158 @@ fn a_speed_outside_the_manifest_range_is_refused() {
 fn build_view_is_untouched_until_toggled_then_follows_the_camera() {
     let mut installed = install();
     set_speed(&mut installed.host, SPEED);
-    let mut before = view();
+    set_smoothing(&mut installed.host, 0.0);
+    let mut before = frame();
     installed.host.build_view(&mut before);
-    assert_eq!(before, view());
+    assert_eq!(before, frame());
 
     toggled(&mut installed.host);
-    let mut forward = ModInput {
-        forward: true,
-        look_yaw: 0.0,
-        ..input()
-    };
-    installed.host.filter_input(&mut forward);
+    installed.host.filter_input(&mut forward());
     let mut moved = ModView {
         x: 99.0,
         y: 99.0,
         z: 99.0,
         yaw: 0.0,
         pitch: 0.0,
-        ..view()
+        ..frame()
     };
     installed.host.build_view(&mut moved);
     let yaw = f64::from(view().yaw).to_radians();
-    assert_eq!(moved.x, view().x - yaw.sin() * SPEED);
-    assert_eq!(moved.z, view().z + yaw.cos() * SPEED);
+    close(moved.x, view().x - yaw.sin() * per_frame(SPEED));
+    close(moved.z, view().z + yaw.cos() * per_frame(SPEED));
     assert_eq!(
         (moved.y, moved.yaw, moved.pitch, moved.fov),
         (64.0, 90.0, 10.0, 70.0)
     );
 
     toggled(&mut installed.host);
-    let mut back = view();
+    let mut back = frame();
     installed.host.build_view(&mut back);
-    assert_eq!(back, view());
+    assert_eq!(back, frame());
 }
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn filter_input_swallows_movement_and_look_only_while_active() {
+fn the_camera_covers_the_same_distance_at_any_frame_rate() {
+    let mut installed = install();
+    set_speed(&mut installed.host, SPEED);
+    set_smoothing(&mut installed.host, 0.0);
+    installed.host.build_view(&mut view());
+    toggled(&mut installed.host);
+    installed.host.filter_input(&mut forward());
+    let moved = (0..4)
+        .map(|_| {
+            let mut sub = ModView {
+                delta_seconds: FRAME / 4.0,
+                ..view()
+            };
+            installed.host.build_view(&mut sub);
+            sub
+        })
+        .last()
+        .expect("four frames");
+    let yaw = f64::from(view().yaw).to_radians();
+    close(moved.x, view().x - yaw.sin() * per_frame(SPEED));
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn smoothing_eases_the_camera_towards_where_the_keys_lead_it() {
+    let mut installed = install();
+    set_speed(&mut installed.host, SPEED);
+    set_smoothing(&mut installed.host, 0.5);
+    installed.host.build_view(&mut view());
+    toggled(&mut installed.host);
+    installed.host.filter_input(&mut forward());
+    let yaw = f64::from(view().yaw).to_radians();
+    let target = view().x - yaw.sin() * per_frame(SPEED);
+    let mut moved = frame();
+    installed.host.build_view(&mut moved);
+    let eased = smoothing::ease(view().x, target, smoothing::blend(0.5, f64::from(FRAME)));
+    close(moved.x, eased);
+    assert!(moved.x < view().x && moved.x > target);
+
+    let mut looked = ModInput {
+        look_yaw: 10.0,
+        ..input()
+    };
+    installed.host.filter_input(&mut looked);
+    let mut turned = frame();
+    installed.host.build_view(&mut turned);
+    assert!(turned.yaw > view().yaw && turned.yaw < view().yaw + 10.0);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn filter_input_keeps_the_player_neutral_only_while_active() {
     let mut installed = install();
     let mut idle = ModInput {
         forward: true,
+        jump: true,
         look_yaw: 3.0,
         look_pitch: 1.0,
         ..input()
     };
-    installed.host.build_view(&mut view());
+    installed.host.build_view(&mut frame());
     installed.host.filter_input(&mut idle);
-    assert!(idle.forward && idle.look_yaw == 3.0);
+    assert!(idle.forward && idle.jump && idle.look_yaw == 3.0 && !idle.lock_hotbar);
 
     toggled(&mut installed.host);
-    let mut held = ModInput {
+    let busy = ModInput {
         forward: true,
+        backward: true,
+        left: true,
+        right: true,
+        jump: true,
+        sneak: true,
         sprint: true,
         look_yaw: 3.0,
         look_pitch: 1.0,
-        ..input()
+        attack: true,
+        use_item: true,
+        drop: true,
+        swap_hands: true,
+        lock_hotbar: false,
     };
-    installed.host.filter_input(&mut held);
-    assert_eq!(held, input());
-    let mut turned = view();
+    for _ in 0..3 {
+        let mut held = busy;
+        installed.host.filter_input(&mut held);
+        assert_eq!(
+            held,
+            ModInput {
+                lock_hotbar: true,
+                ..input()
+            }
+        );
+    }
+    set_smoothing(&mut installed.host, 0.0);
+    let mut turned = frame();
     installed.host.build_view(&mut turned);
-    assert_eq!((turned.yaw, turned.pitch), (93.0, 11.0));
+    assert_eq!((turned.yaw, turned.pitch), (99.0, 13.0));
+
+    toggled(&mut installed.host);
+    let mut back = busy;
+    installed.host.filter_input(&mut back);
+    assert_eq!(back, busy);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn keys_held_when_freecam_ends_do_not_leave_the_camera_or_the_player_stuck() {
+    let mut installed = install();
+    set_smoothing(&mut installed.host, 0.0);
+    installed.host.build_view(&mut frame());
+    toggled(&mut installed.host);
+    installed.host.filter_input(&mut forward());
+    installed.host.build_view(&mut frame());
+    toggled(&mut installed.host);
+    toggled(&mut installed.host);
+    let mut resting = frame();
+    installed.host.build_view(&mut resting);
+    assert_eq!(resting, frame());
+    let mut released = input();
+    installed.host.filter_input(&mut released);
+    let mut again = frame();
+    installed.host.build_view(&mut again);
+    assert_eq!(again, frame());
 }

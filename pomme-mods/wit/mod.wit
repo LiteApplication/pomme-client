@@ -112,6 +112,9 @@ interface view {
         yaw: f32,
         pitch: f32,
         fov: f32,
+        /// Real seconds since the previous frame; read only, the game ignores
+        /// what a mod returns here.
+        delta-seconds: f32,
     }
 
     build-view: func(view: render-view) -> render-view;
@@ -128,6 +131,16 @@ interface input {
         sprint: bool,
         look-yaw: f32,
         look-pitch: f32,
+        /// Held or pressed since the last tick. A mod that clears one consumes
+        /// it: the game does not attack, use, drop or swap for it. A mod
+        /// cannot add a press that was not there.
+        attack: bool,
+        use-item: bool,
+        drop: bool,
+        swap-hands: bool,
+        /// Keeps the held slot from changing: the digits, the wheel and the
+        /// bumpers do nothing while it is set.
+        lock-hotbar: bool,
     }
 
     filter-input: func(frame: input-frame) -> input-frame;
