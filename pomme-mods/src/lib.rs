@@ -31,6 +31,9 @@ mod payload;
 #[cfg(feature = "host")]
 mod registry;
 #[cfg(feature = "host")]
+mod screen_ui;
+mod screens;
+#[cfg(feature = "host")]
 mod segments;
 mod settings;
 mod signature;
@@ -96,7 +99,14 @@ pub use payload::{
     UNREGISTER_CHANNEL, decode_channels, encode_channels,
 };
 #[cfg(feature = "host")]
-pub use registry::{BlockBinding, layout_difference};
+pub use registry::{BlockBinding, MenuBinding, layout_difference};
+#[cfg(feature = "host")]
+pub use screen_ui::{ScreenButton, ScreenContribution, ScreenFrame, ScreenRequest, ScreenUi};
+pub use screens::{
+    BackgroundTexture, DEFAULT_SIZE, DEFAULT_TITLE, HOTBAR_OFFSET, InventoryGrid,
+    MAX_CONTAINER_SLOTS, MAX_SCREEN_FILE_BYTES, MAX_SCREENS, SCREENS_DIR, SLOT_STRIDE,
+    ScreenBackground, ScreenError, ScreenLayout, ScreenProblem, ScreenSet, SlotGroup, SlotRule,
+};
 #[cfg(feature = "host")]
 pub use segments::SegmentChange;
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};

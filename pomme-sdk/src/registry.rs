@@ -31,3 +31,11 @@ pub fn bind_block(
         .collect();
     registry::bind_block(block, first_state, &properties)
 }
+
+/// Binds the menu type of a content mod, `menu` (`<mod id>:<name>` of one of
+/// the mod's screen layouts), to the registry id `id` the server gives it, as
+/// its open-screen packet carries it. A menu no installed mod has a layout for
+/// is ignored. Bindings last until the connection ends.
+pub fn bind_menu(menu: &str, id: u32) -> Result<(), BindError> {
+    registry::bind_menu(menu, id)
+}

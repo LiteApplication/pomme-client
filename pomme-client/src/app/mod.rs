@@ -11,6 +11,7 @@ pub(crate) mod mod_block_cache;
 pub(crate) mod mod_blocks;
 pub mod mod_host;
 pub(crate) mod mod_hud;
+pub(crate) mod mod_screens;
 pub(crate) mod phantom;
 pub mod phases;
 mod sniffer;

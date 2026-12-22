@@ -31,7 +31,11 @@ use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
 use crate::payload::{self, ModPayloads, OutgoingPayload};
-use crate::registry::{self, BlockBinding, ModBindings};
+use crate::registry::{self, BlockBinding, MenuBinding, ModBindings};
+use crate::screen_ui::{
+    self, ScreenContribution, ScreenControl, ScreenFrame, ScreenRequest, ScreenUi, limit_screen,
+};
+use crate::screens::{ScreenLayout, ScreenProblem};
 use crate::segments::{self, Readable, Replaced, Segments};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
@@ -315,6 +319,7 @@ pub(crate) struct ModState {
     pub(crate) mounts: Mounts,
     pub(crate) payloads: ModPayloads,
     pub(crate) bindings: ModBindings,
+    pub(crate) screens: ScreenControl,
     pub(crate) segments: Arc<Segments>,
     pub(crate) readable: Readable,
     pub(crate) worker: WorkerLink,
@@ -358,6 +363,8 @@ impl ModState {
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
 type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
+type DrawScreenFunc = TypedFunc<(ScreenFrame,), (ScreenUi,)>;
+type ClickedFunc = TypedFunc<(String, String), ()>;
 type BlockCacheFunc = TypedFunc<(CacheQuery,), (Result<Vec<CacheValue>, String>,)>;
 type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
 type MessageFunc = TypedFunc<(String, Vec<u8>), ()>;
@@ -430,6 +437,7 @@ struct LoadedMod {
     events: Option<TypedFunc<(ModEvent,), ()>>,
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
+    screens: Option<(DrawScreenFunc, ClickedFunc)>,
     block_cache: Option<BlockCacheFunc>,
     payload: Option<PayloadFunc>,
     on_message: Option<MessageFunc>,
@@ -455,6 +463,7 @@ pub struct ModEntry<'a> {
     /// before it. Cleared by the next reload that works.
     pub reload_error: Option<&'a str>,
     pub block_problems: &'a [BlockProblem],
+    pub screen_problems: &'a [ScreenProblem],
 }
 
 impl LoadedMod {
@@ -564,6 +573,15 @@ impl LoadedMod {
                 mounts,
                 payloads: ModPayloads::new(package.manifest.server.clone()),
                 bindings: ModBindings::new(package.manifest.bridge),
+                screens: ScreenControl::new(
+                    id,
+                    package
+                        .screens
+                        .layouts
+                        .iter()
+                        .map(|layout| layout.menu.clone())
+                        .collect(),
+                ),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -617,6 +635,16 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "item-tooltip")
             })
             .transpose()?;
+        let screens = declared(Hook::Screens)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "screens")
+                    .ok_or_else(|| wasmtime::format_err!("missing export screens"))?;
+                Ok::<_, wasmtime::Error>((
+                    typed_export(&instance, &mut store, &iface, "draw-screen")?,
+                    typed_export(&instance, &mut store, &iface, "clicked")?,
+                ))
+            })
+            .transpose()?;
         let block_cache = declared(Hook::BlockCache)
             .then(|| {
                 let iface = interface_export(&instance, &mut store, "block-handler")
@@ -666,6 +694,7 @@ impl LoadedMod {
             events,
             hud,
             tooltip,
+            screens,
             block_cache,
             payload,
             disabled: None,
@@ -802,6 +831,35 @@ impl LoadedMod {
         out.append(&mut lines);
     }
 
+    fn draw_screen(&mut self, frame: &ScreenFrame, out: &mut Vec<ScreenContribution>) {
+        let Some((draw, _)) = self.screens else {
+            return;
+        };
+        let Some((mut ui,)) = self.call(CallKind::Hook(Hook::Screens), |store| {
+            draw.call(store, (frame.clone(),))
+        }) else {
+            return;
+        };
+        limit_screen(&mut ui);
+        if ui.ops.is_empty() && ui.buttons.is_empty() {
+            return;
+        }
+        out.push(ScreenContribution {
+            mod_id: self.id().to_owned(),
+            ops: ui.ops,
+            buttons: ui.buttons,
+        });
+    }
+
+    fn screen_clicked(&mut self, screen: &str, button: &str) {
+        let Some((_, clicked)) = self.screens else {
+            return;
+        };
+        self.call(CallKind::Hook(Hook::Screens), |store| {
+            clicked.call(store, (screen.to_owned(), button.to_owned()))
+        });
+    }
+
     fn compute_block_cache(
         &mut self,
         query: &CacheQuery,
@@ -936,6 +994,7 @@ impl Runtime {
         imports::add_to_linker(&mut linker)?;
         payload::add_to_linker(&mut linker)?;
         registry::add_to_linker(&mut linker)?;
+        screen_ui::add_to_linker(&mut linker)?;
         segments::add_to_linker(&mut linker)?;
         workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
@@ -970,6 +1029,7 @@ pub struct DataEntry<'a> {
     pub reload_error: Option<&'a str>,
     pub turned_off: bool,
     pub block_problems: &'a [BlockProblem],
+    pub screen_problems: &'a [ScreenProblem],
 }
 
 /// One installed mod that is not running, as the mod list shows it.
@@ -986,6 +1046,7 @@ pub struct InactiveEntry<'a> {
     /// A required mod that is not running, when that keeps this one off.
     pub blocked_by: Option<&'a str>,
     pub block_problems: &'a [BlockProblem],
+    pub screen_problems: &'a [ScreenProblem],
 }
 
 #[derive(Debug, Error)]
@@ -1062,7 +1123,10 @@ impl ModHost {
         let data_only: Vec<InactiveMod> = data_only
             .into_iter()
             .filter(|package| {
-                !package.blocks.blocks.is_empty() || !package.blocks.problems.is_empty()
+                !package.blocks.blocks.is_empty()
+                    || !package.blocks.problems.is_empty()
+                    || !package.screens.layouts.is_empty()
+                    || !package.screens.problems.is_empty()
             })
             .map(|package| InactiveMod {
                 verification: verify(&package.source, &trusted),
@@ -1470,6 +1534,62 @@ impl ModHost {
         elements
     }
 
+    /// What every enabled `screens` mod adds to the screen `frame` names, in
+    /// chain order, each contribution tagged with its mod. A mod that fails
+    /// contributes nothing; the others still draw.
+    pub fn draw_screen(&mut self, frame: &ScreenFrame) -> Vec<ScreenContribution> {
+        let mut contributions = Vec::new();
+        self.run_hook(Hook::Screens, |loaded| {
+            loaded.draw_screen(frame, &mut contributions);
+        });
+        contributions
+    }
+
+    /// Tells the mod `mod_id` the player pressed its button `button` on
+    /// `screen`. A mod that is off or declares no `screens` hook is not called.
+    pub fn screen_clicked(&mut self, mod_id: &str, screen: &str, button: &str) {
+        if let Some(loaded) = self
+            .mods
+            .iter_mut()
+            .find(|loaded| loaded.id() == mod_id && loaded.wants(Hook::Screens))
+        {
+            loaded.screen_clicked(screen, button);
+        }
+    }
+
+    /// The screens mods asked to open or close since the last call, in the
+    /// order of the mods and of their asks.
+    pub fn take_screen_requests(&mut self) -> Vec<ScreenRequest> {
+        let mut requests = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            requests.extend(loaded.store.data_mut().screens.take());
+        });
+        requests
+    }
+
+    /// Tells the `events` mods a screen closed and another opened, in that
+    /// order.
+    pub fn screen_changed(&mut self, opened: Option<&str>, closed: Option<&str>) {
+        let events = closed
+            .map(|name| ModEvent::ScreenClosed(name.to_owned()))
+            .into_iter()
+            .chain(opened.map(|name| ModEvent::ScreenOpened(name.to_owned())));
+        for event in events {
+            self.event(&event);
+        }
+    }
+
+    /// The layout of the container menu `menu` (`<mod id>:<name>`) of an
+    /// enabled mod.
+    #[must_use]
+    pub fn screen_layout(&self, menu: &str) -> Option<Arc<ScreenLayout>> {
+        let (mod_id, _) = menu.split_once(':')?;
+        self.enabled_packages()
+            .find(|package| package.manifest.id == mod_id)
+            .and_then(|package| package.screens.layout(menu))
+            .cloned()
+    }
+
     /// The lines every enabled `item_tooltip` mod appends to `stack`'s
     /// tooltip, in chain order.
     pub fn item_tooltip(&mut self, stack: &ItemView, advanced: bool) -> Vec<TooltipLine> {
@@ -1555,6 +1675,7 @@ impl ModHost {
             verification: &loaded.verification,
             reload_error: self.reload_error(loaded.id()),
             block_problems: &loaded.package.blocks.problems,
+            screen_problems: &loaded.package.screens.problems,
         })
     }
 
@@ -1586,6 +1707,7 @@ impl ModHost {
             reload_error: self.reload_error(&data.package.manifest.id),
             turned_off: self.disabled.contains(&data.package.manifest.id),
             block_problems: &data.package.blocks.problems,
+            screen_problems: &data.package.screens.problems,
         })
     }
 
@@ -1800,6 +1922,7 @@ impl ModHost {
                 .and_then(|id| self.start_order.iter().find(|known| **known == id))
                 .map(String::as_str),
             block_problems: &inactive.package.blocks.problems,
+            screen_problems: &inactive.package.screens.problems,
         })
     }
 
@@ -2088,6 +2211,24 @@ impl ModHost {
         accepted
     }
 
+    /// The menu bindings the bridges made since the last call whose menu has a
+    /// layout in an enabled package of its mod, for the client to bind. The
+    /// rest are dropped: servers know menus a client may not have.
+    pub fn take_menu_bindings(&mut self) -> Vec<MenuBinding> {
+        let mut bindings = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            bindings.extend(loaded.store.data_mut().bindings.take_menus());
+        });
+        bindings.retain(|binding| {
+            let known = self.screen_layout(&binding.menu).is_some();
+            if !known {
+                tracing::debug!("No mod has a layout for the menu {}", binding.menu);
+            }
+            known
+        });
+        bindings
+    }
+
     fn check_binding(&self, binding: &BlockBinding) -> Result<(), Option<String>> {
         let (mod_id, id) = binding.block.split_once(':').ok_or(None)?;
         let block = self
@@ -2174,6 +2315,7 @@ mod tests {
     use crate::keys::SecretKey;
     use crate::manifest::Manifest;
     use crate::order::ORDER_FILE;
+    use crate::screens::ScreenSet;
     use crate::segments::SegmentChange;
     use crate::signature::{InvalidSignature, SIGNATURE_FILE, sign_package};
     use crate::storage::DEFAULT_QUOTA_BYTES;
@@ -2313,6 +2455,7 @@ mod tests {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(root),
             blocks: BlockSet::default(),
+            screens: ScreenSet::default(),
         }
     }
 
@@ -3932,6 +4075,9 @@ mod tests {
         assert_eq!(functions("player"), ["get"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
+        assert_eq!(functions("screens"), ["draw-screen", "clicked"]);
+        assert_eq!(functions("screen-control"), ["open", "close"]);
+        assert_eq!(functions("registry"), ["bind-block", "bind-menu"]);
         assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);
         assert_eq!(

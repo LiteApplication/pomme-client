@@ -11,7 +11,7 @@ use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{Fields, ItemFn, ItemStruct, LitStr, Type, parse_macro_input};
 
-const SUPPORTED_HOOKS: [Hook; 7] = [
+const SUPPORTED_HOOKS: [Hook; 8] = [
     Hook::Events,
     Hook::BuildView,
     Hook::FilterInput,
@@ -19,6 +19,7 @@ const SUPPORTED_HOOKS: [Hook; 7] = [
     Hook::LocalPlayer,
     Hook::ItemTooltip,
     Hook::BlockCache,
+    Hook::Screens,
 ];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
 const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
@@ -374,6 +375,16 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
     } else {
         quote! { ::std::vec::Vec::new() }
     };
+    let draw_screen = if manifest.declares(Hook::Screens) {
+        quote! { ::pomme_sdk::screens::draw(&frame) }
+    } else {
+        quote! { screens::ScreenUi { ops: ::std::vec::Vec::new(), buttons: ::std::vec::Vec::new() } }
+    };
+    let screen_clicked = if manifest.declares(Hook::Screens) {
+        quote! { ::pomme_sdk::screens::clicked(&screen, &button); }
+    } else {
+        quote! {}
+    };
     let handlers = HANDLER_HOOKS
         .iter()
         .filter(|hook| manifest.declares(**hook))
@@ -453,8 +464,8 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                block_handler, events, hud, input, lifecycle, payload_handler, tooltip, view,
-                worker_handler,
+                block_handler, events, hud, input, lifecycle, payload_handler, screens, tooltip,
+                view, worker_handler,
             };
 
             #[doc(hidden)]
@@ -536,6 +547,16 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     advanced: bool,
                 ) -> ::std::vec::Vec<tooltip::Line> {
                     #item_tooltip
+                }
+            }
+
+            impl screens::Guest for PommeMod {
+                fn draw_screen(frame: screens::ScreenFrame) -> screens::ScreenUi {
+                    #draw_screen
+                }
+
+                fn clicked(screen: ::std::string::String, button: ::std::string::String) {
+                    #screen_clicked
                 }
             }
 

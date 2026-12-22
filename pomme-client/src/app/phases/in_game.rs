@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::app::core::{AppCore, credits_key_mask};
 use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, PlayerInputState};
 use crate::app::level_load::LevelLoadTracker;
+use crate::app::mod_screens::{self, Beneath, ModScreen};
 use crate::app::phases::{Gfx, spawner};
 use crate::app::{TICK_RATE, input, mod_host, mod_hud};
 use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
@@ -114,7 +115,9 @@ impl MeshGate {
 pub enum ContainerScreen {
     CraftingTable,
     Furnace(crate::ui::furnace::FurnaceVariant),
-    Chest { rows: u8 },
+    Chest {
+        rows: u8,
+    },
     ShulkerBox,
     Anvil,
     Enchantment,
@@ -125,9 +128,41 @@ pub enum ContainerScreen {
     Smithing,
     Stonecutter,
     Merchant,
+    /// A container a mod's layout describes, held in `OpenContainer::mod_menu`.
+    Mod,
 }
 
 impl ContainerScreen {
+    /// The screen the server's menu `kind` opens, if there is one.
+    pub fn of(kind: pomme_registry::builtin::MenuKind) -> Option<Self> {
+        use pomme_registry::builtin::MenuKind;
+
+        use crate::ui::furnace::FurnaceVariant;
+        Some(match kind {
+            MenuKind::Crafting => Self::CraftingTable,
+            MenuKind::Furnace => Self::Furnace(FurnaceVariant::Furnace),
+            MenuKind::BlastFurnace => Self::Furnace(FurnaceVariant::BlastFurnace),
+            MenuKind::Smoker => Self::Furnace(FurnaceVariant::Smoker),
+            MenuKind::Generic9x1 => Self::Chest { rows: 1 },
+            MenuKind::Generic9x2 => Self::Chest { rows: 2 },
+            MenuKind::Generic9x3 => Self::Chest { rows: 3 },
+            MenuKind::Generic9x4 => Self::Chest { rows: 4 },
+            MenuKind::Generic9x5 => Self::Chest { rows: 5 },
+            MenuKind::Generic9x6 => Self::Chest { rows: 6 },
+            MenuKind::ShulkerBox => Self::ShulkerBox,
+            MenuKind::Anvil => Self::Anvil,
+            MenuKind::Enchantment => Self::Enchantment,
+            MenuKind::Hopper => Self::Hopper,
+            MenuKind::Generic3x3 => Self::Dispenser,
+            MenuKind::BrewingStand => Self::BrewingStand,
+            MenuKind::Crafter3x3 => Self::Crafter,
+            MenuKind::Smithing => Self::Smithing,
+            MenuKind::Stonecutter => Self::Stonecutter,
+            MenuKind::Merchant => Self::Merchant,
+            _ => return None,
+        })
+    }
+
     /// The click-prediction menu kind backing this screen, without the
     /// synced data some slots read (see [`OpenContainer::click_kind`]).
     pub fn click_kind(self) -> ContainerKind<'static> {
@@ -145,6 +180,8 @@ impl ContainerScreen {
             Self::Smithing => ContainerKind::Smithing(None),
             Self::Stonecutter => ContainerKind::Stonecutter(None),
             Self::Merchant => ContainerKind::Merchant,
+            // The rules are the menu's own: see `OpenContainer::mod_menu`.
+            Self::Mod => ContainerKind::Mod(&[]),
         }
     }
 }
@@ -154,8 +191,10 @@ pub struct OpenContainer {
     pub id: i32,
     pub title: String,
     #[cfg(feature = "test-harness")]
-    pub menu: pomme_registry::builtin::MenuKind,
+    pub menu: String,
     pub screen: ContainerScreen,
+    /// The layout and slot rules; Some only for a mod's container.
+    pub mod_menu: Option<crate::ui::mod_screen::ModMenu>,
     /// Menu slots in container indices; `inv_slots()` are backed by the
     /// player inventory.
     pub slots: Vec<pomme_item::ItemStack>,
@@ -180,10 +219,16 @@ pub struct OpenContainer {
 }
 
 impl OpenContainer {
+    fn mod_kind(&self) -> Option<ContainerKind<'_>> {
+        self.mod_menu
+            .as_ref()
+            .map(crate::ui::mod_screen::ModMenu::kind)
+    }
+
     /// The container slots backed by the player inventory; container slot `i`
     /// in them maps to player inventory slot `i - start + 9`.
     fn inv_slots(&self) -> std::ops::Range<usize> {
-        let kind = self.screen.click_kind();
+        let kind = self.mod_kind().unwrap_or_else(|| self.screen.click_kind());
         kind.inv_start()..kind.inv_end()
     }
 
@@ -279,6 +324,13 @@ pub struct GameState {
     pub cursor_item: pomme_item::ItemStack,
     /// The server-opened container screen (crafting table), if any.
     pub open_container: Option<OpenContainer>,
+    /// The menu names mods bound the server's menu ids to, for this
+    /// connection.
+    pub mod_menus: HashMap<u32, String>,
+    /// The plain screen a mod opened, if any.
+    pub mod_screen: Option<ModScreen>,
+    /// The screen the mods were last told is open.
+    pub reported_screen: Option<String>,
     /// Which container menu was open last frame (0 = survival inventory), to
     /// detect the close transition and send a container-close packet.
     pub container_was_open: Option<i32>,
@@ -684,6 +736,9 @@ impl GameState {
             inventory_state_id: 0,
             cursor_item: pomme_item::ItemStack::Empty,
             open_container: None,
+            mod_menus: HashMap::new(),
+            mod_screen: None,
+            reported_screen: None,
             container_was_open: None,
             inv_drag: None,
             inv_last_click: None,
@@ -1200,6 +1255,32 @@ impl GameState {
             || self.creative_inventory_open
             || self.open_container.is_some()
             || self.sign_editor.is_some()
+            || self.mod_screen.is_some()
+    }
+
+    /// What a mod's plain screen would open over.
+    pub(crate) fn screen_beneath(&self) -> Beneath<'_> {
+        if let Some(screen) = &self.mod_screen {
+            Beneath::ModScreen(&screen.mod_id)
+        } else if self.dialog_open()
+            || self.dead
+            || self.full_screen_open()
+            || self.chat.is_open()
+            || self.sign_editor.is_some()
+            || self.inventory_open
+            || self.creative_inventory_open
+            || self.game_mode_switcher.is_some()
+        {
+            Beneath::Other
+        } else if self.open_container.is_some() {
+            Beneath::Container
+        } else if !self.paused {
+            Beneath::Nothing
+        } else if matches!(self.pause_screen, PauseScreen::Hidden) {
+            Beneath::Other
+        } else {
+            Beneath::Pause
+        }
     }
 
     /// The sign block at `pos`, if that's what is there.
@@ -2898,15 +2979,23 @@ pub(crate) fn send_container_clicks(
         None => (0, game.inventory_state_id),
     };
 
+    let mod_rules = game
+        .open_container
+        .as_ref()
+        .and_then(|container| container.mod_menu.as_ref())
+        .map(|menu| menu.rules.clone());
     let mut drag_kind = QuickCraftKind::Left;
     let mut drag_slots: Vec<u16> = Vec::new();
     for op in &ops {
         crafter_slot_clicked(game, connection, audio, op);
         // After the toggle, so a re-enabled crafter slot takes the click.
-        let kind = game
-            .open_container
-            .as_ref()
-            .map_or(ContainerKind::Player, |c| c.click_kind(&game.recipe_book));
+        let kind = match &mod_rules {
+            Some(rules) => ContainerKind::Mod(rules),
+            None => game
+                .open_container
+                .as_ref()
+                .map_or(ContainerKind::Player, |c| c.click_kind(&game.recipe_book)),
+        };
         let drops = menu_click::drops_item(game.menu_slots(), &game.cursor_item, op);
         let before = game.menu_slots().to_vec();
         let carried = match op {
@@ -3569,6 +3658,10 @@ pub fn update_game(
     let prev_phases = game.last_update_phases;
     game.sync_dynamic_blocks();
     mod_host::sync_keys(&mut core.input, &mut core.mods);
+    let screen_requests = core.mods.take_screen_requests();
+    if mod_screens::apply_requests(game, screen_requests) {
+        core.apply_cursor_grab(&gfx.window, Some(game));
+    }
 
     // Position the audio listener at the player's head and push current
     // volumes before draining sound packets this frame.
@@ -4622,6 +4715,21 @@ pub fn update_game(
     } else if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) && !dialog_open {
         let cursor = core.input.cursor_pos();
         let clicked = core.input.left_just_pressed();
+        let widgets = if matches!(game.pause_screen, PauseScreen::Main) {
+            let spec = mod_screens::WidgetSpec {
+                screen: mod_screens::PAUSE_SCREEN,
+                screen_size: (sw, sh),
+                origin: (0.0, 0.0),
+                size: (sw, sh),
+                scale: gs,
+                cursor,
+                pressed: clicked,
+                ticks: game.tick_count,
+            };
+            mod_screens::widgets(core, &mut gfx.renderer, &spec)
+        } else {
+            mod_screens::ModWidgets::default()
+        };
         // Vanilla `PauseScreen.extractBackground`: blurred while the menu
         // shows; F3+Esc's hidden pause draws nothing.
         elements.push(MenuElement::BlurBackground);
@@ -4630,12 +4738,28 @@ pub fn update_game(
             sw,
             sh,
             cursor,
-            clicked,
+            clicked && !widgets.consumed,
             gs,
             game.pause_screen,
             game.server_render_distance,
             game.singleplayer,
         );
+        elements.extend(widgets.elements);
+        core.input.clear_just_pressed_actions();
+    } else if let Some(screen) = game.mod_screen.as_ref().filter(|_| !dialog_open) {
+        let spec = mod_screens::WidgetSpec {
+            screen: &screen.screen,
+            screen_size: (sw, sh),
+            origin: (0.0, 0.0),
+            size: (sw, sh),
+            scale: gs,
+            cursor: core.input.cursor_pos(),
+            pressed: core.input.left_just_pressed(),
+            ticks: game.tick_count,
+        };
+        elements.push(MenuElement::BlurBackground);
+        common::push_menu_background(&mut elements, sw, sh);
+        elements.extend(mod_screens::widgets(core, &mut gfx.renderer, &spec).elements);
         core.input.clear_just_pressed_actions();
     }
 
@@ -4699,6 +4823,27 @@ pub fn update_game(
                 &|t, s| gfx.renderer.menu_text_width(t, s),
             )
         });
+        let mod_layout = game
+            .open_container
+            .as_ref()
+            .and_then(|container| container.mod_menu.as_ref())
+            .map(|menu| (menu.name.clone(), menu.layout.clone()));
+        let mut mod_screen_frame = mod_layout.map(|(name, layout)| {
+            let panel = crate::ui::mod_screen::panel(sw, sh, gs, &layout);
+            let spec = mod_screens::WidgetSpec {
+                screen: &name,
+                screen_size: (sw, sh),
+                origin: (panel.ox, panel.oy),
+                size: (panel.w, panel.h),
+                scale: panel.scale,
+                cursor,
+                pressed: raw_left,
+                ticks: game.tick_count,
+            };
+            let widgets = mod_screens::widgets(core, &mut gfx.renderer, &spec);
+            let background = mod_screens::background(core, &mut gfx.renderer, &layout);
+            (panel, background, widgets)
+        });
         let book_blocks_pointer = recipe_context
             .as_ref()
             .zip(recipe_frame.as_ref())
@@ -4713,7 +4858,10 @@ pub fn update_game(
                         gs,
                         cursor,
                     )
-            });
+            })
+            || mod_screen_frame
+                .as_ref()
+                .is_some_and(|(_, _, widgets)| widgets.consumed);
         // Key shortcuts stay quiet while a text field (anvil rename or recipe
         // search) types.
         let keys_live = !game.wants_text_input();
@@ -5035,6 +5183,31 @@ pub fn update_game(
                         });
                     }
                     frame.container
+                }
+                ContainerScreen::Mod => {
+                    let (menu, (panel, background, widgets)) = container
+                        .mod_menu
+                        .as_ref()
+                        .zip(mod_screen_frame.take())
+                        .expect("a mod container has its layout");
+                    let view = crate::ui::mod_screen::ModContainerView {
+                        screen: (sw, sh),
+                        cursor: core.input.cursor_pos(),
+                        menu,
+                        background,
+                        title: &container.title,
+                        slots: &container.slots,
+                        cursor_item: &game.cursor_item,
+                    };
+                    crate::ui::mod_screen::build_mod_container(
+                        &mut elements,
+                        &panel,
+                        &view,
+                        &input,
+                        widgets.elements,
+                        &mut game.inv_drag,
+                        &mut game.inv_last_click,
+                    )
                 }
                 ContainerScreen::Enchantment => {
                     let result = crate::ui::enchantment::build_enchantment(
@@ -6409,6 +6582,7 @@ pub fn update_game(
             .send(GamePacket::ContainerClose { container_id: prev });
     }
     game.container_was_open = open_menu;
+    mod_screens::report_screen_changes(&mut core.mods, game);
     if let Some((_, slot, _)) = stop_hovering {
         send_bundle_selection(&connection.packet_tx, slot, crate::ui::bundle::NO_SELECTION);
     }

@@ -29,7 +29,7 @@ use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host};
+use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host, mod_screens};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::chat_component::ComponentText;
@@ -38,7 +38,7 @@ use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::entity::minecart::is_minecart;
 use crate::net::connection::ConnectionHandle;
-use crate::net::{DimensionInfo, NetworkEvent};
+use crate::net::{DimensionInfo, MenuId, NetworkEvent};
 use crate::physics::movement;
 use crate::player::LocalPlayer;
 use crate::player::skin::{self, SkinData};
@@ -3096,43 +3096,27 @@ impl AppCore {
                 }
                 NetworkEvent::OpenScreen {
                     container_id,
-                    menu_type,
+                    menu,
                     title,
                 } => {
                     use pomme_item::ItemStack;
-                    use pomme_registry::builtin::MenuKind;
 
                     use crate::app::phases::in_game::ContainerScreen;
-                    use crate::ui::furnace::FurnaceVariant;
-                    let screen = match menu_type {
-                        MenuKind::Crafting => Some(ContainerScreen::CraftingTable),
-                        MenuKind::Furnace => {
-                            Some(ContainerScreen::Furnace(FurnaceVariant::Furnace))
+                    let opened = match menu {
+                        MenuId::Vanilla(kind) => ContainerScreen::of(kind).map(|screen| {
+                            let name = kind.to_str().trim_start_matches("minecraft:");
+                            (screen, None, name.to_owned())
+                        }),
+                        MenuId::Wire(id) => {
+                            let menu = mod_screens::menu_for(&mut self.mods, game, id);
+                            if menu.is_none() {
+                                tracing::debug!("No mod menu is bound to the server's menu {id}");
+                            }
+                            menu.map(|menu| (ContainerScreen::Mod, Some(menu.clone()), menu.name))
                         }
-                        MenuKind::BlastFurnace => {
-                            Some(ContainerScreen::Furnace(FurnaceVariant::BlastFurnace))
-                        }
-                        MenuKind::Smoker => Some(ContainerScreen::Furnace(FurnaceVariant::Smoker)),
-                        MenuKind::Generic9x1 => Some(ContainerScreen::Chest { rows: 1 }),
-                        MenuKind::Generic9x2 => Some(ContainerScreen::Chest { rows: 2 }),
-                        MenuKind::Generic9x3 => Some(ContainerScreen::Chest { rows: 3 }),
-                        MenuKind::Generic9x4 => Some(ContainerScreen::Chest { rows: 4 }),
-                        MenuKind::Generic9x5 => Some(ContainerScreen::Chest { rows: 5 }),
-                        MenuKind::Generic9x6 => Some(ContainerScreen::Chest { rows: 6 }),
-                        MenuKind::ShulkerBox => Some(ContainerScreen::ShulkerBox),
-                        MenuKind::Anvil => Some(ContainerScreen::Anvil),
-                        MenuKind::Enchantment => Some(ContainerScreen::Enchantment),
-                        MenuKind::Hopper => Some(ContainerScreen::Hopper),
-                        MenuKind::Generic3x3 => Some(ContainerScreen::Dispenser),
-                        MenuKind::BrewingStand => Some(ContainerScreen::BrewingStand),
-                        MenuKind::Crafter3x3 => Some(ContainerScreen::Crafter),
-                        MenuKind::Smithing => Some(ContainerScreen::Smithing),
-                        MenuKind::Stonecutter => Some(ContainerScreen::Stonecutter),
-                        MenuKind::Merchant => Some(ContainerScreen::Merchant),
-                        _ => None,
                     };
                     tracing::info!("The server opened menu {container_id}");
-                    if let Some(screen) = screen {
+                    if let Some((screen, mod_menu, _name)) = opened {
                         if game.inventory_open || game.recipe_book_ui.captures_typing() {
                             game.recipe_book_ui
                                 .reset_for_closed_screen(&mut game.recipe_book);
@@ -3141,13 +3125,19 @@ impl AppCore {
                         game.inventory_open = false;
                         game.inv_drag = None;
                         game.inv_last_click = None;
+                        let kind = mod_menu.as_ref().map_or_else(
+                            || screen.click_kind(),
+                            crate::ui::mod_screen::ModMenu::kind,
+                        );
+                        let slots = vec![ItemStack::Empty; kind.slot_count()];
                         game.open_container = Some(crate::app::phases::in_game::OpenContainer {
                             id: container_id,
                             title,
                             #[cfg(feature = "test-harness")]
-                            menu: menu_type,
+                            menu: _name,
                             screen,
-                            slots: vec![ItemStack::Empty; screen.click_kind().slot_count()],
+                            mod_menu,
+                            slots,
                             data: [0; 10],
                             anvil: (screen == ContainerScreen::Anvil)
                                 .then(crate::ui::anvil::AnvilState::new),
@@ -4504,6 +4494,7 @@ impl AppCore {
         }
 
         apply_block_bindings(&mut self.mods, &self.block_definitions, game);
+        mod_screens::apply_menu_bindings(&mut self.mods, game);
         crate::app::mod_block_cache::run(&mut self.mods, game, &mut priority_remesh);
         let player_chunk = game.player_chunk();
         enqueue_edits(game, &priority_remesh);

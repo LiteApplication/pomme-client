@@ -1,0 +1,127 @@
+# The vault example mod: a container opened by the server's own open-menu packet,
+# with the mod's label and Sort button over it, slots that follow the layout's rules,
+# its button on the pause menu, and the plain screen that button opens.
+pomme_only = true
+mods = ["vault"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 2 }
+
+[[step]]
+mod_menu = { menu = "vault:vault", id = 200, title = "Vault", slots = [
+  { slot = 0, item = "stone", count = 5 },
+  { slot = 1, item = "apple", count = 3 },
+  { slot = 18, item = "diamond", count = 2 },
+] }
+
+[[step]]
+expect = { menu = "vault:vault", title = "Vault" }
+timeout_ms = 15000
+
+[[step]]
+wait_ms = 600
+
+[[step]]
+screenshot = "container"
+
+[[step]]
+cursor_to_button = "Sort"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "sort_hovered"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { menu = "vault:vault" }
+
+[[step]]
+click = { slot = 0, op = "quick_move" }
+
+[[step]]
+expect = { slot = 54, item = "stone", count = 5 }
+
+[[step]]
+expect = { slot = 0, item = "air" }
+
+[[step]]
+click = { slot = 18, op = "quick_move" }
+
+[[step]]
+expect = { slot = 53, item = "diamond", count = 2 }
+
+[[step]]
+expect = { slot = 18, item = "air" }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "moved"
+
+[[step]]
+press = { action = "key.menu" }
+
+[[step]]
+expect = { menu = "none" }
+
+[[step]]
+press = { action = "key.menu" }
+
+[[step]]
+expect = { menu = "pause" }
+
+[[step]]
+cursor_to_button = "Vault help"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "pause"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { menu = "vault:help" }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "help"
+
+[[step]]
+cursor_to_button = "Close"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { menu = "none" }

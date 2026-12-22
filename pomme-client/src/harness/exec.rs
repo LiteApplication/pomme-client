@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pomme_item::ItemStack;
+use pomme_registry::builtin::ItemKind;
 use serde_json::{Value, json};
 
 use super::protocol::{self, Command, CreativeSetSlot};
@@ -11,6 +13,8 @@ use crate::app::input::{Action, InputKey};
 use crate::app::mod_block_cache::store;
 use crate::app::phases::AppPhase;
 use crate::app::phases::in_game::GameState;
+use crate::net::connection::ConnectionHandle;
+use crate::net::{MenuId, NetworkEvent};
 use crate::position::BlockPos;
 
 /// How long a requested screenshot may take to be written.
@@ -102,6 +106,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             Ok(Value::Null)
         }
         Command::ModBlock(block) => set_mod_block(core, game, block),
+        Command::ModMenu(menu) => open_mod_menu(core, game, connection, menu),
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Scroll { y } => {
             if game.gui_open() || game.options_from_game {
@@ -274,6 +279,55 @@ fn keyboard_key(
         },
         _ => Err("a key takes one of action or key".into()),
     }
+}
+
+/// The container id a harness-opened mod menu has.
+const HARNESS_CONTAINER_ID: i32 = 100;
+
+fn open_mod_menu(
+    core: &mut AppCore,
+    game: &mut GameState,
+    connection: &ConnectionHandle,
+    menu: &protocol::ModMenu,
+) -> Result<Value, String> {
+    let layout = core
+        .mods
+        .screen_layout(&menu.menu)
+        .ok_or_else(|| format!("{} has no layout", menu.menu))?;
+    let contents = layout.slot_count();
+    let mut items = vec![ItemStack::Empty; contents];
+    for slot in &menu.slots {
+        let kind = slot
+            .item
+            .parse::<ItemKind>()
+            .map_err(|()| format!("{} is not an item", slot.item))?;
+        let stack = items
+            .get_mut(slot.slot)
+            .ok_or_else(|| format!("{} has no slot {}", menu.menu, slot.slot))?;
+        *stack = ItemStack::new(kind, slot.count);
+    }
+    items.extend((9..45).map(|slot| game.player.inventory.slot(slot).clone()));
+    game.mod_menus.insert(menu.id, menu.menu.clone());
+    let events = [
+        NetworkEvent::OpenScreen {
+            container_id: HARNESS_CONTAINER_ID,
+            menu: MenuId::Wire(menu.id),
+            title: menu.title.clone(),
+        },
+        NetworkEvent::ContainerContent {
+            container_id: HARNESS_CONTAINER_ID,
+            items,
+            carried: ItemStack::Empty,
+            state_id: 0,
+        },
+    ];
+    for event in events {
+        connection
+            .event_tx
+            .try_send(event)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(Value::Null)
 }
 
 /// State ids a mod block gets in the harness, past the vanilla ones.
