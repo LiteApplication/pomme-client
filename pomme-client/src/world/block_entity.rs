@@ -13,8 +13,7 @@ use crate::net::item_codec::SessionNames;
 use crate::net::registry_holder::RegistryHolder;
 use crate::physics::movement::mth_sin;
 use crate::position::{BlockPos, ChunkPos};
-use crate::renderer::block_entity_model::SkullKind;
-use crate::ui::common::HeadProfile;
+use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateData, PropMap};
 use crate::world::conduit::ConduitState;
 use crate::world::spawner::{Spawner, TrialSpawner, TrialSpawnerState};
@@ -42,10 +41,8 @@ pub struct StoredBlockEntity {
     pub pot_wobble: Option<PotWobble>,
     /// A vault's display item and its spin.
     pub vault: Option<VaultDisplay>,
-    /// A shelf's items.
-    pub shelf: Option<ShelfDisplay>,
-    /// A campfire's cooking items.
-    pub campfire: Option<CampfireItems>,
+    /// A suspicious block's buried item and the face it's brushed from.
+    pub brushable: Option<BrushableDisplay>,
 }
 
 impl StoredBlockEntity {
@@ -69,10 +66,8 @@ impl StoredBlockEntity {
             (kind == BlockEntityKind::TrialSpawner).then(|| TrialSpawner::from_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
-        let shelf =
-            (kind == BlockEntityKind::Shelf).then(|| ShelfDisplay::from_nbt(&nbt, registries));
-        let campfire = matches!(kind, BlockEntityKind::Campfire)
-            .then(|| CampfireItems::from_nbt(&nbt, registries));
+        let brushable = (kind == BlockEntityKind::BrushableBlock)
+            .then(|| BrushableDisplay::from_nbt(&nbt, registries));
         Self {
             kind,
             nbt,
@@ -85,8 +80,7 @@ impl StoredBlockEntity {
             trial_spawner,
             pot_wobble: None,
             vault,
-            shelf,
-            campfire,
+            brushable,
         }
     }
 
@@ -290,6 +284,66 @@ impl VaultDisplay {
         let delta = crate::entity::wrap_degrees(self.spin - self.prev_spin);
         self.prev_spin + partial_tick * delta
     }
+}
+
+/// Vanilla `BrushableBlockEntity`'s `item` and `hitDirection`, as its
+/// update tag carries them.
+#[derive(Clone, Debug, Default)]
+pub struct BrushableDisplay {
+    pub item: Option<ItemStackData>,
+    pub hit_direction: Option<Direction>,
+}
+
+impl BrushableDisplay {
+    fn from_nbt(nbt: &NbtCompound, registries: &RegistryHolder) -> Self {
+        let item = nbt
+            .compound("item")
+            .and_then(|item| ItemStack::from_nbt(item, &SessionNames(registries)))
+            .and_then(|stack| stack.as_present().cloned());
+        let hit_direction = match nbt.get("hit_direction") {
+            Some(NbtTag::Byte(id)) => Some(i32::from(*id)),
+            Some(NbtTag::Short(id)) => Some(i32::from(*id)),
+            Some(NbtTag::Int(id)) => Some(*id),
+            _ => None,
+        }
+        .map(Direction::from_3d);
+        Self {
+            item,
+            hit_direction,
+        }
+    }
+
+    /// `BrushableBlockRenderer.submit`: the item's pose in the block, its
+    /// corner the origin, at `dusted` (the block's `DUSTED`); `None` when it
+    /// shows nothing.
+    pub fn item_pose(&self, dusted: u8) -> Option<(Mat4, Direction)> {
+        let direction = self.hit_direction?;
+        if dusted == 0 || self.item.is_none() {
+            return None;
+        }
+        let east_west = matches!(direction, Direction::East | Direction::West);
+        let pose = Mat4::from_translation(Vec3::Y * 0.5 + brushed_item_offset(direction, dusted))
+            * Mat4::from_rotation_y(75.0f32.to_radians())
+            * Mat4::from_rotation_y((if east_west { 90.0f32 } else { 0.0 } + 11.0).to_radians())
+            * Mat4::from_scale(Vec3::splat(0.5));
+        Some((pose, direction))
+    }
+}
+
+/// `BrushableBlockRenderer.translations`: the item works out toward the
+/// brushed face as the block is dusted.
+fn brushed_item_offset(direction: Direction, dusted: u8) -> Vec3 {
+    let mut offset = Vec3::new(0.5, 0.0, 0.5);
+    let completion = f32::from(dusted) / 10.0 * 0.75;
+    match direction {
+        Direction::East => offset.x = 0.73 + completion,
+        Direction::West => offset.x = 0.25 - completion,
+        Direction::Up => offset.y = 0.25 + completion,
+        Direction::Down => offset.y = -0.23 - completion,
+        Direction::North => offset.z = 0.25 - completion,
+        Direction::South => offset.z = 0.73 + completion,
+    }
+    offset
 }
 
 /// Vanilla `TheEndGatewayBlockEntity`'s beam timers: `age`, read from its
@@ -1679,93 +1733,35 @@ mod tests {
         assert_eq!(display.spin(1.0), 20.0);
     }
 
-    /// A shelf keeps each stack in its slot and reads where its items sit.
+    /// A suspicious block shows its item once dusted, working out of the face
+    /// it's brushed from.
     #[test]
-    fn shelf_loads_its_slotted_items() {
-        let stack = |slot: i8, id: &str, count: i32| {
-            let mut item = NbtCompound::default();
-            item.insert("Slot", NbtTag::Byte(slot));
-            item.insert("id", NbtTag::String(id.into()));
-            item.insert("count", NbtTag::Int(count));
-            item
-        };
+    fn a_brushed_block_shows_its_item_working_out_of_the_face() {
+        let mut item = NbtCompound::default();
+        item.insert("id", NbtTag::String("minecraft:emerald".into()));
         let mut nbt = NbtCompound::default();
-        nbt.insert(
-            "Items",
-            NbtTag::List(NbtList::Compound(vec![
-                stack(2, "minecraft:diamond", 1),
-                stack(0, "minecraft:apple", 4),
-                stack(3, "minecraft:stick", 1),
-            ])),
-        );
-        nbt.insert("align_items_to_bottom", NbtTag::Byte(1));
-
-        let shelf = StoredBlockEntity::new(BlockEntityKind::Shelf, nbt)
-            .shelf
+        nbt.insert("item", NbtTag::Compound(item));
+        nbt.insert("hit_direction", NbtTag::Byte(4));
+        let brushable = StoredBlockEntity::new(BlockEntityKind::BrushableBlock, nbt)
+            .brushable
             .unwrap();
-        let kinds = shelf
-            .items
-            .map(|item| item.map(|item| (item.kind, item.count)));
-        assert_eq!(
-            kinds,
-            [
-                Some((ItemKind::Apple, 4)),
-                None,
-                Some((ItemKind::Diamond, 1))
-            ]
-        );
-        assert!(shelf.align_to_bottom);
-        assert!(
-            !ShelfDisplay::from_nbt(&NbtCompound::default(), &RegistryHolder::default())
-                .align_to_bottom
-        );
-    }
+        assert_eq!(brushable.item.as_ref().unwrap().kind, ItemKind::Emerald);
+        assert_eq!(brushable.hit_direction, Some(Direction::West));
+        assert!(brushable.item_pose(0).is_none());
 
-    /// `ShelfRenderer.submit` turns by the negated `facing.toYRot()`.
-    #[test]
-    fn shelf_turns_against_its_facing() {
-        let facing = |name, facing| {
-            shelf_y_rot(
-                name,
-                &crate::world::block::PropMap::from_pairs(vec![("facing", facing)]),
-            )
+        let center = |dusted| {
+            let (pose, direction) = brushable.item_pose(dusted).unwrap();
+            assert_eq!(direction, Direction::West);
+            pose.transform_point3(Vec3::ZERO)
         };
-        assert_eq!(facing("oak_shelf", "south"), Some(0.0));
-        assert_eq!(facing("oak_shelf", "west"), Some(-90.0));
-        assert_eq!(facing("warped_shelf", "north"), Some(-180.0));
-        assert_eq!(facing("oak_shelf", "east"), Some(-270.0));
-        assert_eq!(facing("stone", "east"), None);
-    }
+        assert!(center(1).abs_diff_eq(Vec3::new(0.175, 0.5, 0.5), 1e-6));
+        assert!(center(3).abs_diff_eq(Vec3::new(0.025, 0.5, 0.5), 1e-6));
 
-    /// A campfire holds each item in its `Slot` and drops one outside its four.
-    #[test]
-    fn campfire_loads_each_item_in_its_slot() {
-        use simdnbt::owned::NbtList;
-
-        let entry = |slot: i8, id: &str| {
-            let mut item = NbtCompound::default();
-            item.insert("Slot", NbtTag::Byte(slot));
-            item.insert("id", NbtTag::String(id.into()));
-            item.insert("count", NbtTag::Int(1));
-            item
-        };
-        let mut nbt = NbtCompound::default();
-        nbt.insert(
-            "Items",
-            NbtTag::List(NbtList::Compound(vec![
-                entry(0, "minecraft:beef"),
-                entry(2, "minecraft:potato"),
-                entry(4, "minecraft:cod"),
-            ])),
-        );
-        let campfire = StoredBlockEntity::new(BlockEntityKind::Campfire, nbt)
-            .campfire
-            .unwrap();
-        let kinds = campfire.0.map(|slot| slot.map(|stack| stack.kind));
-        assert_eq!(
-            kinds,
-            [Some(ItemKind::Beef), None, Some(ItemKind::Potato), None]
-        );
+        let unbrushed =
+            StoredBlockEntity::new(BlockEntityKind::BrushableBlock, NbtCompound::default())
+                .brushable
+                .unwrap();
+        assert!(unbrushed.item.is_none() && unbrushed.item_pose(3).is_none());
     }
 
     /// `Mth.rotLerp` takes the short way round the wrap at 180 degrees.

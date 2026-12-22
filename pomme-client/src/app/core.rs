@@ -20,7 +20,8 @@ use crate::app::phases::{ConnectionPhase, Gfx};
 use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
-use crate::chat_component::{Argument, Component, ComponentText, Content};
+use crate::audio::{CATEGORY_PLAYERS, SoundRef};
+use crate::chat_component::ComponentText;
 use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
@@ -33,10 +34,10 @@ use crate::net::{DimensionInfo, NetworkEvent};
 use crate::particle::{ServerParticleKind, next_gaussian};
 use crate::physics::collision::CollisionWorld;
 use crate::physics::movement;
-use crate::player::LocalPlayer;
-use crate::player::interaction::play_block_sound;
+use crate::player::interaction::BrushingWorld;
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
+use crate::player::{LocalPlayer, brush};
 use crate::renderer::Renderer;
 use crate::renderer::chunk::mesh_source::MeshSource;
 use crate::renderer::chunk::occlusion_graph::Update as VisUpdate;
@@ -581,29 +582,35 @@ fn block_break_effect(
     );
 }
 
-/// Vanilla `LevelEventHandler` case 1503: the fill sound and sixteen smoke
-/// puffs over the eye.
-fn end_portal_frame_fill_effect(
+/// `LevelEventHandler` case 3008, a suspicious block brushed clean.
+const BRUSHING_COMPLETED_EVENT: u32 = 3008;
+
+/// Vanilla `LevelEventHandler` case 3008: the block's brush sound and its
+/// break particles.
+fn brushing_completed_effect(
     audio: &crate::audio::AudioEngine,
     game: &mut GameState,
     pos: crate::position::BlockPos,
-    camera_pos: glam::DVec3,
+    state: pomme_block::BlockState,
 ) {
-    crate::player::interaction::play_end_portal_frame_fill(audio, pos);
-    for _ in 0..16 {
-        let at = glam::dvec3(
-            pos.x as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
-            pos.y as f64 + 0.8125,
-            pos.z as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
-        );
-        game.particle_store.add_server_particle(
-            ServerParticleKind::Smoke,
-            false,
-            at,
-            glam::DVec3::ZERO,
-            camera_pos,
+    let id = game.block_registry.block_state_data(state).id();
+    if let Some(sound) = brush::brushable_sound(id) {
+        audio.play_world_sound(
+            &SoundRef::event(sound),
+            CATEGORY_PLAYERS,
+            pos.center().into(),
+            1.0,
+            1.0,
+            fastrand::u64(..),
         );
     }
+    game.particle_store.add_destroy_block_effect(
+        pos,
+        state,
+        game.block_registry.render_view(),
+        &game.chunk_store,
+        &game.biome_climate,
+    );
 }
 
 /// The local player's box as a push target, gated on `LivingEntity.isPushable`
@@ -3962,13 +3969,10 @@ impl AppCore {
                     {
                         block_break_effect(&self.audio, game, pos, state);
                     }
-                    if event_type == 1503 {
-                        end_portal_frame_fill_effect(
-                            &self.audio,
-                            game,
-                            pos,
-                            renderer.camera_render_position(),
-                        );
+                    if event_type == BRUSHING_COMPLETED_EVENT
+                        && let Some(state) = game.block_registry.block_state_table().try_state(data)
+                    {
+                        brushing_completed_effect(&self.audio, game, pos, state);
                     }
                 }
                 NetworkEvent::LevelParticles {
@@ -4810,6 +4814,11 @@ impl AppCore {
                     registry: game.block_registry.render_view(),
                     biome_climate: &game.biome_climate,
                 },
+                &BrushingWorld {
+                    chunks: &game.chunk_store,
+                    camera_pos: renderer.camera_render_position(),
+                    main_arm_right: self.menu.main_hand_right(),
+                },
             );
 
             // LocalPlayer.tickDeath marks the player removed at exactly tick
@@ -5020,6 +5029,17 @@ impl AppCore {
             &game.player.attributes,
             creative,
             held_item.as_deref(),
+            hand_stacks
+                .iter()
+                .flatten()
+                .any(|stack| stack.kind == ItemKind::Brush)
+                .then(|| {
+                    movement::collision_context(
+                        &game.player,
+                        input.performing_action(Action::Sneak),
+                    )
+                })
+                .as_ref(),
         );
         let legacy_mining = crate::tool::legacy_mining(
             held_stack,
@@ -5111,6 +5131,11 @@ impl AppCore {
             game.player.eye_pos().into(),
             game.player.look_dir,
             &mut effects,
+            &BrushingWorld {
+                chunks: &game.chunk_store,
+                camera_pos: renderer.camera_render_position(),
+                main_arm_right: self.menu.main_hand_right(),
+            },
         );
 
         if game.chunk_load_bench.is_some() {
