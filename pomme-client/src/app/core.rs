@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Add;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
+use pomme_dirs::MODS_DIR;
+use pomme_mods::{Hook, ModHost, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -59,6 +62,14 @@ use crate::world::chunk::ChunkStore;
 use crate::world::environment::EnvironmentProbe;
 
 /// A server pack's status, as `ServerboundResourcePackPacket`.
+fn load_mods(game_dir: &Path) -> ModHost {
+    let discovery = discover(&game_dir.join(MODS_DIR));
+    for failure in &discovery.failures {
+        tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
+    }
+    ModHost::new(discovery.mods)
+}
+
 fn send_pack_status(connection: &ConnectionHandle, id: uuid::Uuid, action: ResourcePackAction) {
     connection.packet_tx.send(GamePacket::ResourcePack {
         id: id.as_u128(),
@@ -1117,6 +1128,7 @@ pub struct AppCore {
     asset_reload_revision: u64,
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
+    pub(crate) mods: ModHost,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
     /// Vanilla `ClientCommonPacketListenerImpl.serverData`; `None` in a world.
@@ -1251,6 +1263,7 @@ impl AppCore {
         user: UserData,
         window_size: winit::dpi::LogicalSize<u32>,
     ) -> Self {
+        let mods = load_mods(&data_dirs.game_dir);
         let pack_type = PackType::ClientResources;
         let builtin_resources = BuiltinRepositorySource::new(None);
         let folder_resources = FolderRepositorySource::new(Vec::new(), None, pack_type, None);
@@ -1304,6 +1317,7 @@ impl AppCore {
             resource_repository,
             resources,
             block_definitions: Rc::new(BlockDefinitions::new()),
+            mods,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
             joined_server: None,
@@ -2577,6 +2591,9 @@ impl AppCore {
                     | NetworkEvent::ChunkBiomes { .. }
             )
             .then(std::time::Instant::now);
+            if self.mods.wants(Hook::Events) {
+                self.mods.dispatch(Hook::Events);
+            }
             match event {
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::LoggedIn => {

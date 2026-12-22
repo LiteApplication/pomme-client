@@ -4150,6 +4150,7 @@ dependencies = [
  "pomme-gpu-allocator",
  "pomme-install",
  "pomme-item",
+ "pomme-mods",
  "pomme-protocol",
  "pomme-registry",
  "pomme-singleplayer",
@@ -4236,6 +4237,18 @@ dependencies = [
  "pomme-text",
  "serde_json",
  "simdnbt",
+]
+
+[[package]]
+name = "pomme-mods"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -5138,6 +5151,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"

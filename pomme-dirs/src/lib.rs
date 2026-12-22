@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::{fs, io};
 
+/// The folder in a profile that holds its mods.
+pub const MODS_DIR: &str = "mods";
 /// Made with every profile, so mods and packs have a home before anything
 /// reads them.
-const PROFILE_DIRS: [&str; 4] = ["mods", "resourcepacks", "shaderpacks", "config"];
+const PROFILE_DIRS: [&str; 4] = [MODS_DIR, "resourcepacks", "shaderpacks", "config"];
 const MAX_COPY_DEPTH: u32 = 16;
 /// Left in a profile moved by copying when deleting the original failed: the
 /// copy is complete, so the next run can switch to it and drop the leftover.

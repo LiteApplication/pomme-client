@@ -6,6 +6,7 @@ use std::time::Instant;
 use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
+use pomme_mods::Hook;
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
@@ -3635,6 +3636,9 @@ pub fn update_game(
         ));
         // Look is spent once per frame and before any tick, here: the one
         // boundary a host filter takes or replaces the frame's look at.
+        if core.mods.wants(Hook::FilterInput) {
+            core.mods.dispatch(Hook::FilterInput);
+        }
         apply_frame_look(game, &mut frame);
     }
 
@@ -3816,6 +3820,9 @@ pub fn update_game(
         bob_amount,
         core.menu.view_bobbing && !game.deterministic,
     );
+    if core.mods.wants(Hook::BuildView) {
+        core.mods.dispatch(Hook::BuildView);
+    }
     gfx.renderer.apply_view(&view);
     gfx.renderer.set_post_effect(game.drawn_spectator_effect());
     gfx.renderer.update_third_person_distance(
