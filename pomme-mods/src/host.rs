@@ -1103,6 +1103,8 @@ pub struct InactiveEntry<'a> {
     pub blocked_by: Option<&'a str>,
     pub block_problems: &'a [BlockProblem],
     pub screen_problems: &'a [ScreenProblem],
+    /// The saved settings, once `refresh_settings` has read them.
+    pub settings: Option<&'a ModSettings>,
 }
 
 #[derive(Debug, Error)]
@@ -1134,6 +1136,7 @@ fn read_config<T: Default, E: Display>(
 pub struct ModHost {
     mods: Vec<LoadedMod>,
     inactive: Vec<InactiveMod>,
+    inactive_settings: HashMap<String, ModSettings>,
     failures: Vec<LoadFailure>,
     start_order: Vec<String>,
     order: ModOrder,
@@ -1194,6 +1197,7 @@ impl ModHost {
         let mut host = Self {
             mods: Vec::new(),
             inactive: Vec::new(),
+            inactive_settings: HashMap::new(),
             failures,
             start_order: packages
                 .iter()
@@ -1533,6 +1537,26 @@ impl ModHost {
                 sum
             },
         )
+    }
+
+    /// One mod's calls by kind, the most costly first.
+    #[must_use]
+    pub fn mod_timings(&self, mod_id: &str) -> Vec<(CallKind, CallStats)> {
+        let mut timings: Vec<_> = self
+            .timings()
+            .filter(|timing| timing.mod_id == mod_id)
+            .map(|timing| (timing.kind, timing.stats))
+            .collect();
+        timings.sort_by_key(|(_, stats)| std::cmp::Reverse(stats.total));
+        timings
+    }
+
+    /// Pins a mod ahead of the others wherever priorities tie, or takes its
+    /// pin away, and saves `mod-order.json`.
+    pub fn set_pinned(&mut self, mod_id: &str, pinned: bool) -> Result<(), OrderError> {
+        let mut order = self.order.clone();
+        order.set_pinned(mod_id, pinned);
+        self.replace_order(order)
     }
 
     pub fn reset_timings(&mut self) {
@@ -1895,11 +1919,25 @@ impl ModHost {
         setting: &str,
         value: SettingValue,
     ) -> Result<(), SettingError> {
-        let loaded = self
-            .mods
-            .iter_mut()
-            .find(|loaded| loaded.id() == mod_id)
-            .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?;
+        let Some(loaded) = self.mods.iter_mut().find(|loaded| loaded.id() == mod_id) else {
+            let manifest = self
+                .inactive
+                .iter()
+                .map(|inactive| &inactive.package.manifest)
+                .find(|manifest| manifest.id == mod_id)
+                .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?;
+            let path = self
+                .storage
+                .as_ref()
+                .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?
+                .config_file(mod_id);
+            return self
+                .inactive_settings
+                .entry(mod_id.to_owned())
+                .or_insert_with(|| ModSettings::load(&manifest.settings, path))
+                .set(setting, value)
+                .map(drop);
+        };
         if loaded.store.data_mut().settings.set(setting, value)? {
             if let Some(workers) = &loaded.workers {
                 workers.settings_changed();
@@ -2058,7 +2096,46 @@ impl ModHost {
                 .map(String::as_str),
             block_problems: &inactive.package.blocks.problems,
             screen_problems: &inactive.package.screens.problems,
+            settings: self.inactive_settings.get(&inactive.package.manifest.id),
         })
+    }
+
+    /// Reads the config files of the mods that changed on disk since they
+    /// were read or written, so a file edited outside the game takes effect,
+    /// and the settings of mods that are not running. The ids of the running
+    /// mods whose values changed are told with `config-changed`.
+    pub fn refresh_settings(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for loaded in &mut self.mods {
+            if loaded.store.data_mut().settings.refresh() {
+                if let Some(workers) = &loaded.workers {
+                    workers.settings_changed();
+                }
+                loaded.notify(Lifecycle::ConfigChanged);
+                changed.push(loaded.id().to_owned());
+            }
+        }
+        let Some(storage) = &self.storage else {
+            return changed;
+        };
+        self.inactive_settings.retain(|id, _| {
+            self.inactive
+                .iter()
+                .any(|inactive| inactive.package.manifest.id == *id)
+        });
+        for inactive in &self.inactive {
+            let manifest = &inactive.package.manifest;
+            if manifest.settings.is_empty() {
+                continue;
+            }
+            self.inactive_settings
+                .entry(manifest.id.clone())
+                .or_insert_with(|| {
+                    ModSettings::load(&manifest.settings, storage.config_file(&manifest.id))
+                })
+                .refresh();
+        }
+        changed
     }
 
     /// The keys the player trusts.
@@ -3659,6 +3736,59 @@ mod tests {
         let entry = host.entries().next().unwrap();
         assert_eq!(entry.settings.get("speed"), Some(&SettingValue::Float(2.5)));
         assert_eq!(entry.settings.decls().len(), 2);
+    }
+
+    #[test]
+    fn a_turned_off_mod_keeps_editable_settings_and_outside_edits_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = imports_package(
+            dir.path(),
+            "tuned",
+            MANIFEST_WITH_KEYS_AND_SETTINGS,
+            &[("config-changed", String::new())],
+        );
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        assert!(host.refresh_settings().is_empty());
+        let config = dir.path().join("config/tuned.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, r#"{"speed": 1.5}"#).unwrap();
+        assert_eq!(host.refresh_settings(), ["tuned"]);
+        let speed = |host: &ModHost| {
+            host.entries()
+                .next()
+                .unwrap()
+                .settings
+                .get("speed")
+                .cloned()
+        };
+        assert_eq!(speed(&host), Some(SettingValue::Float(1.5)));
+        assert!(!host.mods[0].is_disabled());
+        host.set_turned_off("tuned", true).unwrap();
+        host.unload("tuned");
+        host.set_setting("tuned", "speed", SettingValue::Float(0.25))
+            .unwrap();
+        let inactive = host.inactive().next().unwrap();
+        assert_eq!(
+            inactive.settings.and_then(|settings| settings.get("speed")),
+            Some(&SettingValue::Float(0.25))
+        );
+        assert!(std::fs::read_to_string(&config).unwrap().contains("0.25"));
+    }
+
+    #[test]
+    fn pinning_a_mod_is_saved_and_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = imports_package(dir.path(), "tuned", MANIFEST_WITH_KEYS_AND_SETTINGS, &[]);
+        let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
+        host.set_pinned("tuned", true).unwrap();
+        assert_eq!(host.order().pins(), ["tuned"]);
+        assert!(
+            std::fs::read_to_string(dir.path().join("config/mod-order.json"))
+                .unwrap()
+                .contains("tuned")
+        );
+        host.set_pinned("tuned", false).unwrap();
+        assert!(host.order().pins().is_empty());
     }
 
     #[test]

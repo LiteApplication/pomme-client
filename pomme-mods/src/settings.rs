@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{fs, io};
 
 use serde::Deserialize;
@@ -211,6 +212,14 @@ pub struct ModSettings {
     unknown: Map<String, Value>,
     path: PathBuf,
     problems: Vec<String>,
+    stamp: Option<FileStamp>,
+}
+
+type FileStamp = (SystemTime, u64);
+
+fn stamp_of(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 impl ModSettings {
@@ -237,9 +246,23 @@ impl ModSettings {
             decls: decls.to_vec(),
             values,
             unknown: file,
+            stamp: stamp_of(&path),
             path,
             problems,
         }
+    }
+
+    /// Reads the config file again when it changed on disk since this copy
+    /// last read or wrote it; true when a value is different now.
+    pub fn refresh(&mut self) -> bool {
+        let stamp = stamp_of(&self.path);
+        if stamp == self.stamp {
+            return false;
+        }
+        let fresh = Self::load(&self.decls, self.path.clone());
+        let changed = fresh.values != self.values;
+        *self = fresh;
+        changed
     }
 
     #[must_use]
@@ -291,7 +314,7 @@ impl ModSettings {
         Ok(true)
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
         let mut object = self.unknown.clone();
         for decl in &self.decls {
             if let Some(value) = self.values.get(&decl.id) {
@@ -301,7 +324,9 @@ impl ModSettings {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        write_atomic(&self.path, &serde_json::to_string_pretty(&object)?)
+        write_atomic(&self.path, &serde_json::to_string_pretty(&object)?)?;
+        self.stamp = stamp_of(&self.path);
+        Ok(())
     }
 }
 
@@ -463,6 +488,21 @@ mod tests {
         assert_eq!(saved["extra"]["keep"], true);
         assert_eq!(saved["enabled"], false);
         assert_eq!(saved["count"], 3);
+    }
+
+    #[test]
+    fn a_file_edited_outside_is_read_again_but_our_own_saves_are_not() {
+        let dir = TempDir::new().unwrap();
+        let mut settings = settings(&dir);
+        assert!(!settings.refresh());
+        settings.set("count", SettingValue::Int(4)).unwrap();
+        assert!(!settings.refresh());
+        fs::write(settings.path(), r#"{"count": 5, "extra": 1}"#).unwrap();
+        assert!(settings.refresh());
+        assert_eq!(settings.get("count"), Some(&SettingValue::Int(5)));
+        assert!(!settings.refresh());
+        fs::write(settings.path(), r#"{"count": 5, "extra": 2}"#).unwrap();
+        assert!(!settings.refresh());
     }
 
     #[test]

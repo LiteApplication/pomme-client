@@ -442,6 +442,20 @@ impl ModOrder {
         write_atomic(&config_dir.join(ORDER_FILE), &text)
     }
 
+    /// The pinned mods, first to last.
+    #[must_use]
+    pub fn pins(&self) -> &[String] {
+        &self.pins
+    }
+
+    /// Pins `id` after the mods pinned so far, or takes its pin away.
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) {
+        self.pins.retain(|pin| pin != id);
+        if pinned {
+            self.pins.push(id.to_owned());
+        }
+    }
+
     /// The place of `id` in the pinned list, after every pinned mod when it is
     /// not pinned.
     #[must_use]
