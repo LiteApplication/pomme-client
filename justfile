@@ -168,6 +168,7 @@ ci-singleplayer:
 # The mod SDK: macro compile-fail tests, then the example mod built for wasm32-wasip2 and run in the real host, and cargo pomme's new, pack and load of a mod.
 mod-sdk-test:
     @cargo test -p pomme-sdk-macros -p pomme-sdk -p pomme-cargo -- --include-ignored
+    @cargo test -p pomme-client --lib -- --ignored a_loaded_mod
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/freecam/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/events/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/appleskin/Cargo.toml --target wasm32-wasip2 -- -D warnings

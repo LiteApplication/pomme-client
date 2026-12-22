@@ -164,9 +164,9 @@ fn the_mod_draws_a_label_and_a_button_on_its_container_and_a_button_on_the_pause
     assert_eq!(
         own.ops,
         [DrawOp::Text(DrawText {
-            x: 66,
+            x: 48,
             y: 6,
-            text: "Take what you sort".to_owned(),
+            text: "Sort and take".to_owned(),
             color: 0xFF40_4040,
             shadow: false,
         })]
