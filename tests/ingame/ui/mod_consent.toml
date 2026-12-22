@@ -1,0 +1,45 @@
+# A mod that uses the microphone, the camera and the file dialog asks before each. The harness
+# runs with no devices, so an allowed capability answers unavailable and a denied one denied.
+pomme_only = true
+mods = ["capabilities"]
+
+[[step]]
+expect = { button = "Allow anyway" }
+timeout_ms = 15000
+
+[[step]]
+screenshot = "prompt"
+
+[[step]]
+cursor_to_button = "Deny"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { mod_file = { mod = "capabilities", file = "result.txt", contains = "microphone denied" } }
+timeout_ms = 15000
+
+[[step]]
+expect = { button = "Allow anyway" }
+timeout_ms = 15000
+
+[[step]]
+cursor_to_button = "Allow anyway"
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { mod_file = { mod = "capabilities", file = "result.txt", contains = "camera unavailable" } }
+timeout_ms = 15000
+
+[[step]]
+expect = { mod_file = { mod = "capabilities", file = "result.txt", contains = "pick unavailable" } }
+timeout_ms = 15000

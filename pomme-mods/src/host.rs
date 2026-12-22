@@ -384,8 +384,10 @@ impl ModState {
     /// what it picked.
     pub(crate) fn release(&mut self, capability: Capability) {
         self.caps.release(capability);
-        if capability == Capability::FilesPick {
-            self.mounts.unpick_all();
+        match capability {
+            Capability::FilesPick => self.mounts.unpick_all(),
+            Capability::NetworkServer | Capability::NetworkHost => self.close_revoked_sockets(),
+            _ => {}
         }
     }
 }

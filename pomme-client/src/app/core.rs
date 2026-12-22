@@ -29,7 +29,9 @@ use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host, mod_screens};
+use crate::app::{
+    POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_devices, mod_host, mod_screens,
+};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::chat_component::ComponentText;
@@ -60,6 +62,7 @@ use crate::ui::menu::{
     CREDITS_KEY_CTRL_L, CREDITS_KEY_CTRL_R, CREDITS_KEY_SPACE, CREDITS_KEY_UP, MainMenu, MenuInput,
     PanoramaTheme,
 };
+use crate::ui::mod_consent::ModConsentPrompt;
 use crate::ui::pack_prompt::PackPrompt;
 use crate::ui::server_list::{JoinedServer, ServerPackStatus};
 use crate::ui::text::InlineObject;
@@ -78,6 +81,7 @@ fn load_mods(game_dir: &Path) -> ModHost {
         tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
     }
     let mut host = ModHost::new(discovery.mods, &storage);
+    host.set_devices(mod_devices::devices());
     host.add_discovery_failures(discovery.failures);
     host
 }
@@ -1188,6 +1192,7 @@ pub struct AppCore {
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
     pub(crate) mods: ModHost,
+    pub(crate) menu_mod_consent: Option<ModConsentPrompt>,
     pub(crate) mod_blocks: ModBlocks,
     pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
@@ -1393,6 +1398,7 @@ impl AppCore {
             resources,
             block_definitions,
             mods,
+            menu_mod_consent: None,
             mod_blocks,
             mod_sprites: ModSprites::default(),
             mod_world: None,
@@ -2438,25 +2444,38 @@ impl AppCore {
     /// Vanilla `PackConfirmScreen`'s callback: the reason to disconnect when a
     /// required pack is turned down.
     /// Records the answer to the open mod prompt, then opens the next one.
-    fn settle_mod_consent(&mut self, game: &mut GameState) {
-        if let Some(prompt) = game.mod_consent.take_if(|prompt| prompt.answer.is_some())
+    pub(crate) fn settle_mod_consent(&mut self, slot: &mut Option<ModConsentPrompt>) {
+        let pending = self.mods.consent_prompts();
+        if slot.as_ref().is_some_and(|prompt| {
+            prompt.answer.is_none() && !pending.iter().any(|p| &p.request == prompt.request())
+        }) {
+            *slot = None;
+        }
+        if let Some(prompt) = slot.take_if(|prompt| prompt.answer.is_some())
             && let Some(allow) = prompt.answer
         {
             let request = prompt.request();
-            match self.mods.answer_consent(request, allow) {
-                Ok(restart) => mod_host::restart_mod(self, &request.mod_id, restart),
-                Err(error) => tracing::warn!(%error, "could not record a mod permission"),
+            if let Err(error) = self.mods.answer_consent(request, allow) {
+                tracing::warn!(%error, "could not record a mod permission");
             }
             mod_host::sync_mod_list(self);
         }
-        if game.mod_consent.is_none() {
-            game.mod_consent = self
+        if slot.is_none() {
+            *slot = self
                 .mods
                 .consent_prompts()
                 .into_iter()
                 .next()
-                .map(crate::ui::mod_consent::ModConsentPrompt::new);
+                .map(ModConsentPrompt::new);
         }
+    }
+
+    /// The same for the prompt shown over the menus, where a mod can ask
+    /// before any world is open.
+    pub(crate) fn settle_menu_mod_consent(&mut self) {
+        let mut slot = self.menu_mod_consent.take();
+        self.settle_mod_consent(&mut slot);
+        self.menu_mod_consent = slot;
     }
 
     fn answer_pack_prompt(
@@ -2723,7 +2742,7 @@ impl AppCore {
         if let Some(prompt) = game.pack_prompt.take_if(|prompt| prompt.answer.is_some()) {
             disconnect_reason = self.answer_pack_prompt(connection, prompt);
         }
-        self.settle_mod_consent(game);
+        self.settle_mod_consent(&mut game.mod_consent);
 
         // Vanilla `PacketProcessor.processQueuedPackets` drains everything
         // before this frame's ticks. A departure: after `CHUNK_PACKET_BUDGET`

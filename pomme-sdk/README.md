@@ -540,7 +540,7 @@ screen. A signature only changes how the prompt is worded; it never allows anyth
 | Capability | What it gives | Prompt |
 | --- | --- | --- |
 | `network.server` | `std::net` TCP and UDP to the server the player joined, any port | once |
-| `network.host` | `std::net` to any other host, and name lookups | per host, remembered |
+| `network.host` | `std::net` to any other host, and name lookups | per host name or address, remembered |
 | `audio.playback` | `SoundSource`: positioned mono sources you push samples into, at the Voice volume | none |
 | `audio.capture` | `Microphone`: samples from the game's microphone | once |
 | `video.capture` | `Camera`: RGBA frames from the game's camera | once |
@@ -552,7 +552,11 @@ what makes the prompt appear, and nothing waits for the answer, so keep working 
 capability and try again later, for instance every few ticks. `Error::Unavailable` means the
 game has no such device or no joined server, and `Error::Limit` and `Error::Invalid` are about
 the arguments. The game opens the microphone, camera and file dialog, never the mod, and no
-interface gives a mod the account token or session.
+interface gives a mod the account token or session. A name is not resolved until the player
+allowed that name; the grant of a name covers the addresses it resolves to. Taking a grant
+back closes the connections it covered, with no restart. The prompt shows over the menus too,
+for a mod that asks before a world is open. A machine with no microphone, camera or desktop
+session (a server, CI) answers `Error::Unavailable`, also for `request_pick`.
 
 Using an interface the manifest does not declare fails the load. The `capabilities` example
 tries every interface once per tick and writes the outcome to `/data/result.txt`.
