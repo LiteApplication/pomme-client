@@ -1,0 +1,79 @@
+# The vault, guard and observer examples loaded together: guard's chat rules and sound
+# rules hold while observer is second in the chain, observer's command answers, and
+# vault's container opens and sorts.
+pomme_only = true
+mods = ["vault", "guard", "observer"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 2 }
+
+[[step]]
+chat = "/guard status"
+
+[[step]]
+expect = { chat = "guard is on" }
+timeout_ms = 15000
+
+[[step]]
+chat = "/echo from observer"
+
+[[step]]
+expect = { chat = "from observer" }
+
+[[step]]
+chat = "this one is forbidden"
+
+[[step]]
+chat = "this one is allowed"
+
+[[step]]
+expect = { chat = "this one is allowed" }
+timeout_ms = 15000
+
+[[step]]
+expect = { chat_absent = "this one is forbidden" }
+
+[[step]]
+chat = "/tellraw @s \"[shout] hello there\""
+
+[[step]]
+expect = { chat = "[SHOUT] HELLO THERE" }
+timeout_ms = 15000
+
+[[step]]
+chat = "/playsound minecraft:block.note_block.harp master @s"
+
+[[step]]
+chat = "/playsound minecraft:entity.generic.explode master @s"
+
+[[step]]
+expect = { sound = "entity.generic.explode" }
+timeout_ms = 15000
+
+[[step]]
+expect = { sound_absent = "block.note_block.harp" }
+
+[[step]]
+mod_menu = { menu = "vault:vault", id = 200, title = "Vault", slots = [
+  { slot = 0, item = "stone", count = 5 },
+  { slot = 1, item = "apple", count = 3 },
+] }
+
+[[step]]
+expect = { menu = "vault:vault", title = "Vault" }
+timeout_ms = 15000
+
+[[step]]
+click = { slot = 0, op = "quick_move" }
+
+[[step]]
+expect = { slot = 54, item = "stone", count = 5 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "pack"
