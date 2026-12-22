@@ -2939,6 +2939,7 @@ impl AppCore {
                     game.player.experience_progress = progress;
                     game.player.experience_level = level;
                 }
+                NetworkEvent::MapItemData(update) => game.maps.apply(update),
                 NetworkEvent::Waypoint {
                     operation,
                     waypoint,
@@ -3109,6 +3110,7 @@ impl AppCore {
                         MenuKind::Crafter3x3 => Some(ContainerScreen::Crafter),
                         MenuKind::Smithing => Some(ContainerScreen::Smithing),
                         MenuKind::Stonecutter => Some(ContainerScreen::Stonecutter),
+                        MenuKind::CartographyTable => Some(ContainerScreen::CartographyTable),
                         MenuKind::Merchant => Some(ContainerScreen::Merchant),
                         MenuKind::Lectern => Some(ContainerScreen::Lectern),
                         _ => None,
