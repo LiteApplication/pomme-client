@@ -115,6 +115,15 @@ impl From<(String, FieldType)> for Field {
     }
 }
 
+/// What the mods that may read a segment may do with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sharing {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateDecl {
@@ -122,6 +131,8 @@ pub struct StateDecl {
     pub layout: Vec<Field>,
     #[serde(default)]
     pub persist: bool,
+    #[serde(default)]
+    pub shared: Sharing,
 }
 
 /// Why bytes are not a value of a segment.

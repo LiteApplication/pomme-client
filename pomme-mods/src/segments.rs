@@ -2,6 +2,7 @@
 //! each, that every instance of a mod and the mods that may read it share.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::{fs, io};
@@ -11,7 +12,7 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
 
 use crate::host::{ModState, interface};
-use crate::state::{Field, StateDecl};
+use crate::state::{Field, Sharing, StateDecl};
 
 #[derive(ComponentType, Lift, Lower, Debug, Clone, Copy, PartialEq, Eq)]
 #[component(enum)]
@@ -120,6 +121,7 @@ fn restored(decl: &StateDecl, saved: Option<&Value>) -> Vec<u8> {
             name: decl.name.clone(),
             layout,
             persist: true,
+            shared: decl.shared,
         };
         if values.len() != old.layout.len() {
             return None;
@@ -305,6 +307,17 @@ impl Segments {
         Ok(())
     }
 
+    /// Whether `writer` may write the segment: its owner always, another mod
+    /// unless the segment is shared read-only.
+    fn may_write(&self, writer: &str, owner: &str, segment: &str) -> Result<(), StateError> {
+        let slot = self.slot(owner, segment)?;
+        if writer == owner || slot.decl.shared == Sharing::ReadWrite {
+            Ok(())
+        } else {
+            Err(StateError::NoAccess)
+        }
+    }
+
     /// The bytes of a segment, for the host's own use.
     pub(crate) fn peek(&self, owner: &str, segment: &str) -> Option<Vec<u8>> {
         Some(self.slot(owner, segment).ok()?.lock().data.clone())
@@ -398,7 +411,10 @@ fn save(file: &Path, value: &Value) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let staged = file.with_extension("json.tmp");
-    fs::write(&staged, serde_json::to_vec_pretty(value)?)?;
+    let mut out = fs::File::create(&staged)?;
+    out.write_all(&serde_json::to_vec_pretty(value)?)?;
+    out.sync_all()?;
+    drop(out);
     fs::rename(staged, file)
 }
 
@@ -434,11 +450,14 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
         |store: StoreContextMut<'_, ModState>,
          (owner, segment, layout, revision, data): (String, String, String, u64, Vec<u8>)| {
             let state = store.data();
-            let result = state.segment_owner(&owner).and_then(|()| {
-                state
-                    .segments
-                    .write(&owner, &segment, &layout, revision, data)
-            });
+            let result = state
+                .segment_owner(&owner)
+                .and_then(|()| state.segments.may_write(&state.id, &owner, &segment))
+                .and_then(|()| {
+                    state
+                        .segments
+                        .write(&owner, &segment, &layout, revision, data)
+                });
             Ok((result,))
         },
     )?;
@@ -481,6 +500,24 @@ mod tests {
 
     fn replaced(segments: &Segments, dir: &Path, decls: &[StateDecl]) -> Replaced {
         segments.replace("owner", decls, dir.join("owner.state.json"))
+    }
+
+    #[test]
+    fn a_read_only_segment_is_written_by_its_owner_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = decl(LAYOUT, false);
+        let closed: StateDecl = serde_json::from_str(
+            r#"{"name":"cam","shared":"read-only","layout":[["x","f64"],["on","bool"]]}"#,
+        )
+        .unwrap();
+        let segments = hub(dir.path(), &closed);
+        assert_eq!(segments.may_write("owner", "owner", "cam"), Ok(()));
+        assert_eq!(
+            segments.may_write("other", "owner", "cam"),
+            Err(StateError::NoAccess)
+        );
+        let segments = hub(dir.path(), &open);
+        assert_eq!(segments.may_write("other", "owner", "cam"), Ok(()));
     }
 
     #[test]

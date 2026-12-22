@@ -1,4 +1,4 @@
-error: the manifest has no state segment "zoom", declare it under "state" in pomme.mod.json
+error: the manifest has no state segment "zoom", declare it under "state" in pomme.mod.json: {"name":"zoom","layout":[["level","f32"]]}
  --> tests/ui/state_undeclared.rs:7:8
   |
 7 | struct Zoom {

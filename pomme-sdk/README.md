@@ -602,10 +602,16 @@ instance wrote in between. A `persist` segment is saved under `config/<id>.state
 back at the next start; after a layout change the fields with the same name and type are kept and the
 rest start zero. A mod reads and writes the segments of a mod it requires, or suggests and finds in
 range, by declaring the same struct with `#[state(owner = "copperworks", name = "totals")]`; the host
-checks the layout and refuses any other mod. The `counter` and `reader` examples show both.
+checks the layout and refuses any other mod. `"shared": "read-only"` in the manifest entry lets
+those mods read the segment but not write it. A compile error for a missing or different manifest
+entry prints the entry the struct needs. A persisted segment is flushed about once a second when it
+changed (written to a temporary file, synced, then renamed), so a crash loses a second at most.
+The `counter` and `reader` examples show both.
 
 `workers` names extra instances of the mod, each on its own thread with its own memory, fuel and
-wall-clock budget, for work that must not stall the tick. They share only state and messages:
+wall-clock budget, for work that must not stall the tick. A worker that traps or overruns is started
+again with a fresh instance (the message it died on is lost); it is only given up on, and the mod
+disabled, after it fails four times within a minute. They share only state and messages:
 
 ```rust,ignore
 #[worker(crunch)]
