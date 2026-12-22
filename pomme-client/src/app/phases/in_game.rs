@@ -3493,17 +3493,6 @@ fn run_ticks(
             game.sample_biomes(camera_pos);
             game.environment_probe.tick(game.resolve_environment());
         }
-        // `EyeOfEnder.tick`'s `PORTAL` and `BUBBLE`.
-        for particle in game.non_living_store.take_eye_trail() {
-            game.particle_store.add_server_particle(
-                particle.kind,
-                false,
-                particle.pos,
-                particle.velocity,
-                camera_pos,
-            );
-        }
-        // `ClientLevel.tick`'s explosion tracker, after the entities.
         game.particle_store.tick_explosions(
             &game.chunk_store,
             game.block_registry.block_state_table(),

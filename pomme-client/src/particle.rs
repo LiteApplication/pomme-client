@@ -11,7 +11,6 @@ use pomme_block::BlockState;
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::{self, CollisionContext, LocalBox};
 use crate::physics::collision::resolve_collision;
-use crate::player::is_water_block;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::ParticleQuad;
 use crate::renderer::chunk::atlas::{AtlasRegion, AtlasUVMap};
@@ -32,8 +31,10 @@ const RESERVOIR_START: usize = 12288;
 const MAX_COLLISION_VELOCITY_SQ: f64 = 10000.0;
 /// Terrain particles use the default 0.2-wide, 0.2-tall bounding box.
 const HALF_WIDTH: f64 = 0.1;
-/// `BubbleParticle`'s `setSize(0.02F, 0.02F)`, halved.
+/// `BubbleParticle`'s `setSize(0.02F, 0.02F)`.
 const BUBBLE_HALF_WIDTH: f64 = 0.01;
+/// `GustParticle.SmallProvider`'s `scale(0.15F)`.
+const GUST_SMALL_SCALE: f32 = 0.15;
 
 enum Kind {
     /// `TerrainParticle` / `BreakingItemParticle`: collision physics,
@@ -65,9 +66,13 @@ enum Kind {
     /// from where it started, a quad that grows over its life and block light
     /// that rises with it, opaque layer.
     Portal,
-    /// `BubbleParticle`: a 0.02 box with collision physics, world-lit, a fixed
-    /// sprite, opaque layer; it ends where the water does.
+    /// `BubbleParticle`: a 0.02 box with collision, world-lit, opaque layer,
+    /// rising until it leaves water.
     Bubble,
+    /// `GustParticle`: no motion, full-bright, a 12-frame animation by age
+    /// (7 for the small one), opaque layer.
+    Gust,
+    SmallGust,
 }
 
 impl Kind {
@@ -94,8 +99,6 @@ pub struct Particle {
     /// from the box.
     box_pos: Option<DVec3>,
     prev_pos: DVec3,
-    /// Where it spawned, for a `PortalParticle`'s `xStart`, `yStart`, `zStart`.
-    origin: DVec3,
     vel: DVec3,
     age: i32,
     lifetime: i32,
@@ -106,8 +109,6 @@ pub struct Particle {
     friction: f64,
     /// Vanilla `Particle.speedUpWhenYMotionIsBlocked`.
     speed_up_when_y_blocked: bool,
-    /// Half of the bounding box's width and height.
-    half_width: f64,
     /// Vanilla `quadSize`; the billboard spans twice this.
     size: f32,
     u0: f32,
@@ -129,7 +130,6 @@ impl Particle {
             pos,
             box_pos: None,
             prev_pos: pos,
-            origin: pos,
             vel,
             age: 0,
             lifetime: (4.0 / (fastrand::f32() * 0.9 + 0.1)) as i32,
@@ -138,7 +138,6 @@ impl Particle {
             gravity: 0.0,
             friction: 0.98,
             speed_up_when_y_blocked: false,
-            half_width: HALF_WIDTH,
             size: 0.1 * (fastrand::f32() * 0.5 + 0.5) * 2.0,
             u0: 0.0,
             u1: 0.0,
@@ -172,32 +171,6 @@ impl Particle {
         p.pos += DVec3::new(drift(), drift(), drift());
         p.friction = f64::from(0.96_f32);
         p.lifetime = (8.0 / (f64::from(fastrand::f32()) * 0.8 + 0.2)) as i32 + 4;
-        p.set_sprite(frame);
-        p
-    }
-
-    /// Vanilla `PortalParticle`: the spawn velocity is the offset it eases
-    /// out by, over a lifetime of 40 to 49 ticks, in a purple of random
-    /// brightness.
-    fn portal(pos: DVec3, velocity: DVec3, frames: &[AtlasRegion; 8]) -> Self {
-        let mut p = Self::base(Kind::Portal, pos, velocity);
-        p.size = 0.1 * (fastrand::f32() * 0.2 + 0.5);
-        let brightness = fastrand::f32() * 0.6 + 0.4;
-        p.color = [brightness * 0.9, brightness * 0.3, brightness];
-        p.lifetime = (fastrand::f32() * 10.0) as i32 + 40;
-        p.set_sprite(&frames[fastrand::usize(..frames.len())]);
-        p
-    }
-
-    /// Vanilla `BubbleParticle`: a fifth of the spawn velocity plus up to
-    /// 0.02 of jitter an axis, over a lifetime of 10 to 40 ticks.
-    fn bubble(pos: DVec3, velocity: DVec3, frame: &AtlasRegion) -> Self {
-        let jitter = || f64::from((fastrand::f32() * 2.0 - 1.0) * 0.02);
-        let vel = velocity * f64::from(0.2_f32) + DVec3::new(jitter(), jitter(), jitter());
-        let mut p = Self::base(Kind::Bubble, pos, vel);
-        p.half_width = BUBBLE_HALF_WIDTH;
-        p.size *= fastrand::f32() * 0.6 + 0.2;
-        p.lifetime = (8.0 / (f64::from(fastrand::f32()) * 0.8 + 0.2)) as i32;
         p.set_sprite(frame);
         p
     }
@@ -320,6 +293,27 @@ impl Particle {
         p
     }
 
+    /// Vanilla `PortalParticle`: the spawn velocity is the offset it eases
+    /// out by, over a lifetime of 40 to 49 ticks, in a purple of random
+    /// brightness.
+    fn portal(pos: DVec3, velocity: DVec3, frames: &[AtlasRegion; 8]) -> Self {
+        let mut p = Self::base(Kind::Portal, pos, velocity);
+        p.start = pos;
+        p.size = 0.1 * (fastrand::f32() * 0.2 + 0.5);
+        let brightness = fastrand::f32() * 0.6 + 0.4;
+        p.color = [brightness * 0.9, brightness * 0.3, brightness];
+        p.lifetime = (fastrand::f32() * 10.0) as i32 + 40;
+        p.set_sprite(&frames[fastrand::usize(..frames.len())]);
+        p
+    }
+
+    /// `PortalParticle.tick`'s position, `age` ticks in.
+    fn portal_pos(&self) -> DVec3 {
+        let progress = self.age as f32 / self.lifetime as f32;
+        let eased = 1.0 - (-progress + progress * progress * 2.0);
+        self.start + self.vel * f64::from(eased) + DVec3::Y * f64::from(1.0 - progress)
+    }
+
     /// Vanilla `NautilusProvider`: starts `vel` away from `pos`, where it
     /// flies to.
     fn fly_towards(pos: DVec3, vel: DVec3, region: &AtlasRegion) -> Self {
@@ -367,7 +361,14 @@ impl Particle {
                 let remaining = 1.0 - progress;
                 self.size * (1.0 - remaining * remaining)
             }
-            Kind::Terrain | Kind::EndRod | Kind::Explosion | Kind::Poof | Kind::Bubble => self.size,
+            Kind::Terrain
+            | Kind::EndRod
+            | Kind::Explosion
+            | Kind::Poof
+            | Kind::Bubble
+            | Kind::Gust
+            | Kind::SmallGust
+            | Kind::FlyTowards => self.size,
         }
     }
 
@@ -380,7 +381,8 @@ impl Particle {
             | Kind::Poof
             | Kind::Flame
             | Kind::Portal
-            | Kind::Bubble => {
+            | Kind::Bubble
+            | Kind::FlyTowards => {
                 let at = self.pos.floor().as_ivec3();
                 let loaded = world
                     .chunks
@@ -400,19 +402,17 @@ impl Particle {
         }
     }
 
-    /// `getLightCoords` as the shaders read it: a flame and a portal particle
-    /// add block light as they age (`LightCoordsUtil.addSmoothBlockEmission`).
+    /// `getLightCoords` as the shaders read it: a flame, a nautilus and a
+    /// portal particle add block light as they age
+    /// (`LightCoordsUtil.addSmoothBlockEmission`).
     fn light_lane(&self, world: &WorldLight, partial_tick: f32) -> f32 {
         let levels = self.light(world);
-        let progress = match self.kind {
+        let emission = match self.kind {
             Kind::Flame => (self.age as f32 + partial_tick) / self.lifetime as f32,
-            Kind::Portal => {
-                let squared = (self.age as f32 / self.lifetime as f32).powi(2);
-                squared * squared
-            }
+            Kind::FlyTowards | Kind::Portal => (self.age as f32 / self.lifetime as f32).powi(4),
             _ => return levels.lane(),
         };
-        let emitted = (progress.clamp(0.0, 1.0) * SMOOTH_LIGHT_MAX).trunc();
+        let emitted = (emission.clamp(0.0, 1.0) * SMOOTH_LIGHT_MAX).trunc();
         let block = (f32::from(levels.block()) * 16.0 + emitted).min(SMOOTH_LIGHT_MAX);
         levels.lane() - f32::from(levels.block()) * 16.0 + block
     }
@@ -454,11 +454,6 @@ impl Particle {
         sprites: &ParticleSprites,
     ) -> bool {
         self.prev_pos = self.pos;
-        match self.kind {
-            Kind::Portal => return self.tick_portal(),
-            Kind::Bubble => return self.tick_bubble(chunks, block_state_table),
-            _ => {}
-        }
         if self.age >= self.lifetime {
             return false;
         }
@@ -480,6 +475,11 @@ impl Particle {
                 self.pos = self.fly_towards_pos();
                 return true;
             }
+            Kind::Portal => {
+                self.age += 1;
+                self.pos = self.portal_pos();
+                return true;
+            }
             _ => {}
         }
         self.age += 1;
@@ -494,8 +494,12 @@ impl Particle {
                 self.pos = self.box_pos.take().unwrap_or(self.pos) + self.vel;
             }
             // `HugeExplosionParticle.tick` never moves.
-            Kind::Explosion => {}
-            Kind::Portal | Kind::Bubble => {}
+            Kind::Explosion
+            | Kind::Portal
+            | Kind::Bubble
+            | Kind::Gust
+            | Kind::SmallGust
+            | Kind::FlyTowards => {}
         }
         if self.speed_up_when_y_blocked && self.pos.y == self.prev_pos.y {
             self.vel.x *= 1.1;
@@ -507,7 +511,13 @@ impl Particle {
             self.vel.z *= 0.7;
         }
         match self.kind {
-            Kind::Terrain | Kind::Flame | Kind::Portal | Kind::Bubble => {}
+            Kind::Terrain
+            | Kind::Flame
+            | Kind::Portal
+            | Kind::Bubble
+            | Kind::Gust
+            | Kind::SmallGust
+            | Kind::FlyTowards => {}
             // `BaseAshSmokeParticle.tick`: `setSpriteFromAge`.
             Kind::Smoke | Kind::Poof => {
                 self.set_sprite(&sprites.generic[self.sprite_index(sprites.generic.len())])
@@ -530,32 +540,6 @@ impl Particle {
         true
     }
 
-    /// `PortalParticle.tick`.
-    fn tick_portal(&mut self) -> bool {
-        if self.age >= self.lifetime {
-            return false;
-        }
-        self.age += 1;
-        let age_progress = self.age as f32 / self.lifetime as f32;
-        let eased = 1.0 - (-age_progress + age_progress * age_progress * 2.0);
-        self.pos =
-            self.origin + self.vel * f64::from(eased) + DVec3::Y * f64::from(1.0 - age_progress);
-        true
-    }
-
-    /// `BubbleParticle.tick`.
-    fn tick_bubble(&mut self, chunks: &ChunkStore, block_state_table: BlockStateTable) -> bool {
-        self.lifetime -= 1;
-        if self.lifetime < 0 {
-            return false;
-        }
-        self.vel.y += 0.002;
-        self.move_with_collision(chunks, block_state_table);
-        self.vel *= f64::from(0.85_f32);
-        let at = self.pos.floor().as_ivec3();
-        is_water_block(chunks.get_block_state(at.x, at.y, at.z), block_state_table)
-    }
-
     /// Vanilla `Particle.move`.
     fn move_with_collision(&mut self, chunks: &ChunkStore, block_state_table: BlockStateTable) {
         if self.stopped_by_collision {
@@ -564,7 +548,8 @@ impl Particle {
         let orig = self.vel;
         let mut delta = orig;
         if delta != DVec3::ZERO && delta.length_squared() < MAX_COLLISION_VELOCITY_SQ {
-            let aabb = Aabb::from_center(self.pos, self.half_width, self.half_width);
+            let half = self.kind.half_width();
+            let aabb = Aabb::from_center(self.pos, half, half);
             (delta, _) = resolve_collision(
                 crate::physics::collision::CollisionWorld::new(chunks, block_state_table),
                 aabb,
@@ -676,9 +661,6 @@ pub const NAUTILUS_SPRITE: &str = "particle/nautilus";
 /// `assets/minecraft/particles/flame.json`'s only texture.
 pub const FLAME_SPRITE: &str = "particle/flame";
 
-/// `assets/minecraft/particles/bubble.json`'s only texture.
-pub const BUBBLE_SPRITE: &str = "particle/bubble";
-
 /// Every sprite a particle animation samples, for the atlas to pack: a set
 /// missing here draws as nothing.
 pub fn atlas_sprites<'a>() -> impl Iterator<Item = &'a str> {
@@ -689,6 +671,8 @@ pub fn atlas_sprites<'a>() -> impl Iterator<Item = &'a str> {
         &[NAUTILUS_SPRITE],
         &[FLAME_SPRITE],
         &[BUBBLE_SPRITE],
+        &GUST_SPRITES,
+        &SMALL_GUST_SPRITES,
     ]
     .into_iter()
     .flatten()
@@ -705,6 +689,8 @@ struct ParticleSprites {
     nautilus: AtlasRegion,
     flame: AtlasRegion,
     bubble: AtlasRegion,
+    gust: [AtlasRegion; 12],
+    small_gust: [AtlasRegion; 7],
 }
 
 /// Vanilla `WeightedRandom.getTotalWeight`.
@@ -870,8 +856,6 @@ pub enum ServerParticleKind {
     Flame,
     /// `ParticleTypes.PORTAL`: its velocity is how far it drifts.
     Portal,
-    /// `ParticleTypes.BUBBLE`.
-    Bubble,
     /// `ParticleTypes.EXPLOSION`: its x speed is the particle's size.
     Explosion,
     /// `ParticleTypes.EXPLOSION_EMITTER`.
@@ -907,7 +891,6 @@ impl ServerParticleKind {
             69 => Some(Self::Poof),
             39 => Some(Self::Flame),
             70 => Some(Self::Portal),
-            3 => Some(Self::Bubble),
             72 => Some(Self::Smoke),
             85 => Some(Self::Nautilus),
             _ => None,
@@ -922,7 +905,11 @@ impl ServerParticleKind {
             | Self::LargeSmoke
             | Self::Flame
             | Self::Portal
-            | Self::Bubble => false,
+            | Self::Bubble
+            | Self::SmallGust
+            | Self::Nautilus => false,
+            // `ParticleTypes.register("gust", true)`.
+            Self::Gust | Self::GustEmitterLarge | Self::GustEmitterSmall => true,
             // `ParticleTypes.register("poof", true)`.
             Self::Poof => true,
             // `ParticleTypes.register("explosion", true)`.
@@ -987,6 +974,8 @@ impl ParticleStore {
             nautilus: uv_map.get_region(NAUTILUS_SPRITE),
             flame: uv_map.get_region(FLAME_SPRITE),
             bubble: uv_map.get_region(BUBBLE_SPRITE),
+            gust: GUST_SPRITES.map(|k| uv_map.get_region(k)),
+            small_gust: SMALL_GUST_SPRITES.map(|k| uv_map.get_region(k)),
         };
         Self {
             particles: Vec::new(),
@@ -1337,11 +1326,24 @@ impl ParticleStore {
                 LARGE_SMOKE_SCALE,
             )),
             ServerParticleKind::Flame => self.push(Particle::flame(pos, vel, &self.sprites.flame)),
+            ServerParticleKind::Gust => self.push(Particle::gust(pos, false, &self.sprites.gust)),
+            ServerParticleKind::SmallGust => {
+                self.push(Particle::gust(pos, true, &self.sprites.small_gust))
+            }
+            ServerParticleKind::GustEmitterLarge => self
+                .pending_gust_emitters
+                .push(GustEmitter::new(pos, GUST_EMITTER_LARGE)),
+            ServerParticleKind::GustEmitterSmall => self
+                .pending_gust_emitters
+                .push(GustEmitter::new(pos, GUST_EMITTER_SMALL)),
             ServerParticleKind::Portal => {
                 self.push(Particle::portal(pos, vel, &self.sprites.generic))
             }
             ServerParticleKind::Bubble => {
                 self.push(Particle::bubble(pos, vel, &self.sprites.bubble))
+            }
+            ServerParticleKind::Nautilus => {
+                self.push(Particle::fly_towards(pos, vel, &self.sprites.nautilus))
             }
             ServerParticleKind::Explosion => {
                 self.push(Particle::explosion(pos, vel.x, &self.sprites.explosion))
@@ -1600,44 +1602,6 @@ mod tests {
         assert!(snowball_rose);
     }
 
-    /// `PortalParticle`: it starts a block above where it spawned, drifts the
-    /// spawn velocity out and settles back there, its quad grows from nothing
-    /// and its block light rises.
-    #[test]
-    fn a_portal_particle_eases_out_from_where_it_spawned() {
-        let chunks = ChunkStore::new(8);
-        let world = WorldLight {
-            chunks: &chunks,
-            table: BlockStateTable::native(),
-        };
-        let sprites = sprites();
-        let start = DVec3::new(0.5, 64.0, 0.5);
-        let drift = DVec3::new(0.2, -0.4, 0.6);
-        let mut p = Particle::portal(start, drift, &sprites.generic);
-        assert!((40..50).contains(&p.lifetime));
-        assert_eq!(p.quad_size(0.0), 0.0);
-        let young = p.light_lane(&world, 0.0);
-        while p.age + 1 < p.lifetime {
-            assert!(p.tick(&chunks, BlockStateTable::native(), &sprites));
-        }
-        assert_eq!(p.vel, drift);
-        assert!(p.light_lane(&world, 0.0) > young);
-        assert!(p.tick(&chunks, BlockStateTable::native(), &sprites));
-        assert_eq!(p.pos, start);
-        assert_eq!(p.quad_size(0.0), p.size);
-        assert!(!p.tick(&chunks, BlockStateTable::native(), &sprites));
-    }
-
-    /// `BubbleParticle.tick`: it ends once it is out of water.
-    #[test]
-    fn a_bubble_pops_out_of_water() {
-        let chunks = ChunkStore::new(8);
-        let sprites = sprites();
-        let mut p = Particle::bubble(DVec3::new(0.5, 64.0, 0.5), DVec3::ZERO, &sprites.bubble);
-        assert_eq!(p.half_width, BUBBLE_HALF_WIDTH);
-        assert!(!p.tick(&chunks, BlockStateTable::native(), &sprites));
-    }
-
     /// Distinguishable frames, `u_min` being the frame's index.
     fn numbered_frames<const N: usize>() -> [AtlasRegion; N] {
         std::array::from_fn(|i| AtlasRegion {
@@ -1654,6 +1618,8 @@ mod tests {
             nautilus: AtlasRegion::UNIT,
             flame: AtlasRegion::UNIT,
             bubble: AtlasRegion::UNIT,
+            gust: numbered_frames(),
+            small_gust: numbered_frames(),
         }
     }
 
@@ -1710,6 +1676,34 @@ mod tests {
             nautilus.light_lane(&world, 0.0),
             LightLevels::new(15, 0).lane() + SMOOTH_LIGHT_MAX
         );
+    }
+
+    /// `PortalParticle`: it starts a block above where it spawned, drifts the
+    /// spawn velocity out and settles back there, its quad grows from nothing
+    /// and its block light rises.
+    #[test]
+    fn a_portal_particle_eases_out_from_where_it_spawned() {
+        let chunks = ChunkStore::new(8);
+        let world = WorldLight {
+            chunks: &chunks,
+            table: BlockStateTable::native(),
+        };
+        let sprites = sprites();
+        let start = DVec3::new(0.5, 64.0, 0.5);
+        let drift = DVec3::new(0.2, -0.4, 0.6);
+        let mut p = Particle::portal(start, drift, &sprites.generic);
+        assert!((40..50).contains(&p.lifetime));
+        assert_eq!(p.quad_size(0.0), 0.0);
+        let young = p.light_lane(&world, 0.0);
+        while p.age + 1 < p.lifetime {
+            assert!(p.tick(&chunks, BlockStateTable::native(), &sprites));
+        }
+        assert_eq!(p.vel, drift);
+        assert!(p.light_lane(&world, 0.0) > young);
+        assert!(p.tick(&chunks, BlockStateTable::native(), &sprites));
+        assert_eq!(p.pos, start);
+        assert_eq!(p.quad_size(0.0), p.size);
+        assert!(!p.tick(&chunks, BlockStateTable::native(), &sprites));
     }
 
     /// `HugeExplosionParticle`'s constructor: a lifetime of 6 to 9, a grey
@@ -1921,6 +1915,7 @@ mod tests {
             ("smoke", ServerParticleKind::Smoke),
             ("large_smoke", ServerParticleKind::LargeSmoke),
             ("flame", ServerParticleKind::Flame),
+            ("portal", ServerParticleKind::Portal),
             ("end_rod", ServerParticleKind::EndRod),
             ("poof", ServerParticleKind::Poof),
             ("explosion", ServerParticleKind::Explosion),
