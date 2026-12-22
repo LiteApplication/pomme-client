@@ -1,5 +1,8 @@
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use wasmtime::component::{
     Component, ComponentExportIndex, ComponentType, Instance, Lift, Linker, Lower, TypedFunc,
@@ -10,8 +13,10 @@ use crate::discovery::{ModPackage, ModSource};
 use crate::events::ModEvent;
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Hook, KeybindDecl, Manifest};
+use crate::order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, Resolution, resolve};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::storage::{ModStorage, Quota, WorldKey};
+use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::wasi::{self, ModWasi};
 
 const PACKAGE: &str = "pomme:mods";
@@ -147,7 +152,7 @@ impl From<WireInput> for ModInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lifecycle {
     Register,
     Unload,
@@ -170,6 +175,11 @@ impl Lifecycle {
         Self::ResourcesReloaded,
         Self::ConfigChanged,
     ];
+
+    /// Whether mods are told in the reverse of the order they set up in.
+    const fn is_teardown(self) -> bool {
+        matches!(self, Self::Unload | Self::Disconnect)
+    }
 
     const fn export(self) -> &'static str {
         match self {
@@ -250,6 +260,7 @@ struct LoadedMod {
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
     events: Option<TypedFunc<(ModEvent,), ()>>,
     disabled: Option<String>,
+    timings: Timings,
 }
 
 /// One loaded mod as the future mod list shows it.
@@ -343,6 +354,7 @@ impl LoadedMod {
             input,
             events,
             disabled: None,
+            timings: Timings::default(),
         })
     }
 
@@ -379,17 +391,20 @@ impl LoadedMod {
         }
     }
 
-    /// Runs one guest call on a fresh fuel budget. A trap, an overrun or an
-    /// error disables the mod for the session.
+    /// Runs one guest call on a fresh fuel budget and records its time under
+    /// `kind`. A trap, an overrun or an error disables the mod for the session.
     fn call<R>(
         &mut self,
+        kind: CallKind,
         call: impl FnOnce(&mut Store<ModState>) -> wasmtime::Result<R>,
     ) -> Option<R> {
         self.store.data_mut().reset_log_budget();
+        let started = Instant::now();
         let result = self
             .store
             .set_fuel(FUEL_PER_CALL)
             .and_then(|()| call(&mut self.store));
+        self.timings.record(kind, started.elapsed());
         match result {
             Ok(value) => Some(value),
             Err(error) => {
@@ -408,7 +423,9 @@ impl LoadedMod {
         let Some(func) = self.view else {
             return;
         };
-        let Some((returned,)) = self.call(|store| func.call(store, ((*current).into(),))) else {
+        let Some((returned,)) = self.call(CallKind::Hook(Hook::BuildView), |store| {
+            func.call(store, ((*current).into(),))
+        }) else {
             return;
         };
         let returned = ModView::from(returned);
@@ -423,7 +440,9 @@ impl LoadedMod {
         let Some(func) = self.input else {
             return;
         };
-        let Some((returned,)) = self.call(|store| func.call(store, ((*current).into(),))) else {
+        let Some((returned,)) = self.call(CallKind::Hook(Hook::FilterInput), |store| {
+            func.call(store, ((*current).into(),))
+        }) else {
             return;
         };
         let returned = ModInput::from(returned);
@@ -438,7 +457,9 @@ impl LoadedMod {
         let Some(func) = self.events else {
             return;
         };
-        self.call(|store| func.call(store, (event.clone(),)));
+        self.call(CallKind::Hook(Hook::Events), |store| {
+            func.call(store, (event.clone(),))
+        });
     }
 
     fn notify(&mut self, event: Lifecycle) {
@@ -447,42 +468,67 @@ impl LoadedMod {
         };
         if event == Lifecycle::Register {
             let register = funcs.register;
-            if let Some((Err(message),)) = self.call(|store| register.call(store, ())) {
+            let kind = CallKind::Lifecycle(event);
+            if let Some((Err(message),)) = self.call(kind, |store| register.call(store, ())) {
                 self.disable(&format!("failed to register: {message}"));
             }
         } else {
             let func = funcs.others[event as usize - 1];
-            self.call(|store| func.call(store, ()));
+            self.call(CallKind::Lifecycle(event), |store| func.call(store, ()));
         }
     }
 }
 
-/// A mod that was found but could not be loaded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadFailure {
-    pub id: String,
-    pub error: String,
+fn each_in_chain(
+    mods: &mut [LoadedMod],
+    chain: &[usize],
+    reverse: bool,
+    mut visit: impl FnMut(&mut LoadedMod),
+) {
+    if reverse {
+        chain
+            .iter()
+            .rev()
+            .for_each(|&index| visit(&mut mods[index]));
+    } else {
+        chain.iter().for_each(|&index| visit(&mut mods[index]));
+    }
 }
 
+/// The loaded mods, kept in load order (dependencies first) with, per hook,
+/// the order its subscribers run in: priority from high to low, then the
+/// player's pins, then load order. A mod's priority beats dependency order.
 #[derive(Default)]
 pub struct ModHost {
     mods: Vec<LoadedMod>,
     failures: Vec<LoadFailure>,
+    order: ModOrder,
+    chains: HashMap<Hook, Vec<usize>>,
+    lifecycle_chain: Vec<usize>,
     joined: bool,
 }
 
 impl ModHost {
-    /// Compiles and instantiates every package that has a wasm entry, each
-    /// with its folders under `storage`. A mod that fails to load is skipped;
-    /// the rest still run.
+    /// Resolves the packages' dependencies, then compiles and instantiates
+    /// every one that has a wasm entry, each with its folders under `storage`.
+    /// A mod that fails to resolve or to load is skipped and reported by
+    /// `load_failures`; the rest still run. The player's `mod-order.json` in
+    /// the config folder is read here.
     #[must_use]
     pub fn new(packages: Vec<ModPackage>, storage: &ModStorage) -> Self {
+        let Resolution {
+            packages,
+            mut failures,
+        } = resolve(packages);
+        for failure in &failures {
+            tracing::warn!("Mod {} not loaded: {}", failure.id, failure.error);
+        }
         let mut packages = packages
             .into_iter()
             .filter(|package| package.manifest.wasm.is_some())
             .peekable();
         if packages.peek().is_none() {
-            return Self::default();
+            return Self::from_parts(Vec::new(), failures, ModOrder::default());
         }
         let engine = match Self::engine() {
             Ok(engine) => engine,
@@ -498,28 +544,139 @@ impl ModHost {
             tracing::warn!("Mods are disabled, the host imports failed to link: {error}");
             return Self::default();
         }
-        let mut mods = Vec::new();
-        let mut failures = Vec::new();
+        let mut mods: Vec<LoadedMod> = Vec::new();
+        let mut unavailable = HashSet::new();
         for package in packages {
             let id = package.manifest.id.clone();
-            match LoadedMod::load(&engine, &linker, package, storage) {
+            let loaded = match package
+                .manifest
+                .depends
+                .keys()
+                .find(|dependency| unavailable.contains(*dependency))
+            {
+                Some(dependency) => Err(format!("requires {dependency:?}, which failed to load")),
+                None => LoadedMod::load(&engine, &linker, package, storage)
+                    .map_err(|error| error.to_string()),
+            };
+            match loaded {
                 Ok(loaded) => mods.push(loaded),
                 Err(error) => {
                     tracing::warn!("Mod {id} failed to load: {error}");
-                    failures.push(LoadFailure {
-                        id,
-                        error: error.to_string(),
-                    });
+                    unavailable.insert(id.clone());
+                    failures.push(LoadFailure { id, error });
                 }
             }
         }
-        let mut host = Self {
-            mods,
-            failures,
-            joined: false,
-        };
+        let order = ModOrder::load(&storage.config_dir).unwrap_or_else(|error| {
+            tracing::warn!(
+                "Ignoring {}: {error}",
+                storage.config_dir.join(ORDER_FILE).display()
+            );
+            ModOrder::default()
+        });
+        let mut host = Self::from_parts(mods, failures, order);
+        host.rebuild_chains();
         host.notify(Lifecycle::Register);
         host
+    }
+
+    fn from_parts(mods: Vec<LoadedMod>, failures: Vec<LoadFailure>, order: ModOrder) -> Self {
+        Self {
+            mods,
+            failures,
+            order,
+            chains: HashMap::new(),
+            lifecycle_chain: Vec::new(),
+            joined: false,
+        }
+    }
+
+    fn rebuild_chains(&mut self) {
+        self.chains = Hook::ALL
+            .into_iter()
+            .filter(|hook| self.mods.iter().any(|m| m.package.manifest.declares(*hook)))
+            .map(|hook| (hook, self.sorted(Some(hook))))
+            .collect();
+        self.lifecycle_chain = self.sorted(None);
+    }
+
+    /// Indices of the mods that subscribe to `hook` (all mods for `None`),
+    /// first to run first.
+    fn sorted(&self, hook: Option<Hook>) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.mods.len())
+            .filter(|&index| {
+                hook.is_none_or(|hook| self.mods[index].package.manifest.declares(hook))
+            })
+            .collect();
+        indices.sort_by_key(|&index| {
+            let loaded = &self.mods[index];
+            let priority =
+                self.order
+                    .priority(loaded.id(), &loaded.package.manifest.priority, hook);
+            (Reverse(priority), self.order.pin_rank(loaded.id()), index)
+        });
+        indices
+    }
+
+    fn run_hook(&mut self, hook: Hook, mut call: impl FnMut(&mut LoadedMod)) {
+        if let Some(chain) = self.chains.get(&hook) {
+            each_in_chain(&mut self.mods, chain, false, |loaded| {
+                if loaded.wants(hook) {
+                    call(loaded);
+                }
+            });
+        }
+    }
+
+    /// The enabled mods that subscribe to `hook`, in the order they run. A
+    /// mod that trapped is no longer listed; the others keep their places.
+    pub fn chain(&self, hook: Hook) -> impl Iterator<Item = &str> {
+        self.chains
+            .get(&hook)
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.mods[index])
+            .filter(move |loaded| loaded.wants(hook))
+            .map(LoadedMod::id)
+    }
+
+    /// The enabled mods in the order lifecycle calls reach them (the order of
+    /// their default priority); `unload` and `disconnect` use it reversed.
+    pub fn lifecycle_order(&self) -> impl Iterator<Item = &str> {
+        self.lifecycle_chain
+            .iter()
+            .map(|&index| &self.mods[index])
+            .filter(|loaded| !loaded.is_disabled())
+            .map(LoadedMod::id)
+    }
+
+    /// Every mod's calls by kind, since the host started or `reset_timings`.
+    pub fn timings(&self) -> impl Iterator<Item = ModTiming<'_>> {
+        self.mods.iter().flat_map(|loaded| {
+            loaded.timings.iter().map(|(kind, stats)| ModTiming {
+                mod_id: loaded.id(),
+                kind: *kind,
+                stats: *stats,
+            })
+        })
+    }
+
+    /// The calls of one kind summed over every mod.
+    #[must_use]
+    pub fn kind_total(&self, kind: CallKind) -> CallStats {
+        self.timings().filter(|timing| timing.kind == kind).fold(
+            CallStats::default(),
+            |mut sum, timing| {
+                sum.merge(&timing.stats);
+                sum
+            },
+        )
+    }
+
+    pub fn reset_timings(&mut self) {
+        for loaded in &mut self.mods {
+            loaded.timings.clear();
+        }
     }
 
     fn engine() -> wasmtime::Result<Engine> {
@@ -532,36 +689,43 @@ impl ModHost {
     /// an unused hook costs one branch.
     #[must_use]
     pub fn wants(&self, hook: Hook) -> bool {
-        self.mods.iter().any(|m| m.wants(hook))
+        self.chain(hook).next().is_some()
     }
 
-    /// Passes the view through every enabled `build_view` mod in turn; a mod
-    /// that fails leaves it as the previous mod returned it.
+    /// Passes the view through every enabled `build_view` mod in the order of
+    /// `chain`, each getting what the previous one returned; a mod that fails
+    /// leaves it as the previous mod returned it.
     pub fn build_view(&mut self, view: &mut ModView) {
-        for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::BuildView)) {
-            loaded.build_view(view);
-        }
+        self.run_hook(Hook::BuildView, |loaded| loaded.build_view(view));
     }
 
-    /// Passes the frame through every enabled `filter_input` mod in turn.
+    /// Passes the frame through every enabled `filter_input` mod in turn, so a
+    /// frame an earlier mod cleared reaches the later mods cleared.
     pub fn filter_input(&mut self, input: &mut ModInput) {
-        for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::FilterInput)) {
-            loaded.filter_input(input);
-        }
+        self.run_hook(Hook::FilterInput, |loaded| loaded.filter_input(input));
     }
 
-    /// Tells every enabled `events` mod, each on its own budget. The mod only
-    /// observes: the event goes on to the client unchanged.
+    /// Tells every enabled `events` mod in order, each on its own budget. The
+    /// mod only observes: the event goes on to the client unchanged, so no mod
+    /// can cancel it and there is nothing to stop a chain at. A cancellable
+    /// event needs a WIT result and a stop-at-first-cancel rule here.
     pub fn event(&mut self, event: &ModEvent) {
-        for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::Events)) {
-            loaded.event(event);
-        }
+        self.run_hook(Hook::Events, |loaded| loaded.event(event));
     }
 
+    /// Tells every enabled mod, in lifecycle order; teardown events
+    /// (`Unload`, `Disconnect`) go in the reverse order.
     pub fn notify(&mut self, event: Lifecycle) {
-        for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
-            loaded.notify(event);
-        }
+        each_in_chain(
+            &mut self.mods,
+            &self.lifecycle_chain,
+            event.is_teardown(),
+            |loaded| {
+                if !loaded.is_disabled() {
+                    loaded.notify(event);
+                }
+            },
+        );
     }
 
     /// Every mod that loaded, for the mod list.
@@ -635,17 +799,39 @@ impl ModHost {
         Some(loaded.storage.data_size(mod_id))
     }
 
-    /// Tells a mod to unload, then drops it with everything it held. The
-    /// caller unregisters its keybinds. `false` when no such mod is loaded.
-    pub fn unload(&mut self, mod_id: &str) -> bool {
-        let Some(index) = self.mods.iter().position(|loaded| loaded.id() == mod_id) else {
-            return false;
-        };
-        let mut loaded = self.mods.remove(index);
-        if !loaded.is_disabled() {
-            loaded.notify(Lifecycle::Unload);
+    /// Tells a mod and every loaded mod that requires it (directly or not) to
+    /// unload, in the reverse of lifecycle order, then drops them with
+    /// everything they held. Returns their ids in unload order, empty when no
+    /// such mod is loaded; the caller unregisters each one's keybinds and other
+    /// namespaced registrations.
+    pub fn unload(&mut self, mod_id: &str) -> Vec<String> {
+        if !self.mods.iter().any(|loaded| loaded.id() == mod_id) {
+            return Vec::new();
         }
-        true
+        let mut gone = HashSet::from([mod_id.to_owned()]);
+        while let Some(dependent) = self.mods.iter().find(|loaded| {
+            !gone.contains(loaded.id())
+                && loaded
+                    .package
+                    .manifest
+                    .depends
+                    .keys()
+                    .any(|dependency| dependency != HOST_API_ID && gone.contains(dependency))
+        }) {
+            gone.insert(dependent.id().to_owned());
+        }
+        let mut unloaded = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, true, |loaded| {
+            if gone.contains(loaded.id()) {
+                if !loaded.is_disabled() {
+                    loaded.notify(Lifecycle::Unload);
+                }
+                unloaded.push(loaded.id().to_owned());
+            }
+        });
+        self.mods.retain(|loaded| !gone.contains(loaded.id()));
+        self.rebuild_chains();
+        unloaded
     }
 
     /// Mounts every mod's `/world` at `world`, then tells the mods.
@@ -672,6 +858,7 @@ impl ModHost {
 impl Drop for ModHost {
     fn drop(&mut self) {
         self.notify(Lifecycle::Unload);
+        while self.mods.pop().is_some() {}
     }
 }
 
@@ -682,6 +869,7 @@ mod tests {
     use super::*;
     use crate::discovery::ModSource;
     use crate::manifest::Manifest;
+    use crate::order::ORDER_FILE;
     use crate::storage::DEFAULT_QUOTA_BYTES;
 
     const SET_VIEW: &str = r#"
@@ -799,11 +987,15 @@ mod tests {
     }
 
     fn package(dir: &Path, id: &str, hooks: &str, wasm: &Wasm) -> ModPackage {
+        package_with(dir, id, hooks, "", wasm)
+    }
+
+    fn package_with(dir: &Path, id: &str, hooks: &str, extra: &str, wasm: &Wasm) -> ModPackage {
         let root = dir.join(id);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("mod.wasm"), wat::parse_str(wasm.wat()).unwrap()).unwrap();
         let json = format!(
-            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":[{hooks}]}}"#
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":[{hooks}]{extra}}}"#
         );
         ModPackage {
             manifest: Manifest::parse(&json).unwrap(),
@@ -1873,9 +2065,418 @@ mod tests {
         let package = imports_package(dir.path(), "gone", "", &[]);
         let mut host = ModHost::new(vec![package], &storage_in(dir.path()));
         assert_eq!(host.entries().count(), 1);
-        assert!(host.unload("gone"));
-        assert!(!host.unload("gone"));
+        assert_eq!(host.unload("gone"), ["gone"]);
+        assert!(host.unload("gone").is_empty());
         assert_eq!(host.entries().count(), 0);
+    }
+
+    const COPY_VIEW: &str = r#"
+        (f64.store (i32.const 8) (local.get 1)) (f64.store (i32.const 16) (local.get 2))
+        (f32.store (i32.const 24) (local.get 3)) (f32.store (i32.const 28) (local.get 4))
+        (f32.store (i32.const 32) (local.get 5))"#;
+    const SWALLOW_THEN_SPRINT_IF_STILL: &str = r#"
+        (i32.store8 (i32.const 0) (local.get 0)) (i32.store8 (i32.const 1) (local.get 1))
+        (i32.store8 (i32.const 2) (local.get 2)) (i32.store8 (i32.const 3) (local.get 3))
+        (i32.store8 (i32.const 4) (local.get 4)) (i32.store8 (i32.const 5) (local.get 5))
+        (i32.store8 (i32.const 6) (i32.eqz (local.get 0)))
+        (f32.store (i32.const 8) (local.get 7)) (f32.store (i32.const 12) (local.get 8))
+        (i32.const 0)"#;
+
+    fn add_x(delta: f64) -> String {
+        format!(
+            "{COPY_VIEW} (f64.store (i32.const 0) (f64.add (local.get 0) (f64.const {delta}))) (i32.const 0)"
+        )
+    }
+
+    fn double_x() -> String {
+        format!(
+            "{COPY_VIEW} (f64.store (i32.const 0) (f64.mul (local.get 0) (f64.const 2))) (i32.const 0)"
+        )
+    }
+
+    fn view_mod(dir: &Path, id: &str, extra: &str, body: &str) -> ModPackage {
+        let wasm = Wasm {
+            view: Some(body),
+            ..Wasm::default()
+        };
+        package_with(dir, id, r#""build_view""#, extra, &wasm)
+    }
+
+    fn input_mod(dir: &Path, id: &str, extra: &str, body: &str) -> ModPackage {
+        let wasm = Wasm {
+            input: Some(body),
+            ..Wasm::default()
+        };
+        package_with(dir, id, r#""filter_input""#, extra, &wasm)
+    }
+
+    fn chain_of(host: &ModHost, hook: Hook) -> Vec<&str> {
+        host.chain(hook).collect()
+    }
+
+    fn view_x(host: &mut ModHost) -> f64 {
+        let mut current = view();
+        host.build_view(&mut current);
+        current.x
+    }
+
+    fn mixed_view_mods(dir: &Path) -> Vec<ModPackage> {
+        vec![
+            view_mod(dir, "aa", "", &add_x(1.0)),
+            view_mod(dir, "bb", "", &double_x()),
+            view_mod(dir, "cc", r#","priority":{"build_view":10}"#, &add_x(100.0)),
+        ]
+    }
+
+    #[test]
+    fn higher_priority_runs_first_and_each_mod_gets_the_previous_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), mixed_view_mods(dir.path()));
+        assert_eq!(chain_of(&host, Hook::BuildView), ["cc", "aa", "bb"]);
+        assert_eq!(view_x(&mut host), 204.0);
+    }
+
+    #[test]
+    fn equal_priorities_run_in_the_same_order_whatever_the_package_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = mixed_view_mods(dir.path());
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let shuffled = order.iter().map(|&i| packages[i].clone()).collect();
+            let mut host = new_host(dir.path(), shuffled);
+            assert_eq!(
+                chain_of(&host, Hook::BuildView),
+                ["cc", "aa", "bb"],
+                "{order:?}"
+            );
+            assert_eq!(view_x(&mut host), 204.0, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn dependency_order_breaks_ties_but_a_priority_beats_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |extra: &str| {
+            vec![
+                view_mod(dir.path(), "aa", extra, &add_x(1.0)),
+                view_mod(dir.path(), "mm", "", &add_x(1.0)),
+                view_mod(dir.path(), "zz", "", &add_x(1.0)),
+            ]
+        };
+        let host = new_host(dir.path(), make(r#","depends":{"zz":"*"}"#));
+        assert_eq!(chain_of(&host, Hook::BuildView), ["mm", "zz", "aa"]);
+        let host = new_host(
+            dir.path(),
+            make(r#","depends":{"zz":"*"},"priority":{"default":5}"#),
+        );
+        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "mm", "zz"]);
+    }
+
+    #[test]
+    fn priority_is_per_hook_with_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let both = r#""build_view","filter_input""#;
+        let wasm = Wasm {
+            view: Some(SET_VIEW),
+            input: Some(SWALLOW),
+            ..Wasm::default()
+        };
+        let host = new_host(
+            dir.path(),
+            vec![
+                package_with(
+                    dir.path(),
+                    "aa",
+                    both,
+                    r#","priority":{"default":5,"build_view":-5}"#,
+                    &wasm,
+                ),
+                package(dir.path(), "bb", both, &wasm),
+            ],
+        );
+        assert_eq!(chain_of(&host, Hook::BuildView), ["bb", "aa"]);
+        assert_eq!(chain_of(&host, Hook::FilterInput), ["aa", "bb"]);
+        assert_eq!(host.lifecycle_order().collect::<Vec<_>>(), ["aa", "bb"]);
+    }
+
+    #[test]
+    fn a_cleared_input_stays_cleared_for_the_later_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |swallow_extra: &str| {
+            vec![
+                input_mod(dir.path(), "swallow", swallow_extra, SWALLOW),
+                input_mod(dir.path(), "sprint", "", SWALLOW_THEN_SPRINT_IF_STILL),
+            ]
+        };
+        let mut host = new_host(dir.path(), make(r#","priority":{"default":1}"#));
+        assert_eq!(chain_of(&host, Hook::FilterInput), ["swallow", "sprint"]);
+        let mut input = held_input();
+        host.filter_input(&mut input);
+        assert_eq!(
+            input,
+            ModInput {
+                sprint: true,
+                ..ModInput::default()
+            }
+        );
+        let mut host = new_host(dir.path(), make(r#","priority":{"default":-1}"#));
+        assert_eq!(chain_of(&host, Hook::FilterInput), ["sprint", "swallow"]);
+        let mut input = held_input();
+        host.filter_input(&mut input);
+        assert_eq!(input, ModInput::default());
+    }
+
+    #[test]
+    fn a_trapped_mod_leaves_the_chain_and_the_others_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                view_mod(dir.path(), "aa", r#","priority":{"default":10}"#, TRAP),
+                view_mod(
+                    dir.path(),
+                    "bb",
+                    r#","priority":{"default":5}"#,
+                    &add_x(1.0),
+                ),
+                view_mod(dir.path(), "cc", "", &double_x()),
+            ],
+        );
+        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "bb", "cc"]);
+        assert_eq!(view_x(&mut host), 4.0);
+        assert_eq!(chain_of(&host, Hook::BuildView), ["bb", "cc"]);
+        assert_eq!(host.lifecycle_order().collect::<Vec<_>>(), ["bb", "cc"]);
+        assert_eq!(view_x(&mut host), 4.0);
+        let trapped: Vec<_> = host
+            .entries()
+            .filter(|entry| entry.disabled.is_some())
+            .map(|entry| entry.manifest.id.as_str())
+            .collect();
+        assert_eq!(trapped, ["aa"]);
+    }
+
+    fn write_order_file(dir: &Path, json: &str) {
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join(ORDER_FILE), json).unwrap();
+    }
+
+    #[test]
+    fn the_order_file_pins_and_reprioritises_over_the_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_with = |json: &str| {
+            write_order_file(dir.path(), json);
+            let host = new_host(
+                dir.path(),
+                vec![
+                    view_mod(
+                        dir.path(),
+                        "aa",
+                        r#","priority":{"build_view":7}"#,
+                        &add_x(1.0),
+                    ),
+                    view_mod(dir.path(), "bb", "", &double_x()),
+                    view_mod(dir.path(), "cc", "", &add_x(100.0)),
+                ],
+            );
+            chain_of(&host, Hook::BuildView)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(chain_with("{}"), ["aa", "bb", "cc"]);
+        assert_eq!(chain_with(r#"{"order":["cc","bb"]}"#), ["aa", "cc", "bb"]);
+        assert_eq!(
+            chain_with(r#"{"priority":{"aa":{"build_view":-1},"cc":{"default":3}}}"#),
+            ["cc", "bb", "aa"]
+        );
+        assert_eq!(
+            chain_with(
+                r#"{"order":["bb"],"priority":{"aa":{"default":100},"cc":{"build_view":8}}}"#
+            ),
+            ["cc", "aa", "bb"]
+        );
+    }
+
+    #[test]
+    fn a_malformed_order_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for json in [
+            "{ nope",
+            r#"{"priority":{"cc":{"build_viw":50}}}"#,
+            r#"{"order":["cc","cc"]}"#,
+        ] {
+            write_order_file(dir.path(), json);
+            let mut host = new_host(dir.path(), mixed_view_mods(dir.path()));
+            assert_eq!(
+                chain_of(&host, Hook::BuildView),
+                ["cc", "aa", "bb"],
+                "{json}"
+            );
+            assert_eq!(view_x(&mut host), 204.0);
+        }
+    }
+
+    #[test]
+    fn a_duplicate_id_loads_once_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = view_mod(dir.path(), "dup", "", &add_x(1.0));
+        let mut host = new_host(dir.path(), vec![first.clone(), first]);
+        assert_eq!(host.entries().count(), 1);
+        assert_eq!(host.load_failures().len(), 1);
+        assert_eq!(host.load_failures()[0].id, "dup");
+        assert_eq!(view_x(&mut host), 2.0);
+    }
+
+    #[test]
+    fn unresolved_dependencies_are_load_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = Wasm {
+            view: Some(SET_VIEW),
+            ..Wasm::default()
+        };
+        let host = new_host(
+            dir.path(),
+            vec![
+                view_mod(
+                    dir.path(),
+                    "needs_ghost",
+                    r#","depends":{"ghost":"*"}"#,
+                    TRAP,
+                ),
+                package(dir.path(), "base", r#""filter_input""#, &broken),
+                view_mod(dir.path(), "needs_base", r#","depends":{"base":"*"}"#, TRAP),
+                view_mod(dir.path(), "loop_a", r#","depends":{"loop_b":"*"}"#, TRAP),
+                view_mod(dir.path(), "loop_b", r#","depends":{"loop_a":"*"}"#, TRAP),
+                view_mod(dir.path(), "fine", "", TRAP),
+            ],
+        );
+        assert_eq!(host.entries().count(), 1);
+        let error = |id: &str| {
+            host.load_failures()
+                .iter()
+                .find(|failure| failure.id == id)
+                .map(|failure| failure.error.clone())
+                .unwrap_or_default()
+        };
+        assert!(error("needs_ghost").contains("ghost"));
+        assert!(error("needs_base").contains("failed to load"));
+        assert!(error("loop_a").contains("dependency cycle: loop_a -> loop_b -> loop_a"));
+        assert_eq!(error("loop_a"), error("loop_b"));
+        assert!(!error("base").is_empty());
+    }
+
+    const UNLOAD_LOG: [(&str, &str); 1] = [(
+        "unload",
+        "(call $log (i32.const 2) (i32.const 1088) (i32.const 18))",
+    )];
+
+    fn unload_logs(run: impl FnOnce()) -> Vec<String> {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        output
+            .lines()
+            .filter_map(|line| line.split("[mod ").nth(1)?.split(']').next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn logging_mod(dir: &Path, id: &str, extra: &str) -> ModPackage {
+        let lifecycle = UNLOAD_LOG.map(|(name, body)| (name, body.to_owned()));
+        imports_package(dir, id, extra, &lifecycle)
+    }
+
+    #[test]
+    fn mods_unload_in_the_reverse_of_the_order_they_start_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = vec![
+            logging_mod(dir.path(), "low", ""),
+            logging_mod(dir.path(), "high", r#","priority":{"default":10}"#),
+            logging_mod(dir.path(), "mid", r#","priority":{"default":5}"#),
+        ];
+        let storage = storage_in(dir.path());
+        let order = unload_logs(|| {
+            let host = ModHost::new(packages, &storage);
+            assert_eq!(
+                host.lifecycle_order().collect::<Vec<_>>(),
+                ["high", "mid", "low"]
+            );
+        });
+        assert_eq!(order, ["low", "mid", "high"]);
+    }
+
+    #[test]
+    fn disconnect_runs_in_the_reverse_of_the_order_join_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = "(call $log (i32.const 2) (i32.const 1088) (i32.const 18))".to_owned();
+        let lifecycle = [("join", call.clone()), ("disconnect", call)];
+        let packages = vec![
+            imports_package(
+                dir.path(),
+                "first",
+                r#","priority":{"default":1}"#,
+                &lifecycle,
+            ),
+            imports_package(dir.path(), "second", "", &lifecycle),
+        ];
+        let storage = storage_in(dir.path());
+        let mut host = ModHost::new(packages, &storage);
+        let joined = unload_logs(|| host.join(&WorldKey::server("example.org")));
+        assert_eq!(joined, ["first", "second"]);
+        let left = unload_logs(|| host.disconnect());
+        assert_eq!(left, ["second", "first"]);
+    }
+
+    #[test]
+    fn unloading_a_mod_unloads_its_dependents_first_and_leaves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = vec![
+            logging_mod(dir.path(), "lib", ""),
+            logging_mod(dir.path(), "app", r#","depends":{"lib":"*"}"#),
+            logging_mod(dir.path(), "plugin", r#","depends":{"app":"*"}"#),
+            logging_mod(dir.path(), "other", ""),
+        ];
+        let storage = storage_in(dir.path());
+        let mut host = ModHost::new(packages, &storage);
+        let mut unloaded = Vec::new();
+        let order = unload_logs(|| unloaded = host.unload("lib"));
+        assert_eq!(unloaded, ["plugin", "app", "lib"]);
+        assert_eq!(order, unloaded);
+        assert_eq!(host.entries().count(), 1);
+        assert_eq!(host.lifecycle_order().collect::<Vec<_>>(), ["other"]);
+        assert!(host.unload("lib").is_empty());
+    }
+
+    #[test]
+    fn calls_are_timed_per_mod_and_per_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(dir.path(), mixed_view_mods(dir.path()));
+        view_x(&mut host);
+        view_x(&mut host);
+        let view_calls = |id: &str| {
+            host.timings()
+                .find(|t| t.mod_id == id && t.kind == CallKind::Hook(Hook::BuildView))
+                .map(|t| t.stats.calls)
+        };
+        assert_eq!(view_calls("aa"), Some(2));
+        assert_eq!(view_calls("cc"), Some(2));
+        let total = host.kind_total(CallKind::Hook(Hook::BuildView));
+        assert_eq!(total.calls, 6);
+        assert!(total.max <= total.total);
+        assert_eq!(host.kind_total(CallKind::Hook(Hook::FilterInput)).calls, 0);
+        host.reset_timings();
+        assert_eq!(host.timings().count(), 0);
     }
 
     #[test]
