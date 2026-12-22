@@ -41,6 +41,7 @@ regex = { workspace = true }
 zip = { workspace = true }
 self_cell = { workspace = true }
 tokio = { workspace = true, features = ["tracing", "net", "time"] }
+tokio-util = { version = "0.7.20", features = ["io-util"] }
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = { workspace = true }
 pyronyx = { workspace = true }

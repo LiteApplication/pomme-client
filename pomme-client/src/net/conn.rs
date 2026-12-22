@@ -8,8 +8,9 @@
 use std::io::{self, Cursor};
 
 use pomme_mods::{FrameFilter, FrameOutcome, FramePhase};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, SimplexStream, WriteHalf};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio_util::io::simplex::{self, Receiver, Sender};
 
 use super::crypt::{self, Decryptor, Encryptor};
 use super::frame::{self, FrameError};
@@ -128,8 +129,8 @@ impl RawWriter {
 
 /// One side of an in-process connection.
 pub struct MemoryEnd {
-    pub rx: ReadHalf<SimplexStream>,
-    pub tx: WriteHalf<SimplexStream>,
+    pub rx: Receiver,
+    pub tx: Sender,
 }
 
 /// Pipes an integrated server and the client to each other, returning the
@@ -143,8 +144,8 @@ pub fn memory_pipes() -> (MemoryEnd, MemoryEnd) {
     const TO_CLIENT: usize = 1024 * 1024;
     const TO_SERVER: usize = 256 * 1024;
 
-    let (client_rx, server_tx) = tokio::io::simplex(TO_CLIENT);
-    let (server_rx, client_tx) = tokio::io::simplex(TO_SERVER);
+    let (server_tx, client_rx) = simplex::new(TO_CLIENT);
+    let (client_tx, server_rx) = simplex::new(TO_SERVER);
     (
         MemoryEnd {
             rx: client_rx,
@@ -224,7 +225,7 @@ mod tests {
     }
 
     /// A connection plus the peer's raw ends of its two pipes.
-    fn conn_and_wire() -> (Conn, ReadHalf<SimplexStream>, WriteHalf<SimplexStream>) {
+    fn conn_and_wire() -> (Conn, Receiver, Sender) {
         let (client, server) = memory_pipes();
         (Conn::from_memory(client), server.rx, server.tx)
     }

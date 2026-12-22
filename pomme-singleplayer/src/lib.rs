@@ -22,7 +22,9 @@ use steel_core::command::CommandRegistry;
 use steel_core::config::{
     DomainConfig, RuntimeConfig, StorageSelection, WorldEntryConfig, WorldsConfig,
 };
-use steel_core::permission::{PermissionGroupManager, PermissionGroupsConfig};
+use steel_core::permission::{
+    OP_GROUP, PermissionCollectionsConfig, PermissionGroupsConfig, PermissionManager,
+};
 use steel_core::server::Server;
 use steel_login::{JavaTcpClient, ServerConnectionSession};
 /// The protocol the integrated server speaks.
@@ -266,7 +268,7 @@ async fn serve(
         0,
         cancel.child_token(),
         Arc::clone(&server),
-        Arc::new(ServerConnectionSession::default()),
+        Arc::new(ServerConnectionSession::new(&server.config.proxy)),
         tasks.clone(),
     );
     let client = Arc::new(client);
@@ -291,8 +293,10 @@ async fn open_world(
     chunk_runtime: Arc<Runtime>,
     chunk_threads: usize,
 ) -> Result<Arc<Server>, String> {
-    let groups = PermissionGroupManager::new(permission_groups(options.allow_commands), None)
-        .map_err(|error| format!("failed to build the permission groups: {error}"))?;
+    let groups = PermissionManager::transient(
+        permission_groups(options.allow_commands),
+        PermissionCollectionsConfig::default(),
+    );
 
     let server = Arc::new(
         Server::new_with_commands(
@@ -314,12 +318,10 @@ async fn open_world(
     }
 }
 
-/// Steel's default config always defines the op group, and its name is not
-/// exported, so this names it directly.
 fn permission_groups(allow_commands: bool) -> PermissionGroupsConfig {
     let mut groups = PermissionGroupsConfig::default();
     if allow_commands {
-        groups.default_groups.push("op".to_owned());
+        groups.default_groups.push(OP_GROUP.to_owned());
     }
     groups
 }
@@ -388,8 +390,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Difficulty, FORMAT_VERSION, GameType, LaunchOptions, PathBuf, Progress, REGION_MAGIC,
-        ServerTransport, can_open, launch, permission_groups, thread, worlds_config,
+        Difficulty, FORMAT_VERSION, GameType, LaunchOptions, OP_GROUP, PathBuf, Progress,
+        REGION_MAGIC, ServerTransport, can_open, launch, permission_groups, thread, worlds_config,
     };
 
     /// Removes the world whether or not the assertions pass.
@@ -494,7 +496,7 @@ mod tests {
         assert_eq!(config.difficulty, Some(Difficulty::Peaceful));
         assert_eq!(config.seed.as_deref(), Some("1"));
 
-        let op = "op".to_owned();
+        let op = OP_GROUP.to_owned();
         assert!(permission_groups(true).default_groups.contains(&op));
         assert!(!permission_groups(false).default_groups.contains(&op));
     }

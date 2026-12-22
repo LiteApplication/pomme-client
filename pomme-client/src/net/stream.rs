@@ -9,17 +9,18 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, SimplexStream, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_util::io::simplex::{Receiver, Sender};
 
 pub enum NetReader {
     Tcp(OwnedReadHalf),
-    Memory(ReadHalf<SimplexStream>),
+    Memory(Receiver),
 }
 
 pub enum NetWriter {
     Tcp(OwnedWriteHalf),
-    Memory(WriteHalf<SimplexStream>),
+    Memory(Sender),
 }
 
 impl AsyncRead for NetReader {
