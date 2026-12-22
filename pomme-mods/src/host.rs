@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::PathBuf;
+
 use wasmtime::component::{
     Component, ComponentExportIndex, ComponentType, Instance, Lift, Linker, Lower, TypedFunc,
 };
@@ -5,6 +8,8 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::discovery::ModPackage;
 use crate::manifest::Hook;
+use crate::storage::{ModStorage, Quota, WorldKey};
+use crate::wasi::{self, ModWasi};
 
 const PACKAGE: &str = "pomme:mod";
 const API_VERSION: &str = "0.1.0";
@@ -216,12 +221,15 @@ fn interface_export(
     instance.get_export_index(&mut *store, None, &interface(name))
 }
 
-struct ModState {
+pub(crate) struct ModState {
     limits: StoreLimits,
+    pub(crate) wasi: ModWasi,
 }
 
 struct LoadedMod {
     package: ModPackage,
+    storage: ModStorage,
+    package_dir: PathBuf,
     store: Store<ModState>,
     lifecycle: Option<Vec<TypedFunc<(), ()>>>,
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
@@ -230,12 +238,26 @@ struct LoadedMod {
 }
 
 impl LoadedMod {
-    fn load(engine: &Engine, package: ModPackage) -> wasmtime::Result<Self> {
+    fn load(
+        engine: &Engine,
+        linker: &Linker<ModState>,
+        package: ModPackage,
+        storage: &ModStorage,
+    ) -> wasmtime::Result<Self> {
         let component = Component::new(engine, package.read_wasm()?)?;
-        let pre = Linker::<ModState>::new(engine).instantiate_pre(&component)?;
+        let pre = linker.instantiate_pre(&component)?;
+        let id = package.manifest.id.as_str();
+        let data = storage.data_dir(id);
+        fs::create_dir_all(&data)?;
+        let package_dir = storage.package_dir(&package)?;
+        let wasi = ModWasi::new(
+            wasi::build_ctx(id, &data, &package_dir, None)?,
+            Quota::new(data, storage.quota_bytes),
+        );
         let mut store = Store::new(
             engine,
             ModState {
+                wasi,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -263,6 +285,8 @@ impl LoadedMod {
             .transpose()?;
         Ok(Self {
             package,
+            storage: storage.clone(),
+            package_dir,
             store,
             lifecycle,
             view,
@@ -277,6 +301,27 @@ impl LoadedMod {
 
     fn wants(&self, hook: Hook) -> bool {
         !self.disabled && self.package.manifest.declares(hook)
+    }
+
+    /// Mounts `/world` at the folder for `world`, or unmounts it.
+    fn mount_world(&mut self, world: Option<&WorldKey>) {
+        let id = self.id();
+        let dir = world.map(|key| self.storage.world_dir(id, key));
+        let mounted = (|| {
+            if let Some(dir) = &dir {
+                fs::create_dir_all(dir)?;
+            }
+            wasi::build_ctx(
+                id,
+                &self.storage.data_dir(id),
+                &self.package_dir,
+                dir.as_deref(),
+            )
+        })();
+        match mounted {
+            Ok(ctx) => self.store.data_mut().wasi.set_ctx(ctx),
+            Err(error) => tracing::warn!("Mod {id} could not mount its world folder: {error}"),
+        }
     }
 
     /// Runs one guest call on a fresh fuel budget. A trap, an overrun or an
@@ -344,13 +389,15 @@ impl LoadedMod {
 #[derive(Default)]
 pub struct ModHost {
     mods: Vec<LoadedMod>,
+    joined: bool,
 }
 
 impl ModHost {
-    /// Compiles and instantiates every package that has a wasm entry. A mod
-    /// that fails to load is skipped; the rest still run.
+    /// Compiles and instantiates every package that has a wasm entry, each
+    /// with its folders under `storage`. A mod that fails to load is skipped;
+    /// the rest still run.
     #[must_use]
-    pub fn new(packages: Vec<ModPackage>) -> Self {
+    pub fn new(packages: Vec<ModPackage>, storage: &ModStorage) -> Self {
         let mut packages = packages
             .into_iter()
             .filter(|package| package.manifest.wasm.is_some())
@@ -365,15 +412,23 @@ impl ModHost {
                 return Self::default();
             }
         };
+        let mut linker = Linker::<ModState>::new(&engine);
+        if let Err(error) = wasi::add_to_linker(&mut linker) {
+            tracing::warn!("Mods are disabled, WASI failed to link: {error}");
+            return Self::default();
+        }
         let mut mods = Vec::new();
         for package in packages {
             let id = package.manifest.id.clone();
-            match LoadedMod::load(&engine, package) {
+            match LoadedMod::load(&engine, &linker, package, storage) {
                 Ok(loaded) => mods.push(loaded),
                 Err(error) => tracing::warn!("Mod {id} failed to load: {error}"),
             }
         }
-        let mut host = Self { mods };
+        let mut host = Self {
+            mods,
+            joined: false,
+        };
         host.notify(Lifecycle::Register);
         host
     }
@@ -411,6 +466,26 @@ impl ModHost {
             loaded.notify(event);
         }
     }
+
+    /// Mounts every mod's `/world` at `world`, then tells the mods.
+    pub fn join(&mut self, world: &WorldKey) {
+        for loaded in self.mods.iter_mut().filter(|m| !m.disabled) {
+            loaded.mount_world(Some(world));
+        }
+        self.joined = true;
+        self.notify(Lifecycle::Join);
+    }
+
+    /// Tells the mods, so they can save, then unmounts every `/world`.
+    pub fn disconnect(&mut self) {
+        if !std::mem::take(&mut self.joined) {
+            return;
+        }
+        self.notify(Lifecycle::Disconnect);
+        for loaded in self.mods.iter_mut().filter(|m| !m.disabled) {
+            loaded.mount_world(None);
+        }
+    }
 }
 
 impl Drop for ModHost {
@@ -426,6 +501,7 @@ mod tests {
     use super::*;
     use crate::discovery::ModSource;
     use crate::manifest::Manifest;
+    use crate::storage::DEFAULT_QUOTA_BYTES;
 
     const SET_VIEW: &str = r#"
         (f64.store (i32.const 0) (f64.const 10))
@@ -448,10 +524,14 @@ mod tests {
         input: Option<&'a str>,
         trap_in_lifecycle: Option<&'a str>,
         memory_pages: u32,
+        component: Option<String>,
     }
 
     impl Wasm<'_> {
         fn wat(&self) -> String {
+            if let Some(component) = &self.component {
+                return component.clone();
+            }
             let pages = self.memory_pages.max(1);
             let mut module = format!("(memory (export \"memory\") {pages})");
             let mut exports = String::new();
@@ -520,6 +600,18 @@ mod tests {
         }
     }
 
+    fn new_host(dir: &Path, packages: Vec<ModPackage>) -> ModHost {
+        host_with_quota(dir, packages, DEFAULT_QUOTA_BYTES)
+    }
+
+    fn host_with_quota(dir: &Path, packages: Vec<ModPackage>, quota_bytes: u64) -> ModHost {
+        let storage = ModStorage {
+            quota_bytes,
+            ..ModStorage::new(dir.join("mod-data"))
+        };
+        ModHost::new(packages, &storage)
+    }
+
     fn view() -> ModView {
         ModView {
             x: 1.0,
@@ -570,7 +662,10 @@ mod tests {
             view: Some(SET_VIEW),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![package(dir.path(), "cam", r#""build_view""#, &wasm)]);
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "cam", r#""build_view""#, &wasm)],
+        );
         assert!(host.wants(Hook::BuildView));
         let mut current = view();
         host.build_view(&mut current);
@@ -584,12 +679,10 @@ mod tests {
             input: Some(SWALLOW),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![package(
+        let mut host = new_host(
             dir.path(),
-            "hold",
-            r#""filter_input""#,
-            &wasm,
-        )]);
+            vec![package(dir.path(), "hold", r#""filter_input""#, &wasm)],
+        );
         let mut input = held_input();
         host.filter_input(&mut input);
         assert_eq!(input, ModInput::default());
@@ -606,10 +699,13 @@ mod tests {
             view: Some(SET_VIEW),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![
-            package(dir.path(), "a_bad", r#""build_view""#, &bad),
-            package(dir.path(), "b_good", r#""build_view""#, &good),
-        ]);
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                package(dir.path(), "a_bad", r#""build_view""#, &bad),
+                package(dir.path(), "b_good", r#""build_view""#, &good),
+            ],
+        );
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, overridden_view());
@@ -625,7 +721,10 @@ mod tests {
             view: Some(SPIN),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![package(dir.path(), "spin", r#""build_view""#, &wasm)]);
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "spin", r#""build_view""#, &wasm)],
+        );
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, view());
@@ -639,7 +738,10 @@ mod tests {
             view: Some(NAN_VIEW),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![package(dir.path(), "nan", r#""build_view""#, &wasm)]);
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "nan", r#""build_view""#, &wasm)],
+        );
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, view());
@@ -654,7 +756,10 @@ mod tests {
             input: Some(TRAP),
             ..Wasm::default()
         };
-        let mut host = ModHost::new(vec![package(dir.path(), "cam", r#""build_view""#, &wasm)]);
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "cam", r#""build_view""#, &wasm)],
+        );
         assert!(!host.wants(Hook::FilterInput));
         let mut input = held_input();
         host.filter_input(&mut input);
@@ -669,7 +774,10 @@ mod tests {
             view: Some(SET_VIEW),
             ..Wasm::default()
         };
-        let host = ModHost::new(vec![package(dir.path(), "cam", r#""filter_input""#, &wasm)]);
+        let host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "cam", r#""filter_input""#, &wasm)],
+        );
         assert!(host.mods.is_empty());
     }
 
@@ -681,7 +789,10 @@ mod tests {
             memory_pages: 2000,
             ..Wasm::default()
         };
-        let host = ModHost::new(vec![package(dir.path(), "big", r#""build_view""#, &wasm)]);
+        let host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "big", r#""build_view""#, &wasm)],
+        );
         assert!(host.mods.is_empty());
     }
 
@@ -693,25 +804,526 @@ mod tests {
             trap_in_lifecycle: Some(trap),
             ..Wasm::default()
         };
-        let host = ModHost::new(vec![package(
+        let host = new_host(
             dir.path(),
-            "reg",
-            r#""build_view""#,
-            &wasm("register"),
-        )]);
+            vec![package(
+                dir.path(),
+                "reg",
+                r#""build_view""#,
+                &wasm("register"),
+            )],
+        );
         assert!(host.mods[0].disabled);
 
-        let mut host = ModHost::new(vec![package(
+        let mut host = new_host(
             dir.path(),
-            "tick",
-            r#""build_view""#,
-            &wasm("tick-start"),
-        )]);
+            vec![package(
+                dir.path(),
+                "tick",
+                r#""build_view""#,
+                &wasm("tick-start"),
+            )],
+        );
         assert!(host.wants(Hook::BuildView));
         host.notify(Lifecycle::TickEnd);
         assert!(host.wants(Hook::BuildView));
         host.notify(Lifecycle::TickStart);
         assert!(!host.wants(Hook::BuildView));
+    }
+
+    const ENUM_CASES: &str = r#""access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device""#;
+    const FS_GUEST_FUNCS: &str = r#"
+        (global $d (mut i32) (i32.const 0))
+        (global $f (mut i32) (i32.const 0))
+        (global $last (mut i32) (i32.const 0))
+        (func $same (param $a i32) (param $b i32) (param $n i32) (result i32)
+            (local $i i32)
+            (block $done (loop $l
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $i)))
+                            (i32.load8_u (i32.add (local.get $b) (local.get $i))))
+                    (then (return (i32.const 0))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $l)))
+            (i32.const 1))
+        (func $dir (param $name i32) (param $len i32) (result i32)
+            (local $i i32) (local $n i32) (local $base i32) (local $e i32) (local $found i32)
+            (call $get_dirs (i32.const 0))
+            (local.set $base (i32.load (i32.const 0)))
+            (local.set $n (i32.load (i32.const 4)))
+            (local.set $found (i32.const -1))
+            (block $done (loop $l
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (local.set $e (i32.add (local.get $base) (i32.mul (local.get $i) (i32.const 12))))
+                (if (i32.eq (i32.load offset=8 (local.get $e)) (local.get $len))
+                    (then (if (call $same (i32.load offset=4 (local.get $e)) (local.get $name) (local.get $len))
+                        (then (local.set $found (i32.load (local.get $e)))))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $l)))
+            (local.get $found))
+        (func $open (param $dir i32) (param $p i32) (param $l i32) (param $oflags i32) (param $dflags i32) (result i32)
+            (call $open_at (local.get $dir) (i32.const 0) (local.get $p) (local.get $l)
+                (local.get $oflags) (local.get $dflags) (i32.const 16))
+            (if (result i32) (i32.load8_u (i32.const 16))
+                (then (i32.sub (i32.const -1) (i32.load8_u (i32.const 20))))
+                (else (i32.load (i32.const 20)))))
+        (func $put (param $fd i32) (param $p i32) (param $l i32) (param $off i64) (result i32)
+            (call $write (local.get $fd) (local.get $p) (local.get $l) (local.get $off) (i32.const 32))
+            (if (result i32) (i32.load8_u (i32.const 32))
+                (then (i32.sub (i32.const -1) (i32.load8_u (i32.const 40))))
+                (else (i32.wrap_i64 (i64.load (i32.const 40))))))
+        (func $get (param $fd i32) (param $l i32) (param $off i64) (result i32)
+            (call $read (local.get $fd) (i64.extend_i32_u (local.get $l)) (local.get $off) (i32.const 48))
+            (if (result i32) (i32.load8_u (i32.const 48))
+                (then (i32.sub (i32.const -1) (i32.load8_u (i32.const 52))))
+                (else (global.set $last (i32.load (i32.const 52))) (i32.load (i32.const 56)))))
+        (func $remove (param $dir i32) (param $p i32) (param $l i32) (result i32)
+            (call $unlink (local.get $dir) (local.get $p) (local.get $l) (i32.const 64))
+            (if (result i32) (i32.load8_u (i32.const 64))
+                (then (i32.sub (i32.const -1) (i32.load8_u (i32.const 65))))
+                (else (i32.const 0))))
+        (func $stream_put (param $fd i32) (param $p i32) (param $l i32) (param $off i64) (result i32)
+            (local $s i32)
+            (call $write_stream (local.get $fd) (local.get $off) (i32.const 72))
+            (if (i32.load8_u (i32.const 72))
+                (then (return (i32.sub (i32.const -1) (i32.load8_u (i32.const 76))))))
+            (local.set $s (i32.load (i32.const 76)))
+            (call $blocking_write (local.get $s) (local.get $p) (local.get $l) (i32.const 80))
+            (if (result i32) (i32.load8_u (i32.const 80)) (then (i32.const -100)) (else (i32.const 0))))
+        (func $expect (param $actual i32) (param $want i32)
+            (if (i32.ne (local.get $actual) (local.get $want)) (then unreachable)))
+        (func $fails (param $actual i32)
+            (if (i32.ge_s (local.get $actual) (i32.const 0)) (then unreachable)))
+"#;
+    const STRINGS: [&str; 19] = [
+        "/data",
+        "/world",
+        "/mod",
+        "note.txt",
+        "hello",
+        "a",
+        "b",
+        "s",
+        "../escape.txt",
+        "/etc/passwd",
+        "sub/../../escape.txt",
+        "mod.wasm",
+        "new.txt",
+        "w.txt",
+        "bye.txt",
+        "tick.txt",
+        "0",
+        "1",
+        "kept.txt",
+    ];
+    const CREATE_TRUNCATE: u32 = 9;
+    const READ_WRITE: u32 = 3;
+    const QUOTA_ERROR: i32 = -7;
+    const ZEROES: &str = "(i32.const 4096)";
+    const SMALL_QUOTA: u64 = 4096;
+
+    fn lit(text: &str) -> String {
+        let index = STRINGS.iter().position(|s| *s == text).unwrap();
+        format!(
+            "(i32.const {}) (i32.const {})",
+            1024 + 64 * index,
+            text.len()
+        )
+    }
+
+    fn dir_of(mount: &str) -> String {
+        format!("(call $dir {})", lit(mount))
+    }
+
+    fn open_in(mount: &str, path: &str, open_flags: u32, descriptor_flags: u32) -> String {
+        format!(
+            "(call $open {} {} (i32.const {open_flags}) (i32.const {descriptor_flags}))",
+            dir_of(mount),
+            lit(path)
+        )
+    }
+
+    fn save(mount: &str, file: &str, text: &str) -> String {
+        format!(
+            "(global.set $f {}) (call $expect (call $put (global.get $f) {} (i64.const 0)) (i32.const {}))",
+            open_in(mount, file, CREATE_TRUNCATE, READ_WRITE),
+            lit(text),
+            text.len()
+        )
+    }
+
+    fn expect_contents(mount: &str, file: &str, text: &str) -> String {
+        format!(
+            "(global.set $f {}) (call $expect (call $get (global.get $f) (i32.const 64) (i64.const 0)) (i32.const {}))
+             (call $expect (call $same (global.get $last) {}) (i32.const 1))",
+            open_in(mount, file, 0, 1),
+            text.len(),
+            lit(text)
+        )
+    }
+
+    fn put_zeroes(len: u32, offset: u32) -> String {
+        format!("(call $put (global.get $f) {ZEROES} (i32.const {len}) (i64.const {offset}))")
+    }
+
+    fn expect_opens(call: &str, opens: bool) -> String {
+        format!(
+            "(call $expect (i32.ge_s {call} (i32.const 0)) (i32.const {}))",
+            i32::from(opens)
+        )
+    }
+
+    fn fs_component(lifecycle: &[(&str, String)]) -> String {
+        let strings: String = STRINGS
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!(r#"(data (i32.const {}) "{s}")"#, 1024 + 64 * i))
+            .collect();
+        let body = |name: &str| {
+            lifecycle
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or("", |(_, body)| body.as_str())
+        };
+        let exports: String = Lifecycle::ALL
+            .iter()
+            .map(|event| {
+                format!(
+                    r#"(func (export "{0}") {1})"#,
+                    event.export(),
+                    body(event.export())
+                )
+            })
+            .collect();
+        let lifted: String = Lifecycle::ALL
+            .iter()
+            .map(|event| {
+                let name = event.export();
+                format!(r#"(func $l_{name} (canon lift (core func $g "{name}")))"#)
+            })
+            .collect();
+        let instance: String = Lifecycle::ALL
+            .iter()
+            .map(|event| format!(r#"(export "{0}" (func $l_{0}))"#, event.export()))
+            .collect();
+        format!(
+            r#"(component $c
+                (import "wasi:io/error@0.2.12" (instance $ioerr
+                    (export "error" (type (sub resource)))))
+                (alias export $ioerr "error" (type $error))
+                (import "wasi:io/streams@0.2.12" (instance $streams
+                    (alias outer 1 $error (type $err))
+                    (export "output-stream" (type $os (sub resource)))
+                    (type $se0 (variant (case "last-operation-failed" (own $err)) (case "closed")))
+                    (export "stream-error" (type $se (eq $se0)))
+                    (export "[method]output-stream.blocking-write-and-flush"
+                        (func (param "self" (borrow $os)) (param "contents" (list u8))
+                            (result (result (error $se)))))))
+                (alias export $streams "output-stream" (type $out))
+                (import "wasi:filesystem/types@0.2.12" (instance $types
+                    (alias outer 1 $out (type $out2))
+                    (type $ec0 (enum {ENUM_CASES}))
+                    (export "error-code" (type $ec (eq $ec0)))
+                    (export "descriptor" (type $d (sub resource)))
+                    (type $pf0 (flags "symlink-follow"))
+                    (export "path-flags" (type $pf (eq $pf0)))
+                    (type $of0 (flags "create" "directory" "exclusive" "truncate"))
+                    (export "open-flags" (type $of (eq $of0)))
+                    (type $df0 (flags "read" "write" "file-integrity-sync" "data-integrity-sync"
+                        "requested-write-sync" "mutate-directory"))
+                    (export "descriptor-flags" (type $df (eq $df0)))
+                    (export "[method]descriptor.write" (func (param "self" (borrow $d))
+                        (param "buffer" (list u8)) (param "offset" u64)
+                        (result (result u64 (error $ec)))))
+                    (export "[method]descriptor.read" (func (param "self" (borrow $d))
+                        (param "length" u64) (param "offset" u64)
+                        (result (result (tuple (list u8) bool) (error $ec)))))
+                    (export "[method]descriptor.open-at" (func (param "self" (borrow $d))
+                        (param "path-flags" $pf) (param "path" string) (param "open-flags" $of)
+                        (param "flags" $df) (result (result (own $d) (error $ec)))))
+                    (export "[method]descriptor.unlink-file-at" (func (param "self" (borrow $d))
+                        (param "path" string) (result (result (error $ec)))))
+                    (export "[method]descriptor.write-via-stream" (func (param "self" (borrow $d))
+                        (param "offset" u64) (result (result (own $out2) (error $ec)))))))
+                (alias export $types "descriptor" (type $desc))
+                (import "wasi:filesystem/preopens@0.2.12" (instance $pre
+                    (alias outer 1 $desc (type $desc2))
+                    (export "get-directories"
+                        (func (result (list (tuple (own $desc2) string)))))))
+                (core module $envm
+                    (memory (export "mem") 1)
+                    (global $heap (mut i32) (i32.const 16384))
+                    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                        (local $p i32)
+                        (local.set $p (global.get $heap))
+                        (global.set $heap (i32.add (local.get $p)
+                            (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+                        (local.get $p)))
+                (core instance $env (instantiate $envm))
+                (alias core export $env "mem" (core memory $mem))
+                (alias core export $env "realloc" (core func $realloc))
+                (core func $get_dirs (canon lower (func $pre "get-directories")
+                    (memory $mem) (realloc $realloc)))
+                (core func $open_at (canon lower (func $types "[method]descriptor.open-at")
+                    (memory $mem) (realloc $realloc)))
+                (core func $write (canon lower (func $types "[method]descriptor.write")
+                    (memory $mem) (realloc $realloc)))
+                (core func $read (canon lower (func $types "[method]descriptor.read")
+                    (memory $mem) (realloc $realloc)))
+                (core func $unlink (canon lower (func $types "[method]descriptor.unlink-file-at")
+                    (memory $mem) (realloc $realloc)))
+                (core func $write_stream (canon lower (func $types "[method]descriptor.write-via-stream")
+                    (memory $mem) (realloc $realloc)))
+                (core func $blocking_write (canon lower
+                    (func $streams "[method]output-stream.blocking-write-and-flush")
+                    (memory $mem) (realloc $realloc)))
+                (core instance $w
+                    (export "get-dirs" (func $get_dirs))
+                    (export "open-at" (func $open_at))
+                    (export "write" (func $write))
+                    (export "read" (func $read))
+                    (export "unlink" (func $unlink))
+                    (export "write-stream" (func $write_stream))
+                    (export "blocking-write" (func $blocking_write)))
+                (core module $main
+                    (import "env" "mem" (memory 1))
+                    (import "w" "get-dirs" (func $get_dirs (param i32)))
+                    (import "w" "open-at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+                    (import "w" "write" (func $write (param i32 i32 i32 i64 i32)))
+                    (import "w" "read" (func $read (param i32 i64 i64 i32)))
+                    (import "w" "unlink" (func $unlink (param i32 i32 i32 i32)))
+                    (import "w" "write-stream" (func $write_stream (param i32 i64 i32)))
+                    (import "w" "blocking-write" (func $blocking_write (param i32 i32 i32 i32)))
+                    {strings}
+                    {FS_GUEST_FUNCS}
+                    {exports})
+                (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
+                {lifted}
+                (instance $life {instance})
+                (export "pomme:mod/lifecycle@0.1.0" (instance $life)))"#
+        )
+    }
+
+    fn fs_package(dir: &Path, id: &str, lifecycle: &[(&str, String)]) -> ModPackage {
+        let wasm = Wasm {
+            component: Some(fs_component(lifecycle)),
+            ..Wasm::default()
+        };
+        package(dir, id, "", &wasm)
+    }
+
+    fn data_file(dir: &Path, id: &str, file: &str) -> std::path::PathBuf {
+        dir.join("mod-data").join(id).join(file)
+    }
+
+    fn fs_host(dir: &Path, id: &str, lifecycle: &[(&str, String)]) -> ModHost {
+        new_host(dir, vec![fs_package(dir, id, lifecycle)])
+    }
+
+    #[test]
+    fn data_persists_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(fs_host(
+            dir.path(),
+            "saver",
+            &[("register", save("/data", "note.txt", "hello"))],
+        ));
+        assert_eq!(
+            std::fs::read_to_string(data_file(dir.path(), "saver", "note.txt")).unwrap(),
+            "hello"
+        );
+        let reloaded = fs_host(
+            dir.path(),
+            "saver",
+            &[("register", expect_contents("/data", "note.txt", "hello"))],
+        );
+        assert_eq!(reloaded.mods.len(), 1);
+        assert!(!reloaded.mods[0].disabled);
+    }
+
+    #[test]
+    fn writes_past_the_quota_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = format!(
+            "(global.set $f {open_a}) (call $expect {first} (i32.const 2000))
+             (call $expect {second} (i32.const {QUOTA_ERROR}))
+             (call $expect (call $remove {data} {a}) (i32.const 0))
+             (global.set $f {open_b}) (call $expect {third} (i32.const 3000))",
+            open_a = open_in("/data", "a", CREATE_TRUNCATE, READ_WRITE),
+            open_b = open_in("/data", "b", CREATE_TRUNCATE, READ_WRITE),
+            first = put_zeroes(2000, 0),
+            second = put_zeroes(2000, 2000),
+            third = put_zeroes(3000, 0),
+            data = dir_of("/data"),
+            a = lit("a"),
+        );
+        let host = host_with_quota(
+            dir.path(),
+            vec![fs_package(dir.path(), "quota", &[("register", program)])],
+            SMALL_QUOTA,
+        );
+        assert!(!host.mods[0].disabled);
+        assert!(!data_file(dir.path(), "quota", "a").exists());
+        assert_eq!(
+            std::fs::metadata(data_file(dir.path(), "quota", "b"))
+                .unwrap()
+                .len(),
+            3000
+        );
+    }
+
+    #[test]
+    fn stream_writes_past_the_quota_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = format!(
+            "(global.set $f {open}) (call $expect (call $stream_put (global.get $f) {ZEROES} (i32.const 3000) (i64.const 0)) (i32.const 0))
+             (call $expect (call $stream_put (global.get $f) {ZEROES} (i32.const 3000) (i64.const 3000)) (i32.const -100))",
+            open = open_in("/data", "s", CREATE_TRUNCATE, READ_WRITE),
+        );
+        let host = host_with_quota(
+            dir.path(),
+            vec![fs_package(dir.path(), "stream", &[("register", program)])],
+            SMALL_QUOTA,
+        );
+        assert!(!host.mods[0].disabled);
+        assert_eq!(
+            std::fs::metadata(data_file(dir.path(), "stream", "s"))
+                .unwrap()
+                .len(),
+            3000
+        );
+    }
+
+    #[test]
+    fn paths_cannot_leave_the_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = [
+            open_in("/data", "../escape.txt", CREATE_TRUNCATE, READ_WRITE),
+            open_in("/data", "sub/../../escape.txt", CREATE_TRUNCATE, READ_WRITE),
+            open_in("/data", "/etc/passwd", 0, 1),
+        ]
+        .map(|call| expect_opens(&call, false))
+        .concat();
+        let host = fs_host(dir.path(), "escape", &[("register", program)]);
+        assert!(!host.mods[0].disabled);
+        assert!(!dir.path().join("mod-data/escape.txt").exists());
+        assert!(!data_file(dir.path(), "escape", "sub").exists());
+    }
+
+    #[test]
+    fn the_package_mount_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = [
+            expect_opens(&open_in("/mod", "mod.wasm", 0, 1), true),
+            expect_opens(&open_in("/mod", "mod.wasm", 0, READ_WRITE), false),
+            expect_opens(
+                &open_in("/mod", "new.txt", CREATE_TRUNCATE, READ_WRITE),
+                false,
+            ),
+            format!(
+                "(call $fails (call $remove {} {}))",
+                dir_of("/mod"),
+                lit("mod.wasm")
+            ),
+        ]
+        .concat();
+        let host = fs_host(dir.path(), "readonly", &[("register", program)]);
+        assert!(!host.mods[0].disabled);
+        assert!(dir.path().join("readonly/mod.wasm").exists());
+        assert!(!dir.path().join("readonly/new.txt").exists());
+    }
+
+    #[test]
+    fn the_world_mount_exists_only_while_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = format!(
+            "(global.set $f {open}) (if (i32.ge_s {world} (i32.const 0))
+                (then (drop (call $put (global.get $f) {one} (i64.const 0))))
+                (else (drop (call $put (global.get $f) {zero} (i64.const 0)))))",
+            open = open_in("/data", "tick.txt", CREATE_TRUNCATE, READ_WRITE),
+            world = dir_of("/world"),
+            one = lit("1"),
+            zero = lit("0"),
+        );
+        let mut host = fs_host(
+            dir.path(),
+            "worlds",
+            &[
+                (
+                    "register",
+                    format!("(call $expect {} (i32.const -1))", dir_of("/world")),
+                ),
+                ("tick-start", mark),
+                ("join", save("/world", "w.txt", "hello")),
+                ("disconnect", save("/world", "bye.txt", "hello")),
+            ],
+        );
+        let marker =
+            || std::fs::read_to_string(data_file(dir.path(), "worlds", "tick.txt")).unwrap();
+        host.notify(Lifecycle::TickStart);
+        assert_eq!(marker(), "0");
+
+        let world = WorldKey::server("Play.Example.com:25565");
+        host.join(&world);
+        host.notify(Lifecycle::TickStart);
+        assert_eq!(marker(), "1");
+        let world_dir = ModStorage::new(dir.path().join("mod-data")).world_dir("worlds", &world);
+        assert!(world_dir.join("w.txt").exists());
+
+        host.disconnect();
+        assert!(world_dir.join("bye.txt").exists());
+        host.notify(Lifecycle::TickStart);
+        assert_eq!(marker(), "0");
+        assert!(!host.mods[0].disabled);
+    }
+
+    #[test]
+    fn a_trap_leaves_the_data_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = fs_host(
+            dir.path(),
+            "trapper",
+            &[
+                ("register", save("/data", "kept.txt", "hello")),
+                ("tick-start", TRAP.to_owned()),
+            ],
+        );
+        host.notify(Lifecycle::TickStart);
+        assert!(host.mods[0].disabled);
+        drop(host);
+        let reloaded = fs_host(
+            dir.path(),
+            "trapper",
+            &[("register", expect_contents("/data", "kept.txt", "hello"))],
+        );
+        assert!(!reloaded.mods[0].disabled);
+    }
+
+    #[test]
+    fn host_calls_spend_the_fuel_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let spin = format!(
+            "(loop $spin (drop (call $remove {} {})) (br $spin))",
+            dir_of("/data"),
+            lit("a")
+        );
+        let host = fs_host(dir.path(), "spinner", &[("register", spin)]);
+        assert!(host.mods[0].disabled);
+    }
+
+    #[test]
+    fn sockets_are_not_linked() {
+        let engine = ModHost::engine().unwrap();
+        let mut linker = Linker::<ModState>::new(&engine);
+        wasi::add_to_linker(&mut linker).unwrap();
+        let wasm = wat::parse_str(
+            r#"(component (import "wasi:sockets/instance-network@0.2.12"
+                (instance (export "instance-network" (func)))))"#,
+        )
+        .unwrap();
+        let component = Component::new(&engine, wasm).unwrap();
+        let error = linker.instantiate_pre(&component).err().unwrap();
+        assert!(format!("{error:?}").contains("wasi:sockets"));
     }
 
     #[test]

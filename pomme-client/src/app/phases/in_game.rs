@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
-use pomme_mods::Hook;
+use pomme_mods::{Hook, Lifecycle};
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
@@ -3375,6 +3375,7 @@ fn run_ticks(
         gfx.renderer.tick_texture_animations();
     }
     for _ in 0..ticks {
+        core.mods.notify(Lifecycle::TickStart);
         game.tick_count = game.tick_count.wrapping_add(1);
         // `Minecraft.tick`: first, unless a singleplayer game is paused.
         if !(game.singleplayer && game.paused) {
@@ -3506,6 +3507,7 @@ fn run_ticks(
         {
             state.tick(&c.slots);
         }
+        core.mods.notify(Lifecycle::TickEnd);
         AppCore::send_client_tick_end(connection);
     }
     gfx.renderer.tick_lightmap(lightmap_info(

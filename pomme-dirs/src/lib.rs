@@ -17,6 +17,8 @@ use std::{fs, io};
 
 /// The folder in a profile that holds its mods.
 pub const MODS_DIR: &str = "mods";
+/// The folder in a profile where each mod keeps the files it writes.
+pub const MOD_DATA_DIR: &str = "mod-data";
 /// Made with every profile, so mods and packs have a home before anything
 /// reads them.
 const PROFILE_DIRS: [&str; 4] = [MODS_DIR, "resourcepacks", "shaderpacks", "config"];
