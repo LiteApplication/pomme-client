@@ -21,6 +21,8 @@ mod draw;
 #[cfg(feature = "host")]
 mod events;
 #[cfg(feature = "host")]
+mod frames;
+#[cfg(feature = "host")]
 mod gate;
 mod grants;
 #[cfg(feature = "host")]
@@ -93,6 +95,8 @@ pub use draw::{
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
+pub use frames::{FrameFilter, FrameOutcome};
+#[cfg(feature = "host")]
 pub use gate::ServerEndpoint;
 pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};
 #[cfg(feature = "host")]
@@ -109,8 +113,8 @@ pub use interaction::{
 };
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
 pub use manifest::{
-    Capability, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError, Priority,
-    ServerRequirement, VersionRange,
+    Capability, FRAMES_INSTANCE, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError,
+    Priority, ServerRequirement, VersionRange,
 };
 pub use order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
@@ -124,7 +128,7 @@ pub use payload::{
 pub use raw_input::{
     CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, KeyEvent, LookDelta,
     MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT, MODIFIER_SUPER, MouseButtonEvent, RawEvent,
-    ScrollEvent,
+    ScrollEvent, TouchEvent, TouchPhase,
 };
 #[cfg(feature = "host")]
 pub use registry::{BlockBinding, MenuBinding, layout_difference};

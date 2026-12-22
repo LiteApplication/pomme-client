@@ -16,12 +16,13 @@ use wasmtime::{Engine, Store, StoreContextMut, StoreLimitsBuilder};
 use crate::capabilities::ModCaps;
 use crate::chat::ChatControl;
 use crate::devices::{Playback, SharedDevices};
+use crate::frames::{Direction, FrameCall, FrameTarget, FrameVerdict};
 use crate::gate::ModGate;
 use crate::host::{
     Budgets, MEMORY_LIMIT_BYTES, ModState, SharedBudgets, interface, interface_export, typed_export,
 };
 use crate::imports::ModKeys;
-use crate::manifest::MAIN_INSTANCE;
+use crate::manifest::{FRAMES_INSTANCE, MAIN_INSTANCE};
 use crate::payload::ModPayloads;
 use crate::registry::ModBindings;
 use crate::screen_ui::ScreenControl;
@@ -59,6 +60,7 @@ pub(crate) enum Command {
     Message(Message),
     Settings,
     World(Option<PathBuf>),
+    Frame(FrameCall),
     Stop,
 }
 
@@ -300,6 +302,17 @@ impl WorkerSet {
         }
     }
 
+    /// Where the connection sends the frames the mod's hooks see.
+    pub(crate) fn frame_target(&self, mod_id: &str) -> Option<FrameTarget> {
+        self.running
+            .iter()
+            .find(|worker| worker.name == FRAMES_INSTANCE)
+            .map(|worker| FrameTarget {
+                mod_id: mod_id.to_owned(),
+                commands: worker.commands.clone(),
+            })
+    }
+
     pub(crate) fn failure(&self) -> Option<String> {
         self.failure
             .lock()
@@ -388,6 +401,26 @@ impl Job {
             .ok_or_else(|| wasmtime::format_err!("missing export worker-handler"))?;
         let on_message =
             typed_export::<(String, Vec<u8>), ()>(&instance, &mut store, &handler, "on-message")?;
+        let frames = (self.name == FRAMES_INSTANCE)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "frames")
+                    .ok_or_else(|| wasmtime::format_err!("missing export frames"))?;
+                Ok::<_, wasmtime::Error>([
+                    typed_export::<(Vec<u8>,), (FrameVerdict,)>(
+                        &instance,
+                        &mut store,
+                        &iface,
+                        "on-frame-in",
+                    )?,
+                    typed_export::<(Vec<u8>,), (FrameVerdict,)>(
+                        &instance,
+                        &mut store,
+                        &iface,
+                        "on-frame-out",
+                    )?,
+                ])
+            })
+            .transpose()?;
         loop {
             let command = match commands.try_recv() {
                 Ok(command) => command,
@@ -407,6 +440,24 @@ impl Job {
                     let state = store.data_mut();
                     state.mounts.world = world;
                     state.remount()?;
+                }
+                Command::Frame(call) => {
+                    let Some(funcs) = &frames else {
+                        continue;
+                    };
+                    let func = match call.direction {
+                        Direction::In => &funcs[0],
+                        Direction::Out => &funcs[1],
+                    };
+                    Budgets::current(&self.budgets).arm(&mut store)?;
+                    store.data_mut().reset_log_budget();
+                    let started = Instant::now();
+                    let (verdict,) = func.call(&mut store, (call.frame,))?;
+                    self.timings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record(CallKind::Hook(call.direction.hook()), started.elapsed());
+                    let _ = call.reply.send(verdict);
                 }
                 Command::Message(message) => {
                     Budgets::current(&self.budgets).arm(&mut store)?;

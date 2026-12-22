@@ -1,7 +1,7 @@
 use crossbeam_channel::Sender;
 #[cfg(test)]
 use pomme_mods::decode_channels;
-use pomme_mods::{REGISTER_CHANNEL, encode_channels};
+use pomme_mods::{FrameFilter, FrameOutcome, REGISTER_CHANNEL, encode_channels};
 use pomme_protocol::configuration::{ConfigPacket, ServerboundConfig};
 use pomme_protocol::lifecycle::LifecyclePacket;
 use pomme_protocol::login::{self, LoginPacket, ServerboundLogin};
@@ -94,6 +94,8 @@ pub struct ConnectArgs {
     /// The custom payload channels the mods listen on, announced to the
     /// server with `minecraft:register`.
     pub mod_channels: Vec<String>,
+    /// The mods that see the game-phase frames, if any.
+    pub frames: Option<FrameFilter>,
 }
 
 pub struct ConnectionHandle {
@@ -154,6 +156,7 @@ pub async fn connect_to_server(
         chat_options,
         skin_options,
         mod_channels,
+        frames,
     } = args;
 
     let (mut conn, wire) = match transport {
@@ -265,6 +268,7 @@ pub async fn connect_to_server(
             chat_options,
             skin_options,
             mod_channels,
+            frames,
             chat: ChatSender::new(profile_id, uuid, access_token, key_pair_tx),
             key_pair_rx,
         },
@@ -857,6 +861,7 @@ struct GameLoopArgs {
     chat_options: crate::ui::chat::ChatOptions,
     skin_options: crate::ui::menu::SkinOptions,
     mod_channels: Vec<String>,
+    frames: Option<FrameFilter>,
     chat: ChatSender,
     key_pair_rx: mpsc::UnboundedReceiver<Option<std::sync::Arc<ProfileKeyPair>>>,
 }
@@ -875,9 +880,11 @@ async fn game_loop(
         chat_options,
         skin_options,
         mod_channels,
+        frames,
         mut chat,
         mut key_pair_rx,
     } = args;
+    conn.writer.frames.clone_from(&frames);
     let Joined {
         mut configured,
         mut deferred_login,
@@ -924,9 +931,12 @@ async fn game_loop(
             write_game_frame(&mut conn.writer, translation, register.encode()).await?;
         }
     }
+    let mut replaced_frames = std::collections::VecDeque::new();
     loop {
-        let raw = if let Some(raw) = deferred_login.take() {
-            Ok(raw)
+        let (raw, from_server) = if let Some(raw) = replaced_frames.pop_front() {
+            (Ok(raw), false)
+        } else if let Some(raw) = deferred_login.take() {
+            (Ok(raw), true)
         } else {
             // TODO: reads and writes share this task, so a blocked write stops
             // the client reading. Harmless against a socket, but an integrated
@@ -947,11 +957,19 @@ async fn game_loop(
                     chat.tick();
                     continue;
                 }
-                raw = conn.reader.read() => raw,
+                raw = conn.reader.read() => (raw, true),
             }
         };
         let raw = raw?;
-        super::capture::record(Phase::Game, &raw);
+        if from_server {
+            super::capture::record(Phase::Game, &raw);
+            if let Some(filter) = &frames
+                && let FrameOutcome::Replace(rewritten) = filter.inbound(&raw)
+            {
+                replaced_frames.extend(rewritten.into_iter().map(Vec::into_boxed_slice));
+                continue;
+            }
+        }
         if let Some(flag) = translation.and_then(|t| t.server_data_secure_chat(&raw)) {
             super::lifecycle_wire::send_secure_chat(flag, event_tx);
         }
@@ -1083,7 +1101,7 @@ async fn write_outbound(
     if let Outbound::UseSwing(hand) = out {
         // Already the wire version's frame: the native one has no such packet.
         if let Some(frame) = translation.and_then(|t| t.use_swing_frame(hand)) {
-            writer.write(&frame).await?;
+            writer.write_game(&frame).await?;
         }
         return Ok(());
     }
@@ -1167,7 +1185,7 @@ async fn write_game_frame(
         _ => vec![frame],
     };
     for frame in frames {
-        writer.write(&frame).await?;
+        writer.write_game(&frame).await?;
     }
     Ok(())
 }
@@ -1375,6 +1393,7 @@ mod tests {
                 chat_options: crate::ui::chat::ChatOptions::default(),
                 skin_options: crate::ui::menu::SkinOptions::default(),
                 mod_channels: Vec::new(),
+                frames: None,
             },
             event_tx,
             packet_tx,
@@ -1458,6 +1477,7 @@ mod tests {
                     "copperworks:pipes".to_owned(),
                     "copperworks:ping".to_owned(),
                 ],
+                frames: None,
             },
             event_tx,
             packet_tx,

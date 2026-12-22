@@ -146,6 +146,7 @@ pub fn run(
             chat_options,
             skin_options,
             mod_channels: Vec::new(),
+            frames: None,
         },
     );
     let mut game = GameState::new(

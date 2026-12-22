@@ -571,6 +571,21 @@ interface raw-input {
         kind: gamepad-kind,
     }
 
+    enum touch-phase {
+        started,
+        moved,
+        ended,
+        cancelled,
+    }
+
+    /// One finger on a touch screen, in window pixels, as the mouse cursor is.
+    record touch-event {
+        id: u64,
+        phase: touch-phase,
+        x: f64,
+        y: f64,
+    }
+
     variant raw-event {
         key(key-event),
         text(string),
@@ -580,6 +595,7 @@ interface raw-input {
         scroll(scroll-event),
         gamepad(gamepad-event),
         focus(bool),
+        touch(touch-event),
     }
 
     /// `cancelled-by` is the id of the mod that already consumed the event;
@@ -724,6 +740,25 @@ interface chat-control {
     feedback: func(text: string);
 }
 
+interface frames {
+    /// What a mod makes of a packet frame: `pass` leaves it, `drop` removes
+    /// it and `replace` stands zero or more frames in its place.
+    variant frame-verdict {
+        pass,
+        drop,
+        replace(list<list<u8>>),
+    }
+
+    /// A game-phase packet as the server sent it, in the server's wire
+    /// version: the packet id as a varint, then its fields. Called on the
+    /// mod's `frames` instance, which runs on the connection's thread.
+    on-frame-in: func(frame: list<u8>) -> frame-verdict;
+
+    /// A game-phase packet as it goes to the server, in the server's wire
+    /// version.
+    on-frame-out: func(frame: list<u8>) -> frame-verdict;
+}
+
 interface sound {
     use cancel.{action-result};
 
@@ -777,6 +812,7 @@ world mod-world {
     export interaction;
     export chat;
     export sound;
+    export frames;
     export block-handler;
     export payload-handler;
     export worker-handler;
