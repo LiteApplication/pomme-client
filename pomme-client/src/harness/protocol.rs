@@ -105,6 +105,19 @@ pub enum Command {
     /// Shrinks or caps the chunk arenas, so a small render distance fills
     /// them.
     ChunkArenas(ChunkArenas),
+    /// Binds a mod block to states past the vanilla ones, as a server
+    /// binding would, and sets it at `at` on the client only.
+    ModBlock(ModBlock),
+}
+
+/// A mod block set on the client at `at`, with the given property values.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModBlock {
+    pub name: String,
+    pub at: [i32; 3],
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, String>,
 }
 
 /// Chunk arenas of `vertices` each, at most `max` of them.

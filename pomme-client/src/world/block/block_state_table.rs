@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use pomme_block::BlockState;
 
 use super::dynamic_blocks::DynamicStates;
+use super::render_assets::StateRender;
 use super::{
     BEDROCK_LIGHT, BLOCK_DATA, BLOCK_TABLES, BlockStateData, FIRST_STATES, Fluid, FluidKind,
     NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
@@ -44,6 +45,14 @@ impl BlockStateTable {
 
     pub(super) fn dynamic_entry(self, state: BlockState) -> Option<usize> {
         self.dynamic?.entry(state)
+    }
+
+    pub(super) fn dynamic_render(self, state: BlockState) -> Option<&'static StateRender> {
+        self.dynamic?.render(state)
+    }
+
+    pub(super) fn dynamic_sound_source(self, name: &str) -> Option<&'static str> {
+        self.dynamic?.sound_source(name)
     }
 
     #[cfg(test)]

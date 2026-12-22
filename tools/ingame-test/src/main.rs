@@ -41,6 +41,7 @@ const SCRIPT_DIR: &str = "tests/ingame";
 const SHADER_PACKS: &str = "fixtures/shaderpacks";
 /// Resource packs the scripts select, copied the same way.
 const RESOURCE_PACKS: &str = "fixtures/resourcepacks";
+const MODS: &str = "fixtures/mods";
 /// Singleplayer saves the scripts open, copied in for that script alone.
 const SAVES: &str = "fixtures/saves";
 const FIXTURE_DIR: &str = "pomme-client/src/net/wire-fixtures";
@@ -359,6 +360,21 @@ fn script_save(script: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// A script's `mods`: the names of the `fixtures/mods` folders it loads.
+fn script_mods(script: &Path) -> Result<Vec<String>, String> {
+    match script_table(script)?.remove("mods") {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(names)) => names
+            .into_iter()
+            .map(|name| match name {
+                toml::Value::String(name) => Ok(name),
+                _ => Err(format!("{}: mods must be strings", script.display())),
+            })
+            .collect(),
+        Some(_) => Err(format!("{}: mods must be an array", script.display())),
+    }
+}
+
 /// Whether `script` runs on `version`: its optional top-level `min_version`
 /// and `max_version` bound the versions it's valid on.
 fn script_runs_on(script: &Path, version: &ProtocolVersion) -> Result<bool, String> {
@@ -589,6 +605,14 @@ fn run_script(
         &Path::new(SCRIPT_DIR).join(RESOURCE_PACKS),
         &game_dir.join("resourcepacks"),
     )?;
+    let mods = game_dir.join("mods");
+    let _ = std::fs::remove_dir_all(&mods);
+    for name in script_mods(script)? {
+        copy_dir(
+            &Path::new(SCRIPT_DIR).join(MODS).join(&name),
+            &mods.join(&name),
+        )?;
+    }
     // Options a script saved would otherwise start the next one.
     let _ = std::fs::remove_file(game_dir.join("options.json"));
     let log_path = out.join("client.log");

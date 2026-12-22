@@ -24,6 +24,7 @@ use crate::app::input::{
     Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
 };
 use crate::app::level_load::ReadyInputs;
+use crate::app::mod_blocks::ModBlocks;
 use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
@@ -49,9 +50,10 @@ use crate::resources::ResourceManager;
 use crate::resources::managers::ReloadableResourceManager;
 use crate::resources::pack_resources::{FileResourcesSupplier, PackType};
 use crate::resources::packs::{
-    BuiltinRepositorySource, FolderRepositorySource, Pack, PackEnablementConfig, PackId,
-    PackLocationInfo, PackPosition, PackRepository, PhysicalPack, RegisteredRepositorySource,
-    ServerPackRequest, SymlinkPolicy, ThemeSpecification, download_server_pack, pack_url,
+    BuiltinRepositorySource, FolderRepositorySource, ModRepositorySource, Pack,
+    PackEnablementConfig, PackId, PackLocationInfo, PackPosition, PackRepository, PhysicalPack,
+    RegisteredRepositorySource, ServerPackRequest, SymlinkPolicy, ThemeSpecification,
+    download_server_pack, pack_url,
 };
 use crate::ui::common::HeadProfile;
 use crate::ui::menu::{
@@ -372,6 +374,18 @@ pub(crate) fn tick_moving_pistons(game: &mut GameState) {
     enqueue_edits(game, &remesh);
 }
 
+/// A block the client sets on its own, remeshed at once.
+#[cfg(feature = "test-harness")]
+pub(crate) fn set_block_and_remesh(
+    game: &mut GameState,
+    pos: crate::position::BlockPos,
+    state: pomme_block::BlockState,
+) {
+    let mut remesh = Vec::new();
+    set_client_block(game, &mut remesh, pos, state);
+    enqueue_edits(game, &remesh);
+}
+
 /// Marks edited sections for remeshing as recompiles, ungated by visibility.
 fn enqueue_edits(game: &mut GameState, sections: &[(crate::position::ChunkPos, i32)]) {
     for &(col, si) in sections {
@@ -620,6 +634,21 @@ impl GameState {
             self.set_distant_cache_key();
             self.respawn_light(self.light_engine.has_sky());
         }
+    }
+
+    /// Takes up blocks the mods added or rebound: the mesher reads the table
+    /// that holds them, so it starts over on it.
+    pub(crate) fn sync_dynamic_blocks(&mut self) {
+        if !self.block_registry.sync_dynamic_blocks() {
+            return;
+        }
+        self.mesh_dispatcher = self
+            .mesh_dispatcher
+            .recreate_for_version(self.block_registry.owned_render_view());
+        self.sync_distant_colors();
+        self.set_distant_cache_key();
+        self.reset_mesh_columns();
+        self.remesh_all_columns();
     }
 
     /// A fresh light engine for the chunk store's level, reading the current
@@ -1136,6 +1165,7 @@ pub struct AppCore {
     builtin_resources: BuiltinRepositorySource,
     folder_resources: FolderRepositorySource,
     registered_resources: RegisteredRepositorySource,
+    pub(crate) mod_resources: ModRepositorySource,
     resource_repository: PackRepository,
     resources: ReloadableResourceManager,
     // The active view can advance before GPU refresh fails. Cache eligibility
@@ -1152,6 +1182,7 @@ pub struct AppCore {
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
     pub(crate) mods: ModHost,
+    pub(crate) mod_blocks: ModBlocks,
     pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
     pub(crate) mod_watch: Option<PackageWatcher>,
@@ -1298,8 +1329,13 @@ impl AppCore {
         let builtin_resources = BuiltinRepositorySource::new(None);
         let folder_resources = FolderRepositorySource::new(Vec::new(), None, pack_type, None);
         let registered_resources = RegisteredRepositorySource::new(pack_type, None);
+        let mod_resources = ModRepositorySource::default();
+        let block_definitions = Rc::new(BlockDefinitions::new());
+        let mut mod_blocks = ModBlocks::default();
+        mod_blocks.sync(&mods, &block_definitions, &mod_resources);
         let resource_repository = PackRepository::new(vec![
             Box::new(builtin_resources.clone()),
+            Box::new(mod_resources.clone()),
             Box::new(folder_resources.clone()),
             Box::new(registered_resources.clone()),
         ]);
@@ -1337,6 +1373,7 @@ impl AppCore {
             builtin_resources,
             folder_resources,
             registered_resources,
+            mod_resources,
             active_resource_ids: resource_repository.enabled_ids().to_vec(),
             active_custom_resource_ids: Vec::new(),
             completed_custom_resource_ids: Vec::new(),
@@ -1347,8 +1384,9 @@ impl AppCore {
             server_resource_ids: HashMap::new(),
             resource_repository,
             resources,
-            block_definitions: Rc::new(BlockDefinitions::new()),
+            block_definitions,
             mods,
+            mod_blocks,
             mod_sprites: ModSprites::default(),
             mod_world: None,
             mod_watch: None,
@@ -1524,7 +1562,9 @@ impl AppCore {
             .resource_repository
             .enabled_packs()
             .filter(|pack| {
-                !pack.enablement_config().required || server_ids.values().any(|id| id == pack.id())
+                !pack.enablement_config().required
+                    || server_ids.values().any(|id| id == pack.id())
+                    || self.mod_resources.is_mod_pack(pack.id())
             })
             .map(|pack| pack.id().clone())
             .collect();

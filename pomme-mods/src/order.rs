@@ -458,6 +458,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::BlockSet;
     use crate::discovery::ModSource;
     use crate::manifest::Manifest;
 
@@ -466,6 +467,7 @@ mod tests {
         ModPackage {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(PathBuf::from(id)),
+            blocks: BlockSet::default(),
         }
     }
 
