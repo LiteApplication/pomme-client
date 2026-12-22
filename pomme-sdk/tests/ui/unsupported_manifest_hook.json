@@ -3,6 +3,6 @@
   "id": "demo",
   "version": "1.0.0",
   "wasm": "mod.wasm",
-  "hooks": ["draw_hud"],
+  "hooks": ["raw_input"],
   "keybinds": [{ "id": "toggle", "category": "demo" }]
 }

@@ -10,6 +10,9 @@ use wasmtime::component::{
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::discovery::{ModPackage, ModSource};
+use crate::draw::{
+    HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
+};
 use crate::events::ModEvent;
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Hook, KeybindDecl, Manifest};
@@ -243,9 +246,11 @@ pub(crate) struct ModState {
     pub(crate) keys: ModKeys,
     pub(crate) settings: ModSettings,
     pub(crate) log_lines_left: u32,
+    pub(crate) player: Option<PlayerView>,
 }
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
+type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
 
 struct LifecycleFuncs {
     register: RegisterFunc,
@@ -261,6 +266,8 @@ struct LoadedMod {
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
     events: Option<TypedFunc<(ModEvent,), ()>>,
+    hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
+    tooltip: Option<TooltipFunc>,
     disabled: Option<String>,
     timings: Timings,
     verification: Verification,
@@ -324,6 +331,7 @@ impl LoadedMod {
                 keys,
                 settings,
                 log_lines_left: 0,
+                player: None,
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -363,6 +371,20 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "on-event")
             })
             .transpose()?;
+        let hud = declared(Hook::Hud)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "hud")
+                    .ok_or_else(|| wasmtime::format_err!("missing export hud"))?;
+                typed_export(&instance, &mut store, &iface, "draw-hud")
+            })
+            .transpose()?;
+        let tooltip = declared(Hook::ItemTooltip)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "tooltip")
+                    .ok_or_else(|| wasmtime::format_err!("missing export tooltip"))?;
+                typed_export(&instance, &mut store, &iface, "item-tooltip")
+            })
+            .transpose()?;
         Ok(Self {
             package,
             storage: storage.clone(),
@@ -372,6 +394,8 @@ impl LoadedMod {
             view,
             input,
             events,
+            hud,
+            tooltip,
             disabled: None,
             timings: Timings::default(),
             verification,
@@ -471,6 +495,32 @@ impl LoadedMod {
         } else {
             self.disable(&"returned an invalid input frame");
         }
+    }
+
+    fn draw_hud(&mut self, frame: &HudFrame, out: &mut Vec<HudElement>) {
+        let Some(func) = self.hud else {
+            return;
+        };
+        let Some((mut elements,)) = self.call(CallKind::Hook(Hook::Hud), |store| {
+            func.call(store, (frame.clone(),))
+        }) else {
+            return;
+        };
+        limit_hud(&mut elements);
+        out.append(&mut elements);
+    }
+
+    fn item_tooltip(&mut self, stack: &ItemView, advanced: bool, out: &mut Vec<TooltipLine>) {
+        let Some(func) = self.tooltip else {
+            return;
+        };
+        let Some((mut lines,)) = self.call(CallKind::Hook(Hook::ItemTooltip), |store| {
+            func.call(store, (stack.clone(), advanced))
+        }) else {
+            return;
+        };
+        limit_tooltip(&mut lines);
+        out.append(&mut lines);
     }
 
     fn event(&mut self, event: &ModEvent) {
@@ -730,6 +780,41 @@ impl ModHost {
     /// frame an earlier mod cleared reaches the later mods cleared.
     pub fn filter_input(&mut self, input: &mut ModInput) {
         self.run_hook(Hook::FilterInput, |loaded| loaded.filter_input(input));
+    }
+
+    /// What every enabled `draw_hud` mod wants drawn this frame, in chain
+    /// order. A mod that fails contributes nothing; the others still draw.
+    pub fn draw_hud(&mut self, frame: &HudFrame) -> Vec<HudElement> {
+        let mut elements = Vec::new();
+        self.run_hook(Hook::Hud, |loaded| loaded.draw_hud(frame, &mut elements));
+        elements
+    }
+
+    /// The lines every enabled `item_tooltip` mod appends to `stack`'s
+    /// tooltip, in chain order.
+    pub fn item_tooltip(&mut self, stack: &ItemView, advanced: bool) -> Vec<TooltipLine> {
+        let mut lines = Vec::new();
+        self.run_hook(Hook::ItemTooltip, |loaded| {
+            loaded.item_tooltip(stack, advanced, &mut lines);
+        });
+        lines
+    }
+
+    /// Hands the mods that declare `local_player` a read-only copy of the
+    /// local player, or none outside a world. Call once per frame; a mod
+    /// reads it through its `player` import.
+    pub fn sync_player(&mut self, player: Option<&PlayerView>) {
+        for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::LocalPlayer)) {
+            loaded.store.data_mut().player = player.cloned();
+        }
+    }
+
+    /// `assets/<mod_id>/<path>` of the mod `mod_id`'s package, or none when
+    /// there is no such mod or file.
+    #[must_use]
+    pub fn read_asset(&self, mod_id: &str, path: &str) -> Option<Vec<u8>> {
+        let loaded = self.mods.iter().find(|loaded| loaded.id() == mod_id)?;
+        loaded.package.read_asset(&format!("{mod_id}/{path}")).ok()
     }
 
     /// Tells every enabled `events` mod in order, each on its own budget. The
@@ -2601,5 +2686,8 @@ mod tests {
             ["held", "just-pressed", "take-clicks"]
         );
         assert_eq!(functions("settings"), ["get"]);
+        assert_eq!(functions("player"), ["get"]);
+        assert_eq!(functions("hud"), ["draw-hud"]);
+        assert_eq!(functions("tooltip"), ["item-tooltip"]);
     }
 }

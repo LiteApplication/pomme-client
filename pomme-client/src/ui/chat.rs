@@ -2339,10 +2339,7 @@ fn wrapped_tooltip_lines_with_bindings(
     let spans = format_component_spans_with_bindings(component, common::WHITE, bindings);
     wrap_spans(&spans, max_width, width0)
         .into_iter()
-        .map(|spans| TooltipLine {
-            spans,
-            right_align: false,
-        })
+        .map(TooltipLine::from_spans)
         .collect()
 }
 
@@ -2363,18 +2360,12 @@ fn component_tooltip_lines_with_bindings(
 
 /// One tooltip line per `\n`-separated run, unwrapped.
 fn span_tooltip_lines(spans: Vec<TextSpan>) -> Vec<TooltipLine> {
-    let mut lines = vec![TooltipLine {
-        spans: Vec::new(),
-        right_align: false,
-    }];
+    let mut lines = vec![TooltipLine::from_spans(Vec::new())];
     for span in spans {
         let mut first = true;
         for part in span.text.split('\n') {
             if !first {
-                lines.push(TooltipLine {
-                    spans: Vec::new(),
-                    right_align: false,
-                });
+                lines.push(TooltipLine::from_spans(Vec::new()));
             }
             first = false;
             if !part.is_empty() {

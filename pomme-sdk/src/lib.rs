@@ -14,10 +14,13 @@ pub mod bindings {
 }
 
 pub mod events;
+pub mod hud;
+pub mod tooltip;
 
 pub use bindings::exports::pomme::mods::input::InputFrame;
 pub use bindings::exports::pomme::mods::view::RenderView;
 pub use bindings::pomme::mods::log::Level;
+pub use bindings::pomme::mods::player::{Effect, LocalPlayer};
 use bindings::pomme::mods::settings::SettingValue;
 use bindings::pomme::mods::{keybinds, log as host_log, settings};
 pub use pomme_sdk_macros::{hook, lifecycle, mod_main};
@@ -44,6 +47,12 @@ pub mod hooks {
     pub trait DeclaresFilterInput {}
 
     pub trait DeclaresEvents {}
+
+    pub trait DeclaresDrawHud {}
+
+    pub trait DeclaresLocalPlayer {}
+
+    pub trait DeclaresItemTooltip {}
 
     /// What a mod without a `#[hook]` handler does: nothing. A handler's own
     /// inherent items take precedence.
@@ -273,6 +282,16 @@ impl Identifier {
 impl fmt::Display for Identifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.namespace, self.path)
+    }
+}
+
+impl LocalPlayer {
+    /// The local player as of the start of the frame, or none outside a world.
+    /// Needs the `local_player` hook in the manifest; without it there is
+    /// never a player.
+    #[must_use]
+    pub fn get() -> Option<Self> {
+        bindings::pomme::mods::player::get()
     }
 }
 

@@ -20,6 +20,7 @@ use crate::app::input::{
     Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
 };
 use crate::app::level_load::ReadyInputs;
+use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
 use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_host};
@@ -1130,6 +1131,7 @@ pub struct AppCore {
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
     pub(crate) mods: ModHost,
+    pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
@@ -1321,6 +1323,7 @@ impl AppCore {
             resources,
             block_definitions: Rc::new(BlockDefinitions::new()),
             mods,
+            mod_sprites: ModSprites::default(),
             mod_world: None,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
@@ -1409,6 +1412,17 @@ impl AppCore {
 
     pub(crate) fn resources(&self) -> &dyn crate::resources::ResourceManager {
         &self.resources
+    }
+
+    /// What drawing a mod's content needs, borrowed together.
+    pub(crate) fn mod_draw(
+        &mut self,
+    ) -> (
+        &mut ModHost,
+        &mut ModSprites,
+        &dyn crate::resources::ResourceManager,
+    ) {
+        (&mut self.mods, &mut self.mod_sprites, &self.resources)
     }
 
     pub(crate) fn update_menu_music(&mut self, dt: f32) {

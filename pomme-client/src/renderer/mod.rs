@@ -2106,6 +2106,16 @@ impl Renderer {
         self.menu_pipeline.reload_sprite_atlas(resources, device);
     }
 
+    /// Adds the images mods draw to the menu sprite atlas.
+    pub(crate) fn add_mod_sprites(
+        &mut self,
+        resources: &dyn ResourceManager,
+        sprites: Vec<(u32, image::RgbaImage)>,
+    ) {
+        self.menu_pipeline
+            .add_mod_sprites(resources, &self.ctx.device, sprites);
+    }
+
     /// Vanilla `FontManager.updateOptions`: only the font sets change.
     pub fn reload_fonts(&mut self, font_sources: FontSources<'_>) {
         self.font_options = font_sources.options;
