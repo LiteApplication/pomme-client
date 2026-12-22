@@ -4308,15 +4308,18 @@ pub fn update_game(
             mod_hud::splice_hud(&mut elements, &layout, attached);
         }
         if core.input.touch().seen() && game.world_has_pointer() {
-            let layout = input::touch::TouchLayout {
-                width: sw,
-                height: sh,
-                gs,
-            };
+            let layout = core.input.touch_layout(sw, sh, gs);
+            let labels: Vec<_> = core
+                .input
+                .touch_mod_actions()
+                .into_iter()
+                .map(|def| def.display.fallback.to_string())
+                .collect();
             crate::ui::touch_controls::build_touch_controls(
                 &mut elements,
                 &layout,
                 core.input.touch(),
+                &labels,
             );
         }
     }

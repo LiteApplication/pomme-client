@@ -59,6 +59,15 @@ pub use reload::{ReloadError, ReloadJob, ReloadReport, StagedReload};
 use crate::manifest::MAIN_INSTANCE;
 
 const PACKAGE: &str = "pomme:mods";
+/// iOS forbids the executable memory a JIT needs, so mods run on Pulley, the
+/// interpreter that wasmtime compiles for a portable target. The `interpreter`
+/// feature does the same anywhere, for measuring it.
+pub const RUNS_INTERPRETED: bool = cfg!(any(feature = "interpreter", target_os = "ios"));
+const PULLEY_TARGET: &str = if cfg!(target_pointer_width = "64") {
+    "pulley64"
+} else {
+    "pulley32"
+};
 const FUEL_PER_CALL: u64 = 5_000_000;
 const WALL_CLOCK_BUDGET: Duration = Duration::from_millis(500);
 const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -1505,6 +1514,9 @@ impl ModHost {
             .consume_fuel(true)
             .epoch_interruption(true)
             .wasm_component_model(true);
+        if RUNS_INTERPRETED {
+            config.target(PULLEY_TARGET)?;
+        }
         let engine = Engine::new(&config)?;
         let weak = engine.weak();
         std::thread::Builder::new()
