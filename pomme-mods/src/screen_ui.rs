@@ -57,6 +57,11 @@ pub struct Rect {
 pub struct ContainerLayout {
     pub menu: String,
     pub title: String,
+    /// Where the title is drawn, relative to the panel in GUI units.
+    #[component(name = "title-x")]
+    pub title_x: i32,
+    #[component(name = "title-y")]
+    pub title_y: i32,
     pub slots: Vec<SlotPlace>,
     pub inventory: Rect,
 }

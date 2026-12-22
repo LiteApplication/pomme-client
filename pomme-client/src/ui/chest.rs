@@ -10,9 +10,10 @@ use pomme_item::ItemStack;
 
 use super::common::SLOT_STRIDE;
 use super::container::{
-    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, centred_title_x, gesture_result,
-    push_backdrop, push_clipped_sprite, push_cursor_stack, push_panel,
+    ContainerInput, ContainerResult, DragState, Panel, SlotCtx, gesture_result, push_backdrop,
+    push_clipped_sprite, push_cursor_stack, push_panel,
 };
+use super::container_geometry::{DEFAULT_TITLE, TitlePlace};
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -56,7 +57,7 @@ pub fn build_chest(
         176.0,
         BOTTOM_TEX_H,
     );
-    panel.label(elements, 8.0, 6.0, title);
+    panel.label(elements, DEFAULT_TITLE.0, DEFAULT_TITLE.1, title);
     panel.inventory_label(elements, rows_h + 20.0);
 
     build_contents(
@@ -130,12 +131,12 @@ pub fn build_grid_screen(
     };
     let panel = push_panel(elements, screen_w, screen_h, gs, height, sprite);
     // `DispenserScreen` centres its title; the others keep the default.
-    let title_x = if matches!(kind, ContainerKind::Dispenser) {
-        centred_title_x(title, text_width_fn)
+    let (title_x, title_y) = if matches!(kind, ContainerKind::Dispenser) {
+        TitlePlace::Centred.position(title, text_width_fn)
     } else {
-        8.0
+        DEFAULT_TITLE
     };
-    panel.label(elements, title_x, 6.0, title);
+    panel.label(elements, title_x, title_y, title);
     panel.inventory_label(elements, height - 94.0);
 
     build_contents(

@@ -387,6 +387,9 @@ interface screens {
     record container-layout {
         menu: string,
         title: string,
+        /// Where the title is drawn, relative to the panel.
+        title-x: s32,
+        title-y: s32,
         slots: list<slot-place>,
         inventory: rect,
     }

@@ -2,7 +2,8 @@
 //! GUI units relative to the panel: the numbers of vanilla's `*Menu` slot
 //! constructors and `*Screen` image sizes, for the widgets mods add on top.
 
-use super::common::SLOT_STRIDE;
+use super::common::{FONT_SIZE, SLOT_STRIDE};
+use super::container::centred_title_x;
 use crate::player::menu_click::ContainerKind;
 
 const PANEL_WIDTH: i32 = 176;
@@ -19,6 +20,15 @@ const INVENTORY_COLUMNS: i32 = 9;
 const INVENTORY_ROWS: i32 = 3;
 const HOTBAR_OFFSET: i32 = 58;
 const SLOT_SIZE: i32 = 16;
+
+pub const DEFAULT_TITLE: (f32, f32) = (8.0, 6.0);
+pub const CRAFTING_TABLE_TITLE: (f32, f32) = (29.0, 6.0);
+pub const ANVIL_TITLE: (f32, f32) = (60.0, 6.0);
+pub const SMITHING_TITLE: (f32, f32) = (44.0, 15.0);
+/// `titleLabelY`, a unit above the other screens'.
+pub const STONECUTTER_TITLE: (f32, f32) = (8.0, 5.0);
+pub const CENTRED_TITLE_Y: f32 = 6.0;
+const MERCHANT_TITLE_CENTRE: f32 = 49.0 + (MERCHANT_WIDTH / 2) as f32;
 
 const FURNACE_SLOTS: [(i32, i32); 3] = [(56, 17), (56, 53), (116, 35)];
 const BREWING_SLOTS: [(i32, i32); 5] = [(56, 51), (79, 58), (102, 51), (79, 17), (17, 17)];
@@ -45,10 +55,33 @@ pub struct PlacedSlot {
     pub inventory: bool,
 }
 
+/// Where a screen puts its title, relative to the panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TitlePlace {
+    At(f32, f32),
+    Centred,
+    Merchant,
+}
+
+impl TitlePlace {
+    /// The top-left corner of `title`, in GUI units.
+    pub fn position(self, title: &str, text_width: &dyn Fn(&str, f32) -> f32) -> (f32, f32) {
+        match self {
+            Self::At(x, y) => (x, y),
+            Self::Centred => (centred_title_x(title, text_width), CENTRED_TITLE_Y),
+            Self::Merchant => (
+                MERCHANT_TITLE_CENTRE - (text_width(title, FONT_SIZE).floor() / 2.0).floor(),
+                CENTRED_TITLE_Y,
+            ),
+        }
+    }
+}
+
 /// A panel's size, its slots and the rectangle the player's inventory fills.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContainerGeometry {
     pub size: [i32; 2],
+    pub title: TitlePlace,
     pub slots: Vec<PlacedSlot>,
     pub inventory: [i32; 4],
 }
@@ -114,6 +147,24 @@ fn inventory(first: u16, origin: (i32, i32)) -> (Vec<PlacedSlot>, [i32; 4]) {
 /// The geometry of `kind`'s screen; none for the player's own inventory and
 /// for a mod's container, whose layout the mod gave.
 pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
+    let title = match kind {
+        ContainerKind::Player | ContainerKind::Mod(_) => return None,
+        ContainerKind::CraftingTable => {
+            TitlePlace::At(CRAFTING_TABLE_TITLE.0, CRAFTING_TABLE_TITLE.1)
+        }
+        ContainerKind::Anvil => TitlePlace::At(ANVIL_TITLE.0, ANVIL_TITLE.1),
+        ContainerKind::Smithing(_) => TitlePlace::At(SMITHING_TITLE.0, SMITHING_TITLE.1),
+        ContainerKind::Stonecutter(_) => TitlePlace::At(STONECUTTER_TITLE.0, STONECUTTER_TITLE.1),
+        ContainerKind::Furnace
+        | ContainerKind::Dispenser
+        | ContainerKind::BrewingStand(_)
+        | ContainerKind::Crafter { .. } => TitlePlace::Centred,
+        ContainerKind::Merchant => TitlePlace::Merchant,
+        ContainerKind::Chest { .. }
+        | ContainerKind::ShulkerBox
+        | ContainerKind::Enchantment
+        | ContainerKind::Hopper => TitlePlace::At(DEFAULT_TITLE.0, DEFAULT_TITLE.1),
+    };
     let (width, height, contents, inventory_origin) = match kind {
         ContainerKind::Player | ContainerKind::Mod(_) => return None,
         ContainerKind::CraftingTable => {
@@ -211,6 +262,7 @@ pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
     }
     Some(ContainerGeometry {
         size: [width, height],
+        title,
         slots,
         inventory: area,
     })
@@ -318,5 +370,18 @@ mod tests {
             let expected: Vec<u16> = (0..kind.slot_count() as u16).collect();
             assert_eq!(indices, expected, "{} slots", kind.slot_count());
         }
+    }
+
+    #[test]
+    fn each_kind_places_its_title_where_its_screen_draws_it() {
+        let width = |text: &str, _: f32| text.len() as f32;
+        let place = |kind| geometry(kind).unwrap().title.position("Title", &width);
+        assert_eq!(place(ContainerKind::Chest { rows: 3 }), (8.0, 6.0));
+        assert_eq!(place(ContainerKind::Anvil), (60.0, 6.0));
+        assert_eq!(place(ContainerKind::Smithing(None)), (44.0, 15.0));
+        assert_eq!(place(ContainerKind::Stonecutter(None)), (8.0, 5.0));
+        assert_eq!(place(ContainerKind::CraftingTable), (29.0, 6.0));
+        assert_eq!(place(ContainerKind::Furnace), (85.0, 6.0));
+        assert_eq!(place(ContainerKind::Merchant), (187.0 - 2.0, 6.0));
     }
 }

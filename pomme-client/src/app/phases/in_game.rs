@@ -4946,6 +4946,7 @@ pub fn update_game(
                         menu,
                         &container.title,
                         &geometry,
+                        &|text, size| gfx.renderer.menu_text_width(text, size),
                     )),
                 };
                 Some(mod_screens::widgets(core, &mut gfx.renderer, &spec))
@@ -5378,7 +5379,7 @@ pub fn update_game(
         };
 
         if let Some(widgets) = vanilla_widgets {
-            elements.extend(widgets.elements);
+            crate::ui::container::extend_under_cursor_stack(&mut elements, widgets.elements);
         }
 
         if let Some((spec, _)) = recipe_context.as_ref()
