@@ -852,7 +852,7 @@ impl MainMenu {
         key_bindings: &mut KeyBindings,
     ) -> MainMenuResult {
         let capturing = input.binding_capture || self.action_binding.is_some();
-        if let Some(action) = self.action_binding
+        if let Some(target) = self.action_binding.clone()
             && let Some(&pressed) = input.binding_presses.first()
         {
             // KeyBindsScreen.keyPressed: Escape unbinds.
@@ -861,7 +861,7 @@ impl MainMenu {
             } else {
                 vec![pressed]
             };
-            key_bindings.set(action, inputs);
+            target.set(key_bindings, inputs);
             self.end_binding_capture();
             self.save_settings(key_bindings);
         }
@@ -890,21 +890,9 @@ impl MainMenu {
         self.focus_advance(input);
         let ctx = &mut self.make_focus_ctx(input);
 
-        let mut entries: Vec<_> = key_bindings
-            .iter()
-            .filter(|binding| binding.action.listed())
-            .map(|binding| {
-                let action = binding.action;
-                (
-                    action,
-                    binding.inputs.first().copied(),
-                    key_bindings.is_default(action),
-                )
-            })
-            .collect();
-        entries.sort_by(|(left, ..), (right, ..)| left.compare_ui(*right));
+        let entries = key_bindings.rows();
         let categories: Vec<_> = entries
-            .chunk_by(|(left, ..), (right, ..)| left.category() == right.category())
+            .chunk_by(|left, right| left.category == right.category)
             .collect();
 
         let chrome = push_screen_chrome(&mut elements, sw, sh, gs, "Key Binds");
@@ -955,18 +943,18 @@ impl MainMenu {
             elements.push(MenuElement::Text {
                 x: cx,
                 y: y + text_dy - gs,
-                text: category[0].0.category().display_name().into_owned(),
+                text: category[0].category.display_name().into_owned(),
                 scale: fs,
                 color: WHITE,
                 centered: true,
             });
             y += btn_h;
 
-            for &(action, bound, is_default) in category {
+            for row in category {
                 elements.push(MenuElement::Text {
                     x: label_x,
                     y: y + text_dy,
-                    text: action.display_name().into_owned(),
+                    text: row.display.clone().into_owned(),
                     scale: fs,
                     color: WHITE,
                     centered: false,
@@ -974,30 +962,23 @@ impl MainMenu {
 
                 // KeyEntry.refreshEntry: a bound key collides with every other
                 // mapping on it, unless both are at their defaults.
-                let collisions: Vec<_> = bound
-                    .map(|bound| {
-                        Action::ALL
-                            .iter()
-                            .filter_map(|other| entries.iter().find(|(a, ..)| a == other))
-                            .filter(|&&(other, other_bound, other_default)| {
-                                other != action
-                                    && other_bound == Some(bound)
-                                    && !(other_default && is_default)
-                            })
-                            .map(|&(other, ..)| other.display_name())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let collisions: Vec<_> = row
+                    .collisions(&entries)
+                    .into_iter()
+                    .map(|other| other.display.clone())
+                    .collect();
 
                 // TODO: Display and edit more than the first input per action.
-                let name = bound.map_or_else(|| NOT_BOUND.resolve(), |input| input.display_name());
+                let name = row
+                    .bound
+                    .map_or_else(|| NOT_BOUND.resolve(), |input| input.display_name());
                 let yellow = common::rgb(0xffff55);
                 let mut spans = vec![TextSpan::new(name.into_owned(), WHITE)];
                 if !collisions.is_empty() {
                     spans.insert(0, TextSpan::new("[ ".into(), yellow));
                     spans.push(TextSpan::new(" ]".into(), yellow));
                 }
-                if self.action_binding == Some(action) {
+                if self.action_binding.as_ref() == Some(&row.target) {
                     for span in &mut spans {
                         span.color = WHITE;
                         span.underline = true;
@@ -1038,7 +1019,7 @@ impl MainMenu {
                     true,
                     Some(&label_scroll),
                 ) {
-                    self.action_binding = Some(action);
+                    self.action_binding = Some(row.target.clone());
                     any_clicked = true;
                 }
 
@@ -1054,9 +1035,9 @@ impl MainMenu {
                     btn_h,
                     gs,
                     "Reset",
-                    !is_default,
+                    !row.is_default,
                 ) {
-                    key_bindings.reset(action);
+                    row.target.reset(key_bindings);
                     self.save_settings(key_bindings);
                     any_clicked = true;
                 }
@@ -2466,6 +2447,8 @@ fn next_shader_pack(dir: &std::path::Path, current: Option<&str>) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::input::action::DynamicActionDef;
+    use crate::app::input::{Action, KeybindTarget};
     use crate::ui::text_edit::KeyMods;
 
     #[test]
@@ -2633,7 +2616,7 @@ mod tests {
         let mut key_bindings = KeyBindings::default();
         let mut menu = test_menu("pomme-keybind-capture-test", &mut key_bindings);
         menu.set_screen(Screen::OptionsKeybinds, &key_bindings);
-        menu.action_binding = Some(Action::Jump);
+        menu.action_binding = Some(Action::Jump.into());
         menu.build_options_keybinds(
             800.0,
             600.0,
@@ -2667,12 +2650,59 @@ mod tests {
             .inputs
     }
 
+    fn keybind_texts(
+        menu: &mut MainMenu,
+        key_bindings: &mut KeyBindings,
+        input: &MenuInput,
+    ) -> Vec<String> {
+        menu.build_options_keybinds(800.0, 600.0, input, &|_, _| 0.0, key_bindings)
+            .elements
+            .into_iter()
+            .filter_map(|element| match element {
+                MenuElement::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_mod_action_is_listed_and_rebound_through_its_row() {
+        let mut key_bindings = KeyBindings::default();
+        let mut menu = test_menu("pomme-keybind-mod-row-test", &mut key_bindings);
+        menu.set_screen(Screen::OptionsKeybinds, &key_bindings);
+        let wave = key_bindings
+            .register(DynamicActionDef::for_test(
+                "mymod:wave",
+                vec![InputKey::Keyboard(winit::keyboard::KeyCode::KeyG)],
+            ))
+            .unwrap();
+        let texts = keybind_texts(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(texts.iter().any(|text| text == "Mod Action"));
+
+        menu.action_binding = Some(KeybindTarget::Dynamic(wave.id().clone()));
+        keybind_texts(
+            &mut menu,
+            &mut key_bindings,
+            &MenuInput {
+                binding_capture: true,
+                binding_presses: vec![InputKey::Keyboard(winit::keyboard::KeyCode::KeyH)],
+                ..MenuInput::default()
+            },
+        );
+        assert!(menu.action_binding.is_none());
+        assert!(key_bindings.dynamic_matches(
+            wave.id(),
+            &InputKey::Keyboard(winit::keyboard::KeyCode::KeyH)
+        ));
+        assert!(!key_bindings.is_default_dynamic(wave.id()));
+    }
+
     #[test]
     fn escape_capture_unbinds_instead_of_navigating_back() {
         let mut key_bindings = KeyBindings::default();
         let mut menu = test_menu("pomme-keybind-unbind-test", &mut key_bindings);
         menu.set_screen(Screen::OptionsKeybinds, &key_bindings);
-        menu.action_binding = Some(Action::Jump);
+        menu.action_binding = Some(Action::Jump.into());
         menu.build_options_keybinds(
             800.0,
             600.0,

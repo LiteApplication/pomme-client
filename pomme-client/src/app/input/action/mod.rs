@@ -10,8 +10,10 @@ use super::InputKey::Keyboard;
 use super::{ActionId, DisplayText, InputKey, StringId};
 
 mod catalog;
+mod registry;
 
 pub use catalog::{Action, ActionCategory};
+pub use registry::{ActionRegistry, DynamicActionDef, DynamicActionHandle, RegisterError};
 
 /// Display metadata and explicit UI ordering for an action category.
 #[derive(Clone, Debug)]

@@ -53,6 +53,10 @@ use pomme_protocol::version::{NATIVE, VERSIONS};
 pub use winit::platform::android::activity::AndroidApp;
 
 use crate::app::App;
+pub use crate::app::input::{
+    DynamicActionDef, DynamicActionHandle, InputState, KeyBindings, KeybindTarget, ModActionId,
+    RegisterError,
+};
 pub use crate::args::{LAUNCH_FILE, LaunchArgs};
 pub use crate::logging::install_panic_hook;
 use crate::user::UserData;
