@@ -1,4 +1,4 @@
-package pomme:mod@0.1.0;
+package pomme:mods@0.1.0;
 
 interface lifecycle {
     register: func();

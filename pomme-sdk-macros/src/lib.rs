@@ -1,0 +1,257 @@
+//! The macros behind `pomme-sdk`; use them through that crate.
+
+use std::fs;
+use std::path::PathBuf;
+
+use pomme_mods::{Hook, Manifest};
+use proc_macro::{Span, TokenStream};
+use proc_macro2::{Ident, TokenStream as TokenStream2};
+use quote::{format_ident, quote};
+use syn::{ItemFn, LitStr, parse_macro_input};
+
+const SUPPORTED_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
+const LIFECYCLE: [&str; 8] = [
+    "register",
+    "unload",
+    "tick_start",
+    "tick_end",
+    "join",
+    "disconnect",
+    "resources_reloaded",
+    "config_changed",
+];
+
+fn pascal_case(snake: &str) -> String {
+    snake
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn hook_trait(hook: Hook) -> Ident {
+    format_ident!("{}", pascal_case(hook.name()))
+}
+
+fn declares_trait(hook: Hook) -> Ident {
+    format_ident!("Declares{}", pascal_case(hook.name()))
+}
+
+fn lifecycle_hidden(event: &str) -> Ident {
+    format_ident!("__pomme_{event}")
+}
+
+fn manifest_path(literal: &LitStr) -> syn::Result<PathBuf> {
+    let relative = PathBuf::from(literal.value());
+    let from_crate = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(|dir| PathBuf::from(dir).join(&relative))
+        .filter(|path| path.is_file());
+    let from_source = PathBuf::from(Span::call_site().file())
+        .parent()
+        .map(|dir| dir.join(&relative))
+        .filter(|path| path.is_file());
+    from_crate
+        .or(from_source)
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or_else(|| {
+            syn::Error::new(
+                literal.span(),
+                format!("{:?} was not found next to Cargo.toml", literal.value()),
+            )
+        })
+}
+
+fn const_name(prefix: &str, id: &str) -> Ident {
+    let upper: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format_ident!("{prefix}{upper}")
+}
+
+/// Reads the mod's manifest at compile time and wires the mod to the host.
+///
+/// Generates `PommeMod`, the `ids` module with one constant per manifest id,
+/// and the component exports. Place it once, at the crate root.
+#[proc_macro]
+pub fn mod_main(input: TokenStream) -> TokenStream {
+    let literal = parse_macro_input!(input as LitStr);
+    expand_mod_main(&literal)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
+    let path = manifest_path(literal)?;
+    let json = fs::read_to_string(&path)
+        .map_err(|e| syn::Error::new(literal.span(), format!("cannot read the manifest: {e}")))?;
+    let manifest = Manifest::parse(&json).map_err(|e| syn::Error::new(literal.span(), e))?;
+    if let Some(hook) = manifest.hooks.iter().find(|h| !SUPPORTED_HOOKS.contains(h)) {
+        return Err(syn::Error::new(
+            literal.span(),
+            format!(
+                "hook {:?} is not supported by this SDK version",
+                hook.name()
+            ),
+        ));
+    }
+    let path = path.to_string_lossy().into_owned();
+    let mod_id = &manifest.id;
+    let keys = manifest.keybinds.iter().map(|key| {
+        let name = const_name("KEY_", &key.id);
+        let id = &key.id;
+        quote! { pub const #name: ::pomme_sdk::Identifier = ::pomme_sdk::Identifier::new(#mod_id, #id); }
+    });
+    let declarations = manifest.hooks.iter().map(|hook| {
+        let declares = declares_trait(*hook);
+        quote! { impl ::pomme_sdk::hooks::#declares for PommeMod {} }
+    });
+    let build_view = if manifest.declares(Hook::BuildView) {
+        quote! { <PommeMod as ::pomme_sdk::hooks::BuildView>::build_view(&mut view); }
+    } else {
+        quote! {}
+    };
+    let filter_input = if manifest.declares(Hook::FilterInput) {
+        quote! { <PommeMod as ::pomme_sdk::hooks::FilterInput>::filter_input(&mut frame); }
+    } else {
+        quote! {}
+    };
+    let lifecycle = LIFECYCLE.iter().map(|event| {
+        let method = format_ident!("{event}");
+        let hidden = lifecycle_hidden(event);
+        quote! { fn #method() { PommeMod::#hidden() } }
+    });
+    Ok(quote! {
+        const _: &str = include_str!(#path);
+
+        pub struct PommeMod;
+
+        pub mod ids {
+            pub const MOD_ID: &str = #mod_id;
+            #(#keys)*
+        }
+
+        #(#declarations)*
+
+        #[allow(unused_imports)]
+        const _: () = {
+            use ::pomme_sdk::bindings::exports::pomme::mods::{input, lifecycle, view};
+            use ::pomme_sdk::lifecycle::Defaults as _;
+
+            impl lifecycle::Guest for PommeMod {
+                #(#lifecycle)*
+            }
+
+            impl view::Guest for PommeMod {
+                fn build_view(mut view: ::pomme_sdk::RenderView) -> ::pomme_sdk::RenderView {
+                    #build_view
+                    view
+                }
+            }
+
+            impl input::Guest for PommeMod {
+                fn filter_input(mut frame: ::pomme_sdk::InputFrame) -> ::pomme_sdk::InputFrame {
+                    #filter_input
+                    frame
+                }
+            }
+        };
+
+        ::pomme_sdk::bindings::export!(PommeMod with_types_in ::pomme_sdk::bindings);
+    })
+}
+
+/// Marks a function as the mod's handler for one of the manifest's hooks:
+/// `#[hook(build_view)]` or `#[hook(filter_input)]`. The manifest must declare
+/// the hook, and a declared hook must have exactly one handler.
+#[proc_macro_attribute]
+pub fn hook(args: TokenStream, item: TokenStream) -> TokenStream {
+    let name = parse_macro_input!(args as Ident);
+    let function = parse_macro_input!(item as ItemFn);
+    expand_hook(&name, &function)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_hook(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
+    let hook = name
+        .to_string()
+        .parse::<Hook>()
+        .ok()
+        .filter(|hook| SUPPORTED_HOOKS.contains(hook))
+        .ok_or_else(|| {
+            let supported: Vec<_> = SUPPORTED_HOOKS.iter().map(|h| h.name()).collect();
+            syn::Error::new(
+                name.span(),
+                format!(
+                    "unknown hook {name}, expected one of {}",
+                    supported.join(", ")
+                ),
+            )
+        })?;
+    let handler = &function.sig.ident;
+    let trait_name = hook_trait(hook);
+    let method = format_ident!("{}", hook.name());
+    let ty = match hook {
+        Hook::BuildView => quote!(::pomme_sdk::RenderView),
+        _ => quote!(::pomme_sdk::InputFrame),
+    };
+    Ok(quote! {
+        #function
+
+        impl ::pomme_sdk::hooks::#trait_name for crate::PommeMod {
+            fn #method(__pomme_arg: &mut #ty) {
+                #handler(__pomme_arg)
+            }
+        }
+    })
+}
+
+/// Marks a function as the mod's handler for a lifecycle event: `register`,
+/// `unload`, `tick_start`, `tick_end`, `join`, `disconnect`,
+/// `resources_reloaded` or `config_changed`. Events without a handler do
+/// nothing.
+#[proc_macro_attribute]
+pub fn lifecycle(args: TokenStream, item: TokenStream) -> TokenStream {
+    let name = parse_macro_input!(args as Ident);
+    let function = parse_macro_input!(item as ItemFn);
+    expand_lifecycle(&name, &function)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_lifecycle(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
+    let event = name.to_string();
+    if !LIFECYCLE.contains(&event.as_str()) {
+        return Err(syn::Error::new(
+            name.span(),
+            format!(
+                "unknown lifecycle event {name}, expected one of {}",
+                LIFECYCLE.join(", ")
+            ),
+        ));
+    }
+    let handler = &function.sig.ident;
+    let hidden = lifecycle_hidden(&event);
+    Ok(quote! {
+        #function
+
+        impl crate::PommeMod {
+            #[doc(hidden)]
+            pub fn #hidden() {
+                #handler()
+            }
+        }
+    })
+}

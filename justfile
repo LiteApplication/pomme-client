@@ -152,7 +152,7 @@ ci-fmt:
 ci-lint:
     @cargo clippy -p pomme-client --release --all-targets --no-default-features --features {{ lint_features }} -- -D warnings
     @cargo clippy -p pomme-protocol -p pomme-auth --release --all-targets --all-features -- -D warnings
-    @cargo clippy -p pomme-dirs -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p ingame-test -p protogen -p blockgen -p typegen --release --all-targets -- -D warnings
+    @cargo clippy -p pomme-dirs -p pomme-install -p pomme-relay -p pomme-block -p pomme-registry -p pomme-text -p pomme-item -p pomme-sdk -p pomme-sdk-macros -p ingame-test -p protogen -p blockgen -p typegen --release --all-targets -- -D warnings
 
 # Tests, in the dev profile (dependencies are optimised there).
 ci-test:
@@ -164,6 +164,11 @@ ci-singleplayer:
     @cargo clippy -p pomme-singleplayer --release --all-targets -- -D warnings
     @cargo clippy -p pomme-client --release --all-targets --features {{ lint_features }} -- -D warnings
     @cargo nextest run -p pomme-singleplayer --run-ignored all
+
+# The mod SDK: macro compile-fail tests, then the example mod built for wasm32-wasip2 and run in the real host.
+mod-sdk-test:
+    @cargo test -p pomme-sdk-macros -p pomme-sdk -- --include-ignored
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/freecam/Cargo.toml --target wasm32-wasip2 -- -D warnings
 
 # Regenerate a version's packet-id table from the decompiled reference.
 protogen version="26.3":
