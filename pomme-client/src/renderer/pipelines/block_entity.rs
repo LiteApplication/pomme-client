@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use pomme_mods::{ENTITY_MODELS_DIR, EntityModelDef};
 use pomme_registry::builtin::BlockEntityKind;
 
 use crate::position::BlockPos;
@@ -13,6 +14,8 @@ use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::{block_entity_model, rhi, util};
 use crate::resources::{ResourceId, ResourceManager, resource_id};
 use crate::world::block_entity::DYE_COLOR_NAMES;
+
+const MOD_MODEL_FALLBACK_TEXTURE_SIZE: u32 = 64;
 
 pub struct BlockEntityRenderInfo {
     pub pos: BlockPos,
@@ -33,6 +36,15 @@ pub struct BlockEntityRenderInfo {
     pub placement: Option<(u32, glam::Mat4)>,
     pub banner: Option<BannerRender>,
     pub pot: Option<PotRender>,
+}
+
+/// A block drawn by an animated model of a mod.
+pub struct ModModelRender {
+    pub pos: BlockPos,
+    /// The model's `mod id:name`.
+    pub model: String,
+    pub light: LightLevels,
+    pub poses: Vec<block_entity_model::ModPartPose>,
 }
 
 /// A decorated pot's four sides.
@@ -57,12 +69,20 @@ pub struct BannerRender {
 #[derive(Clone, Copy)]
 pub struct BlockEntityList<'a> {
     pub items: &'a [BlockEntityRenderInfo],
+    /// The mods' animated models, the first `modded_camera_len` of them seen
+    /// by the camera.
+    pub modded: &'a [ModModelRender],
+    pub modded_camera_len: usize,
     pub camera_len: usize,
 }
 
 impl<'a> BlockEntityList<'a> {
     pub fn camera(self) -> &'a [BlockEntityRenderInfo] {
         &self.items[..self.camera_len]
+    }
+
+    pub fn camera_modded(self) -> &'a [ModModelRender] {
+        &self.modded[..self.modded_camera_len]
     }
 }
 
@@ -530,6 +550,8 @@ pub struct BlockEntityPipeline {
     banner_patterns: HashMap<String, TextureSlot>,
     /// The decorated pot's side textures by `asset_id`.
     pot_sides: HashMap<String, TextureSlot>,
+    /// The mods' entity models by `mod id:name`.
+    mod_models: HashMap<String, KindEntry>,
 }
 
 impl BlockEntityPipeline {
@@ -600,6 +622,23 @@ impl BlockEntityPipeline {
         };
         let banner_patterns = texture_set(BANNER_PATTERN_DIR);
         let pot_sides = texture_set(DECORATED_POT_DIR);
+        let mod_models = mod_model_definitions(resources)
+            .into_iter()
+            .map(|(name, model, texture)| {
+                let entry = build_entry(
+                    device,
+                    texture_layout,
+                    texture_sampler,
+                    resources,
+                    vec![model],
+                    &[&[texture]],
+                    MOD_MODEL_FALLBACK_TEXTURE_SIZE,
+                    &mut pending_uploads,
+                    &mut staging_to_free,
+                );
+                (name, entry)
+            })
+            .collect();
 
         util::upload_images_batched(device, &pending_uploads);
 
@@ -619,6 +658,7 @@ impl BlockEntityPipeline {
             entries,
             banner_patterns,
             pot_sides,
+            mod_models,
         }
     }
 
@@ -677,6 +717,55 @@ impl BlockEntityPipeline {
         }
         self.draw_pot_sides(pass, frame, anchor, items);
         self.draw_banner_patterns(pass, frame, anchor, items);
+    }
+
+    /// The mods' animated models, each part at its rest pose and the pose its
+    /// block's cached values give it.
+    pub fn draw_modded(
+        &self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        anchor: glam::DVec3,
+        items: &[ModModelRender],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let pipeline = self
+            .pack_binding
+            .map_or(self.pipeline, |pack| pack.pipeline);
+        pass.set_pipeline(&pipeline);
+        for item in items {
+            let Some(entry) = self.mod_models.get(&item.model) else {
+                continue;
+            };
+            let model = &entry.models[0];
+            let mut anim = PartAnim::default();
+            for pose in &item.poses {
+                let Some(part) = model.parts.iter().position(|part| part.name == pose.part) else {
+                    continue;
+                };
+                anim.rotation
+                    .push((part, model.parts[part].default_rotation + pose.rotation));
+                anim.translation.push((part, pose.translation));
+            }
+            let block_min = (glam::DVec3::new(
+                f64::from(item.pos.x),
+                f64::from(item.pos.y),
+                f64::from(item.pos.z),
+            ) - anchor)
+                .as_vec3();
+            let model_mat = glam::Mat4::from_translation(block_min);
+            let transforms = model.compute_part_transforms(&anim);
+            pass.set_vertex_buffer(0, entry.vertex_buffer.handle());
+            self.bind_texture(pass, frame, entry.textures[0].set);
+            for (&(start, count), transform) in model.part_ranges.iter().zip(transforms) {
+                if count > 0 {
+                    push_part(pass, model_mat * transform, WHITE_TINT, item.light);
+                    pass.draw(count, 1, start, 0);
+                }
+            }
+        }
     }
 
     /// `DecoratedPotRenderer.submit`: each side in its pattern's texture.
@@ -821,6 +910,49 @@ fn create_pipelines(
 ) -> [rhi::backend::RenderPipeline; 2] {
     [BlendMode::Opaque, BlendMode::Translucent]
         .map(|blend| create_pipeline(device, targets, layout, blend, ModelInput::PushConstant))
+}
+
+/// The mods' entity models by `mod id:name`, baked, with the texture each
+/// names. A file that does not read is left out.
+fn mod_model_definitions(
+    resources: &dyn ResourceManager,
+) -> Vec<(String, BakedEntityModel, ResourceId)> {
+    let prefix = format!("{ENTITY_MODELS_DIR}/");
+    let files =
+        match resources.list_resources(ENTITY_MODELS_DIR, &|id| id.path().ends_with(".json")) {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!("Failed to list the mods' entity models: {error}");
+                return Vec::new();
+            }
+        };
+    files
+        .into_iter()
+        .filter_map(|(id, resource)| {
+            let name = id.path().strip_prefix(&prefix)?.strip_suffix(".json")?;
+            let name = format!("{}:{name}", id.namespace());
+            let loaded = resource
+                .content()
+                .read_all()
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    EntityModelDef::parse(&String::from_utf8_lossy(&bytes))
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|def| {
+                    let texture = ResourceId::from_parts(id.namespace(), &def.texture)
+                        .map_err(|error| error.to_string())?;
+                    Ok((block_entity_model::bake_mod_model(&def), texture))
+                });
+            match loaded {
+                Ok((model, texture)) => Some((name, model, texture)),
+                Err(error) => {
+                    tracing::warn!("Entity model {name} was not loaded: {error}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Every texture under `dir`, by the `asset_id` that names it

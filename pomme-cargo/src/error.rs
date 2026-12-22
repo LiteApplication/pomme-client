@@ -1,6 +1,6 @@
 use std::io;
 
-use pomme_mods::{KeyFileError, ManifestError, PackageError};
+use pomme_mods::{KeyFileError, LoadError, LootError, ManifestError, PackageError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -11,6 +11,10 @@ pub enum CliError {
     Manifest(#[from] ManifestError),
     #[error(transparent)]
     Package(#[from] PackageError),
+    #[error(transparent)]
+    Load(#[from] LoadError),
+    #[error(transparent)]
+    Loot(#[from] LootError),
     #[error("key file: {0}")]
     Key(#[from] KeyFileError),
     #[error("{0}")]

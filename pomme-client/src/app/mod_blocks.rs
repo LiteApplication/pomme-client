@@ -7,8 +7,8 @@ use std::hash::{Hash, Hasher};
 
 use pomme_item::dynamic::ModItems;
 use pomme_mods::{
-    BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction, SoundEvents,
-    StateShape as ModStateShape,
+    BlockCache, BlockDef, BlockEntityModel, ModHost, ModPackage, PushReaction as ModPushReaction,
+    SoundEvents, StateShape as ModStateShape,
 };
 
 use crate::app::core::AppCore;
@@ -36,6 +36,7 @@ pub struct ModBlocks {
     tag_lists: HashMap<String, &'static [&'static str]>,
     state_shapes: HashMap<String, &'static [StateShape]>,
     caches: HashMap<String, &'static BlockCache>,
+    entity_models: HashMap<String, &'static BlockEntityModel>,
 }
 
 /// What a sync changed.
@@ -248,6 +249,8 @@ impl ModBlocks {
                 ),
                 collision: shape.collision.as_deref().map(|boxes| self.shape(boxes)),
                 outline: shape.outline.as_deref().map(|boxes| self.shape(boxes)),
+                light: shape.light,
+                light_dampening: shape.light_dampening,
             })
             .collect();
         let leaked: &'static [StateShape] = Box::leak(built.into_boxed_slice());
@@ -260,6 +263,13 @@ impl ModBlocks {
         self.caches
             .entry(key)
             .or_insert_with(|| Box::leak(Box::new(cache.clone())))
+    }
+
+    fn entity_model(&mut self, model: &BlockEntityModel) -> &'static BlockEntityModel {
+        let key = format!("{model:?}");
+        self.entity_models
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(model.clone())))
     }
 
     fn data(&mut self, block: &BlockDef) -> DynamicBlockData {
@@ -282,6 +292,10 @@ impl ModBlocks {
             tags: self.tags(&block.tags),
             state_shapes: self.state_shapes(&block.shapes),
             cache: block.cache.as_ref().map(|cache| self.cache(cache)),
+            entity_model: block
+                .entity_model
+                .as_ref()
+                .map(|model| self.entity_model(model)),
         }
     }
 

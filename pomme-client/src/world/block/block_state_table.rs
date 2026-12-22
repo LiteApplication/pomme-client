@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use pomme_block::BlockState;
 use pomme_mods::BlockCache;
 
-use super::dynamic_blocks::{DynamicStates, SoundOverrides};
+use super::dynamic_blocks::{DynamicStates, EntityModelBlock, SoundOverrides};
 use super::render_assets::StateRender;
 use super::{
     BEDROCK_LIGHT, BLOCK_DATA, BLOCK_TABLES, BlockStateData, FIRST_STATES, Fluid, FluidKind,
@@ -74,6 +74,11 @@ impl BlockStateTable {
     /// registry entry.
     pub(crate) fn block_cache(self, state: BlockState) -> Option<(&'static BlockCache, usize)> {
         self.dynamic?.cache_of(state)
+    }
+
+    /// The animated model of a dynamic block's state.
+    pub(crate) fn entity_model(self, state: BlockState) -> Option<EntityModelBlock> {
+        self.dynamic?.entity_model(state)
     }
 
     pub(super) fn dynamic_sound_overrides(self, name: &str) -> Option<&'static SoundOverrides> {

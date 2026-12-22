@@ -756,8 +756,53 @@ the player's client (`minecraft:climbable`), read where the client reads tags.
 diagonal ones (`diagonal([dx, dy, dz])`; `None` where the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
 block draws with the defaults of the block file, and its chunk is remeshed when a value
 differs. A block with a cache and no handler fails the load; a cache without the hook is
-a build error. The cache only changes how the block is drawn: collision, light and
-interaction read the block's own state. Limits: 8 fields, 4096 combinations per block.
+a build error. A block's collision, outline, light and light dampening read its own state,
+unless a rule of `shapes` matches a cached value too: `{ "when": { "glow": "true" }, "light": 12 }`
+gives the light engine the emission of that cache combination, and `light_dampening` its opacity.
+Limits: 8 fields, 4096 combinations per block.
+
+### Animated models
+
+A block with a cache can be drawn by a model that moves with its cached values, in place of a block
+model. `entity_model` in the block file names a file of `assets/<mod id>/entity_models/<name>.json`
+and the animations that read the cache:
+
+```json
+"entity_model": {
+  "model": "rotor",
+  "animations": [
+    { "part": "arm", "motion": "angle", "axis": "x", "field": "tilt", "per_value": 15 },
+    { "part": "blades", "motion": "spin", "axis": "y", "field": "speed", "per_value": 90 }
+  ]
+}
+```
+
+The model file lists `parts`, each with a `name`, a `pivot` and `rotation` (degrees) it turns on and
+`cubes` (`origin` and `size` in pixels from the pivot, y up, and the `uv` corner of the cube in the
+texture, `mirror` to flip it), plus the `texture` (a PNG under `assets/<mod id>/`) and its
+`texture_size`. A part has at most 64 cubes and a model at most 32 parts. A block's coordinates run
+from 0 to 16 pixels, with the model's origin at the block's smallest corner.
+
+An animation moves one part by a cached value, a flag as 0 or 1, a number as itself, an enum as its
+position in `values`: `angle` turns it by `per_value` degrees for each step of the value, `spin` by
+`per_value` degrees per second for each step, and `offset` moves it by `per_value` pixels along the
+axis. The block still needs a block model for its particles and its item: give it one without
+`elements`. The model is drawn for the blocks within 64 blocks, lit like a block entity, and does not
+turn with a `facing` property. `examples/pipes` has a rotor block whose handler sets the tilt and the
+speed.
+
+### Drops
+
+`"drops": "self"` or a list such as `[{ "item": "ruby", "count": [1, 3] }, { "item": "minecraft:stick" }]`
+declares what a block drops when it is broken (`count` is a number or a smallest and largest, from 1
+to 64; an item without a namespace is one of the mod's). The client does not drop anything: the
+server that has the block decides. `cargo pomme pack` therefore also writes
+`target/pomme/<id>-<version>-loot.zip`, a data pack with one loot table per block with drops
+(`data/<mod id>/loot_table/blocks/<block>.json`, in the format of a 26.3 server, `pack_format` 121), for
+the server's owner to install next to the mod that adds the block to the server. The bridge declares
+the same names to the client, so a dropped stack of a mod item draws with the item's model once
+the server's id of the item is bound. The singleplayer server is vanilla only: it has no mod blocks,
+so there is nothing to drop there.
 
 ## Bridges
 
@@ -791,5 +836,5 @@ tooltip line; the bridge example binds items from `item <name> <id>` sync lines.
 
 ## Not yet
 
-A mod render API for block entities, and the 13 blocks whose
+The 13 blocks whose
 `canBeReplaced` differs from the default (a click on one still places next to it for mods).

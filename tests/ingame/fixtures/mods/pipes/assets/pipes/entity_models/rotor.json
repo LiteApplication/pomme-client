@@ -1,0 +1,14 @@
+{
+  "texture": "textures/entity/rotor.png",
+  "texture_size": [64, 64],
+  "parts": [
+    { "name": "base", "cubes": [{ "origin": [1, 0, 1], "size": [14, 2, 14], "uv": [0, 0] }] },
+    { "name": "arm", "pivot": [8, 2, 8],
+      "cubes": [{ "origin": [-1, 0, -1], "size": [2, 7, 2], "uv": [0, 18] }] },
+    { "name": "blades", "pivot": [8, 9, 8],
+      "cubes": [
+        { "origin": [-7, -0.5, -1], "size": [14, 1, 2], "uv": [0, 30] },
+        { "origin": [-1, -0.5, -7], "size": [2, 1, 14], "uv": [0, 38] }
+      ] }
+  ]
+}

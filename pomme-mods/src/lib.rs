@@ -18,6 +18,7 @@ mod disabled;
 mod discovery;
 #[cfg(feature = "host")]
 mod draw;
+mod entity_model;
 #[cfg(feature = "host")]
 mod events;
 #[cfg(feature = "host")]
@@ -33,6 +34,7 @@ mod imports;
 mod interaction;
 mod items;
 mod keys;
+mod loot;
 mod manifest;
 mod order;
 #[cfg(feature = "host")]
@@ -72,9 +74,10 @@ mod workers;
 #[cfg(feature = "host")]
 pub use block_cache::{CacheQuery, DIAGONALS, Neighbour};
 pub use blocks::{
-    BLOCKS_DIR, BlockCache, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, BlockTint,
-    CacheError, CacheField, CacheType, CacheValue, Invalidation, MAX_CACHE_COMBINATIONS,
-    MAX_CACHE_FIELDS, PushReaction, ShapeBox, SoundEvents, StateShape,
+    BLOCKS_DIR, BlockCache, BlockDef, BlockDrop, BlockEntityModel, BlockError, BlockProblem,
+    BlockProperty, BlockSet, BlockTint, CacheError, CacheField, CacheType, CacheValue,
+    Invalidation, MAX_CACHE_COMBINATIONS, MAX_CACHE_FIELDS, ModelAnimation, ModelAxis, ModelMotion,
+    PushReaction, ShapeBox, SoundEvents, StateShape,
 };
 #[cfg(feature = "host")]
 pub use cancel::{ActionResult, Outcome};
@@ -98,6 +101,9 @@ pub use draw::{
     Clip, DrawOp, DrawRect, DrawSprite, DrawText, EffectView, Food, FoodEffect, HudDrawn,
     HudElement, HudFrame, HudLayer, ItemView, LayerBounds, Placement, PlayerView, TooltipBlock,
     TooltipLine, TooltipSpan,
+};
+pub use entity_model::{
+    ENTITY_MODELS_DIR, EntityModelDef, EntityModelError, ModelCubeDef, ModelPartDef,
 };
 #[cfg(feature = "host")]
 pub use events::{
@@ -123,6 +129,7 @@ pub use interaction::{
 };
 pub use items::{ITEMS_DIR, ItemDef, ItemError, ItemProblem, ItemRarity, ItemSet, MAX_ITEMS};
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
+pub use loot::{DATA_PACK_FORMAT, LootError, PACK_META_FILE, loot_pack};
 pub use manifest::{
     Capability, FRAMES_INSTANCE, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError,
     Priority, ServerRequirement, VersionRange,
