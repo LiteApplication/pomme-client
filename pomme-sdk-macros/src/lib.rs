@@ -576,8 +576,8 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             }
 
             impl events::Guest for PommeMod {
-                fn on_event(event: events::Event) {
-                    ::pomme_sdk::events::dispatch(event);
+                fn on_event(call: events::EventCall) -> ::pomme_sdk::ActionResult {
+                    ::pomme_sdk::events::dispatch(call)
                 }
             }
 
@@ -648,6 +648,14 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
 
                 fn on_frame_out(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
                     PommeMod::__pomme_frames_out(&frame)
+                }
+
+                fn on_config_frame_in(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
+                    PommeMod::__pomme_config_frames_in(&frame)
+                }
+
+                fn on_config_frame_out(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
+                    PommeMod::__pomme_config_frames_out(&frame)
                 }
             }
 
@@ -732,11 +740,12 @@ fn expand_hook(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
     })
 }
 
-/// Marks a function as the mod's handler for the game-phase packet frames
-/// that go one way: `#[frames(inbound)]` for the frames the server sent
+/// Marks a function as the mod's handler for the packet frames that go one
+/// way: `#[frames(inbound)]` for the game-phase frames the server sent
 /// (needs the `frames_in` hook) and `#[frames(outbound)]` for the ones that
-/// go to it (needs `frames_out`). The function takes the frame's bytes, the
-/// packet id first, and returns a `FrameVerdict`. It runs on the mod's
+/// go to it (needs `frames_out`). `config_inbound` and `config_outbound` are
+/// the same for the configuration phase. The function takes the frame's bytes,
+/// the packet id first, and returns a `FrameVerdict`. It runs on the mod's
 /// `frames` instance, which has its own memory and does not run `register`.
 #[proc_macro_attribute]
 pub fn frames(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -748,19 +757,33 @@ pub fn frames(args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_frames(direction: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
-    let hook = match direction.to_string().as_str() {
-        "inbound" => Hook::FramesIn,
-        "outbound" => Hook::FramesOut,
+    let (hook, config) = match direction.to_string().as_str() {
+        "inbound" => (Hook::FramesIn, false),
+        "outbound" => (Hook::FramesOut, false),
+        "config_inbound" => (Hook::FramesIn, true),
+        "config_outbound" => (Hook::FramesOut, true),
         _ => {
             return Err(syn::Error::new(
                 direction.span(),
-                format!("unknown direction {direction}, expected inbound or outbound"),
+                format!(
+                    "unknown direction {direction}, expected inbound, outbound, \
+                     config_inbound or config_outbound"
+                ),
             ));
         }
     };
     let handler = &function.sig.ident;
-    let hidden = format_ident!("__pomme_{}", hook.name());
-    let has = handler_const(hook);
+    let (hidden, has) = if config {
+        (
+            format_ident!("__pomme_config_{}", hook.name()),
+            format_ident!("__POMME_HAS_CONFIG_{}", hook.name().to_ascii_uppercase()),
+        )
+    } else {
+        (
+            format_ident!("__pomme_{}", hook.name()),
+            handler_const(hook),
+        )
+    };
     let declares = declares_trait(hook);
     Ok(quote! {
         #function

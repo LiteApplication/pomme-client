@@ -232,9 +232,20 @@ while the event runs still fails.
 - Hook `events`: `ClientReceiveMessageEvents::chat`, `ClientLevelEvents::blocks_changed`,
   `ClientEntityEvents::{entity_load, entities_unload}` and
   `ClientPlayerEvents::{health_changed, experience_changed, game_mode_changed,
-  dimension_changed}`. A mod only observes them: it cannot change or cancel an event, and
-  it is told before the client applies it. Block names and entity kinds are namespaced
-  ids such as `minecraft:stone`.
+  dimension_changed}`. A mod is told before the client applies the event. Block names and
+  entity kinds are namespaced ids such as `minecraft:stone`.
+- Cancelable, because the client has not applied them and dropping one leaves nothing to
+  undo: `ClientLevelEvents::before_blocks_change`, `ClientEntityEvents::before_entity_load`
+  and `ClientPlayerEvents::before_experience_change`. A listener answers an
+  `ActionResult`; anything but `Pass` stops the chain and the client does not apply the
+  event, and `register_cancelled` listeners of the mods after hear who cancelled. The
+  observing events above (`blocks_changed` ...) are not sent for a cancelled event.
+- Observe-only, on purpose: chat (the `chat` hook already cancels and rewrites it),
+  `entities_unload` (cancelling would leave an entity the server removed), `health_changed`
+  (it drives the death and respawn flow and the food rules), `game_mode_changed` and
+  `dimension_changed` (abilities, physics and the world swap depend on them), and the
+  screen events (they report what the player already did; the `screens` hook controls
+  screens).
 - Hook `events`, for screens: `ClientScreenEvents::{opened, closed}` get the name of the
   screen, see Screens.
 - Hook `build_view`: `WorldRenderEvents::build_view`. Hook `filter_input`:
@@ -293,8 +304,10 @@ with its nutrition, saturation and effects).
 
 `LocalPlayer::get()` is a read-only copy of the player for a mod that declares
 `local_player`: health, food, saturation, armor, game mode, position, held items and effects.
-The client does not know the exhaustion, so `exhaustion` is always `None`: vanilla servers do not
-send it. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_player`) act as the
+Vanilla servers never send the food exhaustion, so `exhaustion_estimate` is the client's estimate:
+it replays what vanilla adds (sprinting and swimming distance, jumping, attacks, breaking blocks,
+damage, natural regeneration) and takes away at 4 as `FoodData.tick` does. It drifts when the
+server does something the client cannot see. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_player`) act as the
 player between frames, a few per call; a mod cannot move the player or edit the inventory
 beyond that (input filtering already rewrites movement).
 
@@ -409,9 +422,32 @@ id. The connection runs on its own thread, so the handlers do not run on the mai
 they run on a `frames` instance the host starts for the mod. It is the mod again with its own
 memory, `register` does not run in it, and it talks to the main instance with `worker::post`.
 Mods of the chain each get what the one before left. A mod that fails, or takes over two
-seconds, lets the frame through. The configuration phase is not shown, and a reload of a mod
-in the middle of a connection ends its say until the next join. `examples/translator` splits,
+seconds, lets the frame through; `frameTimeoutMs` in the manifest (1 to 30000) changes that
+for the mod, and three misses in a row skip it for 30 seconds. Handlers marked
+`#[frames(config_inbound)]` and `#[frames(config_outbound)]` see the configuration phase
+the same way, in the server's wire version, before the game phase starts. A reload or turning
+the mod off in the middle of a connection takes effect on the next frame. `examples/translator` splits,
 renames and drops frames with made-up ids.
+
+### Cost of the per-frame hooks
+
+Measured in release on one core of a MetaCentrum node (`cargo test --release -p pomme-sdk
+--test hook_cost -- --ignored --nocapture`), per call, with the example mods copied 1, 3 and
+10 times on the hook:
+
+| mods | draw_hud | item_tooltip | raw_input (1 mod x count) | frames_in | frames_out |
+| ---- | -------- | ------------ | ------------------------- | --------- | ---------- |
+| 1 | 3.4 us | 1.4 us | 0.8 us | 16.5 us | 16.8 us |
+| 3 | 10.9 us | 4.4 us | 2.4 us | 54.0 us | 55.8 us |
+| 10 | 26.7 us | 7.4 us | 7.8 us | 203.8 us | 218.9 us |
+
+The cost is linear in the mods. The HUD, tooltip and raw input hooks stay under 0.05 ms with
+ten mods, far inside a frame, so they have no extra budget. A frame filter costs about 20 us
+a mod (the call crosses to the `frames` instance and back), which is 0.2 ms a packet with ten
+mods on the connection thread, never the render thread. A burst of packets is therefore
+bounded by the per-mod timeout and by skipping a mod after three misses, which already keep a
+slow filter from stalling the connection; a per-packet budget would only matter for hundreds
+of filters.
 
 ## Input, interaction, chat and sound
 
@@ -740,5 +776,5 @@ NeoForge bridges need their registry sync packet formats, see the technical refe
 
 A host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.
 
-Frames of the configuration phase, widgets on vanilla container screens, and the 13 blocks whose
+Widgets on vanilla container screens, and the 13 blocks whose
 `canBeReplaced` differs from the default (a click on one still places next to it for mods).

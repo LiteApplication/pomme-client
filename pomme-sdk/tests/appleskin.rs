@@ -62,7 +62,7 @@ fn player(food_level: u32, saturation: f32, main_hand: Option<ItemView>) -> Play
         absorption: 0.0,
         food_level,
         saturation,
-        exhaustion: None,
+        exhaustion_estimate: 0.0,
         armor: 0,
         game_mode: 0,
         hardcore: false,
@@ -286,13 +286,13 @@ fn a_rotten_food_uses_the_hunger_sprites() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
-fn exhaustion_is_drawn_under_the_food_bar_only_where_the_client_tracks_it() {
+fn the_estimated_exhaustion_is_drawn_under_the_food_bar_once_it_is_above_zero() {
     let mut installed = install();
     let view = player(20, 0.0, None);
     assert!(draw(&mut installed.host, &view, 0).is_empty());
 
     let tracked = PlayerView {
-        exhaustion: Some(2.0),
+        exhaustion_estimate: 2.0,
         ..view
     };
     let elements = draw(&mut installed.host, &tracked, 0);

@@ -16,7 +16,7 @@ use wasmtime::{Engine, Store, StoreContextMut, StoreLimitsBuilder};
 use crate::capabilities::ModCaps;
 use crate::chat::ChatControl;
 use crate::devices::{Playback, SharedDevices};
-use crate::frames::{Direction, FrameCall, FrameTarget, FrameVerdict};
+use crate::frames::{FrameCall, FrameTarget, FrameVerdict};
 use crate::gate::ModGate;
 use crate::host::{
     Budgets, MEMORY_LIMIT_BYTES, ModState, SharedBudgets, interface, interface_export, typed_export,
@@ -313,11 +313,11 @@ impl WorkerSet {
     }
 
     /// Where the connection sends the frames the mod's hooks see.
-    pub(crate) fn frame_target(&self, mod_id: &str) -> Option<FrameTarget> {
+    pub(crate) fn frame_target(&self, mod_id: &str, timeout: Duration) -> Option<FrameTarget> {
         self.running
             .iter()
             .find(|worker| worker.name == FRAMES_INSTANCE)
-            .map(|worker| FrameTarget::new(mod_id.to_owned(), worker.commands.clone()))
+            .map(|worker| FrameTarget::new(mod_id.to_owned(), worker.commands.clone(), timeout))
     }
 
     pub(crate) fn failure(&self) -> Option<String> {
@@ -430,19 +430,14 @@ impl Job {
             .then(|| {
                 let iface = interface_export(&instance, &mut store, "frames")
                     .ok_or_else(|| wasmtime::format_err!("missing export frames"))?;
+                let mut export = |name| {
+                    typed_export::<(Vec<u8>,), (FrameVerdict,)>(&instance, &mut store, &iface, name)
+                };
                 Ok::<_, wasmtime::Error>([
-                    typed_export::<(Vec<u8>,), (FrameVerdict,)>(
-                        &instance,
-                        &mut store,
-                        &iface,
-                        "on-frame-in",
-                    )?,
-                    typed_export::<(Vec<u8>,), (FrameVerdict,)>(
-                        &instance,
-                        &mut store,
-                        &iface,
-                        "on-frame-out",
-                    )?,
+                    export("on-frame-in")?,
+                    export("on-frame-out")?,
+                    export("on-config-frame-in")?,
+                    export("on-config-frame-out")?,
                 ])
             })
             .transpose()?;
@@ -470,10 +465,7 @@ impl Job {
                     let Some(funcs) = &frames else {
                         continue;
                     };
-                    let func = match call.direction {
-                        Direction::In => &funcs[0],
-                        Direction::Out => &funcs[1],
-                    };
+                    let func = &funcs[call.function_index()];
                     let kind = CallKind::Hook(call.direction.hook());
                     Budgets::current(&self.budgets, kind).arm(&mut store)?;
                     store.data_mut().reset_log_budget();

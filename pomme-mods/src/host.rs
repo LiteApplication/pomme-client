@@ -14,6 +14,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::block_cache::CacheQuery;
 use crate::blocks::{BlockProblem, CacheValue};
+use crate::cancel::ActionResult;
 use crate::capabilities::{self, ModCaps, PickPoll};
 use crate::chat::{self, ChatControl, CommandClaims};
 use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
@@ -23,7 +24,7 @@ use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
     HudDrawn, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
-use crate::events::ModEvent;
+use crate::events::{EventCall, ModEvent};
 use crate::frames::{FrameFilter, FrameTargets};
 use crate::gate::{Grants, ServerEndpoint};
 use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
@@ -465,7 +466,7 @@ struct LoadedMod {
     lifecycle: Option<LifecycleFuncs>,
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
-    events: Option<TypedFunc<(ModEvent,), ()>>,
+    events: Option<TypedFunc<(EventCall,), (ActionResult,)>>,
     hud: Option<TypedFunc<(HudFrame,), (HudDrawn,)>>,
     tooltip: Option<TooltipFunc>,
     screens: Option<(DrawScreenFunc, ClickedFunc)>,
@@ -932,15 +933,6 @@ impl LoadedMod {
             func.call(store, (query.clone(),))
         })
         .map(|(result,)| result)
-    }
-
-    fn event(&mut self, event: &ModEvent) {
-        let Some(func) = self.events else {
-            return;
-        };
-        self.call(CallKind::Hook(Hook::Events), |store| {
-            func.call(store, (event.clone(),))
-        });
     }
 
     fn receive(&mut self, path: &str, data: &[u8]) {
@@ -1544,7 +1536,12 @@ impl ModHost {
     fn refresh_frames(&self) {
         let targets = |hook| {
             self.chained(hook)
-                .filter_map(|loaded| loaded.workers.as_ref()?.frame_target(loaded.id()))
+                .filter_map(|loaded| {
+                    loaded
+                        .workers
+                        .as_ref()?
+                        .frame_target(loaded.id(), loaded.package.manifest.frame_timeout())
+                })
                 .collect::<Vec<_>>()
         };
         self.frames.set(FrameTargets::new(
@@ -1767,7 +1764,7 @@ impl ModHost {
             .into_iter()
             .chain(opened.map(|name| ModEvent::ScreenOpened(name.to_owned())));
         for event in events {
-            self.event(&event);
+            let _ = self.event(&event);
         }
     }
 
@@ -1845,14 +1842,6 @@ impl ModHost {
     pub fn read_asset(&self, mod_id: &str, path: &str) -> Option<Vec<u8>> {
         let loaded = self.mods.iter().find(|loaded| loaded.id() == mod_id)?;
         loaded.package.read_asset(&format!("{mod_id}/{path}")).ok()
-    }
-
-    /// Tells every enabled `events` mod in order, each on its own budget. The
-    /// mod only observes: the event goes on to the client unchanged, so no mod
-    /// can cancel it and there is nothing to stop a chain at. A cancellable
-    /// event needs a WIT result and a stop-at-first-cancel rule here.
-    pub fn event(&mut self, event: &ModEvent) {
-        self.run_hook(Hook::Events, |loaded| loaded.event(event));
     }
 
     /// Tells every enabled mod, in lifecycle order; teardown events
@@ -4477,7 +4466,15 @@ mod tests {
         assert_eq!(functions("chat"), ["on-received", "on-send", "run-command"]);
         assert_eq!(functions("chat-control"), ["register-command", "feedback"]);
         assert_eq!(functions("sound"), ["on-sound"]);
-        assert_eq!(functions("frames"), ["on-frame-in", "on-frame-out"]);
+        assert_eq!(
+            functions("frames"),
+            [
+                "on-frame-in",
+                "on-frame-out",
+                "on-config-frame-in",
+                "on-config-frame-out"
+            ]
+        );
         assert_eq!(
             functions("registry"),
             [

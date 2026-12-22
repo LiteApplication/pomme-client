@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use pomme_mods::{
-    ActionResult, BlockTarget, ChatKind, FrameOutcome, Hook, Interaction, ModHost, ReceivedChat,
-    SendKind, SentChat,
+    ActionResult, BlockTarget, ChatKind, FrameOutcome, FramePhase, Hook, Interaction, ModHost,
+    ReceivedChat, SendKind, SentChat,
 };
 use tempfile::TempDir;
 
@@ -126,12 +126,15 @@ fn interaction_cancels_and_frames_filters_do_not_disturb_each_other() {
     assert_eq!(verdict.cancelled_by.as_deref(), Some(GUARD));
     let filter = host.frame_filter();
     let started = Instant::now();
-    while filter.inbound(&[0x7e]) == FrameOutcome::Pass {
+    while filter.inbound(FramePhase::Game, &[0x7e]) == FrameOutcome::Pass {
         assert!(
             started.elapsed() < WAIT,
             "the frames instance never answered"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(filter.inbound(&[0x20]), FrameOutcome::Pass);
+    assert_eq!(
+        filter.inbound(FramePhase::Game, &[0x20]),
+        FrameOutcome::Pass
+    );
 }

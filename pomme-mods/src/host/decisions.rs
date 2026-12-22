@@ -11,6 +11,7 @@ use crate::chat::{
     ChatOutcome, ChatVerdict, ClientCommand, CommandCall, CommandRun, ReceivedCall, ReceivedChat,
     SentCall, SentChat,
 };
+use crate::events::{EventCall, ModEvent};
 use crate::interaction::{InteractCall, Interaction};
 use crate::manifest::{Hook, Manifest};
 use crate::raw_input::{RawCall, RawEvent};
@@ -222,6 +223,17 @@ impl LoadedMod {
         !self.is_disabled() && self.store.data().chat.has(name)
     }
 
+    fn event(&mut self, event: &ModEvent, cancelled_by: Option<&str>) -> ActionResult {
+        let Some(func) = self.events else {
+            return ActionResult::Pass;
+        };
+        let call = EventCall {
+            event: event.clone(),
+            cancelled_by: cancelled_by.map(str::to_owned),
+        };
+        self.invoke(Hook::Events, func, call).unwrap_or_default()
+    }
+
     fn run_command(&mut self, name: &str, args: &str) -> Result<(), String> {
         let Some(funcs) = self.decisions.chat else {
             return Err("the mod handles no commands".to_owned());
@@ -266,6 +278,24 @@ impl ModHost {
     pub fn raw_input(&mut self, event: &RawEvent) -> Outcome {
         self.decide(Hook::RawInput, (), |loaded, (), cancelled_by| {
             loaded.raw_input(event, cancelled_by).into()
+        })
+        .0
+    }
+
+    /// Tells every enabled `events` mod in order, each on its own budget. For
+    /// an event that can be cancelled (`ModEvent::cancelable`) the chain stops
+    /// at the first mod that cancels, the later ones are told who did, and the
+    /// client must not apply the event. Any other event is applied whatever
+    /// the mods answer.
+    pub fn event(&mut self, event: &ModEvent) -> Outcome {
+        if !event.cancelable() {
+            self.run_hook(Hook::Events, |loaded| {
+                loaded.event(event, None);
+            });
+            return Outcome::default();
+        }
+        self.decide(Hook::Events, (), |loaded, (), cancelled_by| {
+            loaded.event(event, cancelled_by).into()
         })
         .0
     }
