@@ -45,8 +45,6 @@ pub enum CustomTexture {
     GuardianBeam,
     /// A white texel, for the lead, which `rendertype_leash` draws untextured.
     White,
-    /// Geometry with no texture, drawn with the missing one bound.
-    Untextured,
 }
 
 /// Which render type a quad draws with.

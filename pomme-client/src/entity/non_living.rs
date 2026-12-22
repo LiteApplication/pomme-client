@@ -128,12 +128,14 @@ pub fn is_non_living(kind: EntityKind) -> bool {
                 | EntityKind::Cushion
                 | EntityKind::ShulkerBullet
                 | EntityKind::LeashKnot
-                | EntityKind::LightningBolt
         )
         || is_minecart(kind)
         || super::display::is_display(kind)
 }
 
+/// `LeashFenceKnotEntity.OFFSET_Y`: how far above its block's bottom a knot
+/// sits.
+const KNOT_OFFSET_Y: f64 = 0.375;
 /// `MinecartFurnace.tick`'s `LARGE_SMOKE` height.
 const FURNACE_SMOKE_HEIGHT: f64 = 0.8;
 /// `MinecartTNT.tick`'s `SMOKE` height.
@@ -544,6 +546,16 @@ impl NonLivingEntity {
     // TODO: `EndCrystal` and `Cushion` take a player's projectile too.
     pub fn hurt_client(&self) -> bool {
         self.is_block_anchored() || is_minecart(self.kind) || self.kind == EntityKind::ShulkerBullet
+    }
+
+    pub fn is_leash_knot(&self) -> bool {
+        self.kind == EntityKind::LeashKnot
+    }
+
+    /// A `BlockAttachedEntity` whose `setPos` re-derives its position from
+    /// the block the point is in.
+    pub fn is_block_anchored(&self) -> bool {
+        self.is_hanging() || self.is_leash_knot()
     }
 
     /// `AbstractArrow.setInGround`: the client's own `set`, which fires
@@ -2077,37 +2089,6 @@ fn knot_position(block: BlockPos) -> DVec3 {
     block.corner() + DVec3::new(0.5, KNOT_OFFSET_Y, 0.5)
 }
 
-/// `LightningBolt.tick` as the client runs it: the sounds of the first tick
-/// pushed to `strikes`, a new `seed` for each flash it has left, and the
-/// sky flashing while it lives. False once its last flash has faded.
-fn tick_lightning(
-    e: &mut NonLivingEntity,
-    strikes: &mut Vec<Position>,
-    sky_flash: &mut bool,
-) -> bool {
-    let Some(bolt) = &mut e.lightning else {
-        return true;
-    };
-    if bolt.life == LIGHTNING_START_LIFE && !e.silent {
-        strikes.push(e.position);
-    }
-    bolt.life -= 1;
-    if bolt.life < 0 {
-        if bolt.flashes == 0 {
-            return false;
-        }
-        if bolt.life < -fastrand::i32(0..10) {
-            bolt.flashes -= 1;
-            bolt.life = 1;
-            bolt.seed = fastrand::i64(..);
-        }
-    }
-    if bolt.life >= 0 {
-        *sky_flash = true;
-    }
-    true
-}
-
 /// `ExperienceOrb.tick` as the client runs it: merging, unsticking and
 /// pickup are server-side.
 fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
@@ -2204,6 +2185,24 @@ mod tests {
         store.tick(&world);
         assert!(store.take_strikes().is_empty());
         assert!(store.take_sky_flash());
+    }
+
+    #[test]
+    fn a_leash_knot_sits_on_its_block_at_its_offset() {
+        let mut store = spawn(EntityKind::LeashKnot, DVec3::new(3.0, 64.0, -2.0), 0);
+        let knot = store.get(1).unwrap();
+        assert_eq!(*knot.position, DVec3::new(3.5, 64.375, -1.5));
+        let aabb = knot.bounding_box().unwrap();
+        assert_eq!(aabb.min, DVec3::new(3.5 - 0.1875, 64.375, -1.5 - 0.1875));
+        assert_eq!(aabb.max, DVec3::new(3.5 + 0.1875, 64.875, -1.5 + 0.1875));
+        assert!(knot.is_pickable());
+        let pick = knot.pick_box().unwrap();
+        assert_eq!((pick.min, pick.max), (aabb.min, aabb.max));
+        store.teleport(1, Position::from(DVec3::new(5.0, 70.0, 5.0)), None);
+        assert_eq!(
+            *store.get(1).unwrap().position,
+            DVec3::new(5.5, 70.375, 5.5)
+        );
     }
 
     #[test]
