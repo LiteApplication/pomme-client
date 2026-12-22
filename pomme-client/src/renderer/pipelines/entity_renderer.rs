@@ -301,6 +301,7 @@ pub struct EntityRenderInfo {
     pub axolotl: entity_model::AxolotlAnims,
     pub panda: entity_model::PandaAnims,
     pub armadillo: entity_model::ArmadilloAnims,
+    pub frog: entity_model::FrogAnims,
     pub goat: entity_model::GoatAnims,
     pub ender_dragon: entity_model::EnderDragonAnims,
     pub wither: entity_model::WitherAnims,
@@ -448,6 +449,7 @@ impl Default for EntityRenderInfo {
             axolotl: entity_model::AxolotlAnims::default(),
             panda: entity_model::PandaAnims::default(),
             armadillo: entity_model::ArmadilloAnims::default(),
+            frog: entity_model::FrogAnims::default(),
             goat: entity_model::GoatAnims::default(),
             ender_dragon: entity_model::EnderDragonAnims::default(),
             wither: entity_model::WitherAnims::default(),
@@ -731,7 +733,7 @@ pub const WHITE_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// constructor asserts the pools line up.
 pub const CHICKEN_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 pub const COW_VARIANT_ORDER: &[&str] = &["temperate", "cold", "warm"];
-pub const ZOMBIE_NAUTILUS_VARIANT_ORDER: &[&str] = &["temperate", "warm"];
+pub const FROG_VARIANT_ORDER: &[&str] = &["temperate", "warm", "cold"];
 /// Wolf pool interleaves 3 state textures (wild/tame/angry) per variant.
 pub const WOLF_VARIANT_ORDER: &[&str] = &[
     "pale", "spotted", "snowy", "black", "ashen", "rusty", "woods", "chestnut", "striped",
@@ -756,7 +758,7 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
     match kind {
         EntityKind::Chicken => Some(CHICKEN_VARIANT_ORDER.len()),
         EntityKind::Cow => Some(COW_VARIANT_ORDER.len()),
-        EntityKind::ZombieNautilus => Some(ZOMBIE_NAUTILUS_VARIANT_ORDER.len()),
+        EntityKind::Frog => Some(FROG_VARIANT_ORDER.len()),
         EntityKind::Wolf => Some(WOLF_VARIANT_ORDER.len() * 3),
         EntityKind::Cat => Some(CAT_VARIANT_ORDER.len()),
         _ => None,
@@ -1212,6 +1214,7 @@ enum AnimationType {
     Fox,
     Panda,
     Armadillo,
+    Frog,
     Goat,
     /// Hoglin and zoglin.
     Hoglin,
@@ -1525,6 +1528,9 @@ fn mob_definitions() -> Vec<MobDef> {
     const TURTLE_BABY_TEX: &[&[ResourceId]] = tex_table!("turtle" => "turtle_baby");
     const ARMADILLO_TEX: &[&[ResourceId]] = tex_table!("armadillo" => "armadillo");
     const ARMADILLO_BABY_TEX: &[&[ResourceId]] = tex_table!("armadillo" => "armadillo_baby");
+    // Frog pool follows FROG_VARIANT_ORDER.
+    const FROG_TEX: &[&[ResourceId]] =
+        tex_table!("frog" => "frog_temperate", "frog_warm", "frog_cold");
     const GOAT_TEX: &[&[ResourceId]] = tex_table!("goat" => "goat");
     const GOAT_BABY_TEX: &[&[ResourceId]] = tex_table!("goat" => "goat_baby");
     const HOGLIN_TEX: &[&[ResourceId]] = tex_table!("hoglin" => "hoglin");
@@ -1791,6 +1797,14 @@ fn mob_definitions() -> Vec<MobDef> {
                 ARMADILLO_BABY_TEX,
                 64,
             )),
+            adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
+        MobDef {
+            kind: EntityKind::Frog,
+            anim: AnimationType::Frog,
+            adult: vec![opaque(entity_model::bake_frog_model(), FROG_TEX, 48)],
+            baby: None,
             adult_overlays: vec![],
             baby_overlays: vec![],
         },
@@ -3826,6 +3840,12 @@ impl EntityRenderer {
                 info.walk_anim_speed,
                 info.is_baby,
                 &info.armadillo,
+            ),
+            AnimationType::Frog => entity_model::compute_frog_anim(
+                model,
+                info.walk_anim_pos,
+                info.walk_anim_speed,
+                &info.frog,
             ),
             AnimationType::Hoglin => entity_model::compute_hoglin_anim(
                 model,
