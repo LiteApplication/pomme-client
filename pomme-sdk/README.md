@@ -266,12 +266,18 @@ HudElementRegistry::attach_element_after(
 );
 ```
 
-Layers are `HOTBAR`, `ARMOR_BAR`, `HEALTH_BAR`, `FOOD_BAR`, `AIR_BAR` and
-`EXPERIENCE_BAR`, with `attach_element_before` and `attach_element_after`. Coordinates are
+Layers are `HOTBAR`, `ARMOR_BAR`, `HEALTH_BAR`, `FOOD_BAR`, `AIR_BAR`,
+`EXPERIENCE_BAR`, `CROSSHAIR`, `BOSS_BARS`, `EFFECTS`, `SCOREBOARD` and `VEHICLE_HEARTS`, with `attach_element_before` and `attach_element_after`. Coordinates are
 gui units from the top-left corner of the screen; the client scales them. A layer the
 client did not draw this frame (the food bar in creative, or under a mount) has no bounds
 and takes no elements. `DrawContext` has `fill`, `blit`, `blit_region`, `draw_text`, and
-`set_clip`. A texture is `namespace:path`: when the namespace is the mod's id it is
+`set_clip`. `hide_vanilla(layer)` stops the game drawing a layer this frame, so the element
+replaces it. `Bounds::icon_offsets` carries the heart row's jitter and regeneration wave, so
+an overlay can move with the hearts. `pomme_sdk::text::width(text)` is the width in gui
+units of the game's font; a string not measured yet is estimated, and the game measures it and
+draws the frame again, so the width is exact from the first frame shown. With the gui hidden
+(F1) the game keeps only the elements that called `show_when_hidden()`
+(`DrawContext::gui_hidden()` tells). A texture is `namespace:path`: when the namespace is the mod's id it is
 `assets/<mod id>/<path>` of the package, else a resource of the game (for example
 `minecraft:textures/gui/sprites/hud/food_full.png`). Elements of one side of a layer are
 drawn by their registration order, then the chain order of the mods.
@@ -284,8 +290,20 @@ with its nutrition, saturation and effects).
 
 `LocalPlayer::get()` is a read-only copy of the player for a mod that declares
 `local_player`: health, food, saturation, armor, game mode, position, held items and effects.
-The client does not know the exhaustion, so `exhaustion` is always `None`. A mod cannot
-change the player.
+The client does not know the exhaustion, so `exhaustion` is always `None`: vanilla servers do not
+send it. `PlayerControl::select_slot`, `say` and `command` (same mod, `local_player`) act as the
+player between frames, a few per call; a mod cannot move the player or edit the inventory
+beyond that (input filtering already rewrites movement).
+
+Most things a mod changes are not hook return values: the host also offers imports a mod
+calls from any hook, worker or lifecycle call, each checked against the hooks the manifest
+declares and bounded per call. For the HUD and the tooltip they are
+`hud::set_layer_hidden(layer, hidden)` and `hud::layer_hidden(layer)` (a hidden vanilla layer
+stays hidden until the mod shows it, even from a `config-changed` call; it comes back when the
+mod stops), `tooltip::add_text(text, color)` inside the `item_tooltip` call, and
+`PlayerControl` and `text::width` below. The return value of a hook (`DrawContext::hide_vanilla`,
+`TooltipLines`) stays as the other way to the same result. New capabilities are added as
+imports first, and a hook result is widened only when the host needs the data in order.
 
 A call draws at most 64 elements, 2048 operations in all, texts of 256 bytes, and a tooltip
 gets 32 lines of 16 spans. The rest is dropped. The `appleskin` example (food values on

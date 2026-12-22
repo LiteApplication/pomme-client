@@ -21,7 +21,7 @@ use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
 use crate::disabled::{DISABLED_FILE, DisabledMods};
 use crate::discovery::{DiscoveryFailure, ModPackage, ModSource};
 use crate::draw::{
-    HudElement, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
+    HudDrawn, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
 use crate::frames::FrameFilter;
@@ -32,7 +32,9 @@ use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
+use crate::overlay_control::{self, OverlayControl};
 use crate::payload::{self, ModPayloads, OutgoingPayload};
+use crate::player_control::{self, PlayerAction, PlayerControl};
 use crate::registry::{self, BlockBinding, MenuBinding, ModBindings};
 use crate::screen_ui::{
     self, ScreenContribution, ScreenControl, ScreenFrame, ScreenRequest, ScreenUi, limit_screen,
@@ -43,6 +45,7 @@ use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
 use crate::state::StateDecl;
 use crate::storage::{ModStorage, Quota, WorldKey};
+use crate::text::{self, TextMetrics};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
 use crate::wasi::{self, ModWasi, Mounts};
@@ -337,6 +340,9 @@ pub(crate) struct ModState {
     pub(crate) segments: Arc<Segments>,
     pub(crate) readable: Readable,
     pub(crate) worker: WorkerLink,
+    pub(crate) text: Arc<TextMetrics>,
+    pub(crate) actions: PlayerControl,
+    pub(crate) overlay: OverlayControl,
 }
 
 impl ModState {
@@ -449,7 +455,7 @@ struct LoadedMod {
     view: Option<TypedFunc<(WireView,), (WireView,)>>,
     input: Option<TypedFunc<(WireInput,), (WireInput,)>>,
     events: Option<TypedFunc<(ModEvent,), ()>>,
-    hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
+    hud: Option<TypedFunc<(HudFrame,), (HudDrawn,)>>,
     tooltip: Option<TooltipFunc>,
     screens: Option<(DrawScreenFunc, ClickedFunc)>,
     decisions: Decisions,
@@ -499,6 +505,7 @@ impl LoadedMod {
             budgets,
             segments,
             claims,
+            text,
         } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
@@ -559,6 +566,7 @@ impl LoadedMod {
             world: None,
             settings: (package.manifest.settings.clone(), storage.config_file(id)),
             segments: Arc::clone(segments),
+            text: Arc::clone(text),
             readable: readable.clone(),
             keybinds: package
                 .manifest
@@ -590,6 +598,12 @@ impl LoadedMod {
                 payloads: ModPayloads::new(package.manifest.server.clone()),
                 bindings: ModBindings::new(package.manifest.bridge),
                 chat: ChatControl::new(id, package.manifest.declares(Hook::Chat), claims),
+                text: Arc::clone(text),
+                actions: PlayerControl::new(package.manifest.declares(Hook::LocalPlayer)),
+                overlay: OverlayControl::new(
+                    package.manifest.declares(Hook::Hud),
+                    package.manifest.declares(Hook::ItemTooltip),
+                ),
                 screens: ScreenControl::new(
                     id,
                     package
@@ -772,6 +786,8 @@ impl LoadedMod {
         self.store.data_mut().reset_log_budget();
         self.store.data_mut().payloads.reset_call();
         self.store.data_mut().chat.reset_call();
+        self.store.data_mut().actions.reset_call();
+        self.store.data_mut().overlay.reset_call();
         let started = Instant::now();
         let result = Budgets::current(&self.budgets)
             .arm(&mut self.store)
@@ -826,17 +842,29 @@ impl LoadedMod {
         }
     }
 
-    fn draw_hud(&mut self, frame: &HudFrame, out: &mut Vec<HudElement>) {
+    fn draw_hud(&mut self, frame: &HudFrame, out: &mut HudDrawn) {
         let Some(func) = self.hud else {
             return;
         };
-        let Some((mut elements,)) = self.call(CallKind::Hook(Hook::Hud), |store| {
+        let Some((mut drawn,)) = self.call(CallKind::Hook(Hook::Hud), |store| {
             func.call(store, (frame.clone(),))
         }) else {
             return;
         };
-        limit_hud(&mut elements);
-        out.append(&mut elements);
+        limit_hud(&mut drawn.elements);
+        drawn
+            .hide_layers
+            .extend_from_slice(self.store.data().overlay.hidden());
+        if frame.gui_hidden {
+            drawn.elements.retain(|element| element.when_hidden);
+            drawn.hide_layers.clear();
+        }
+        out.elements.append(&mut drawn.elements);
+        for layer in drawn.hide_layers {
+            if !out.hide_layers.contains(&layer) {
+                out.hide_layers.push(layer);
+            }
+        }
     }
 
     fn item_tooltip(&mut self, stack: &ItemView, advanced: bool, out: &mut Vec<TooltipLine>) {
@@ -848,6 +876,7 @@ impl LoadedMod {
         }) else {
             return;
         };
+        lines.append(&mut self.store.data_mut().overlay.take_lines());
         limit_tooltip(&mut lines);
         out.append(&mut lines);
     }
@@ -1018,6 +1047,9 @@ impl Runtime {
         screen_ui::add_to_linker(&mut linker)?;
         chat::add_to_linker(&mut linker)?;
         segments::add_to_linker(&mut linker)?;
+        text::add_to_linker(&mut linker)?;
+        player_control::add_to_linker(&mut linker)?;
+        overlay_control::add_to_linker(&mut linker)?;
         workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
         Ok(linker)
@@ -1035,6 +1067,7 @@ struct LoadEnv<'a> {
     budgets: &'a SharedBudgets,
     segments: &'a Arc<Segments>,
     claims: &'a Arc<CommandClaims>,
+    text: &'a Arc<TextMetrics>,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -1120,6 +1153,7 @@ pub struct ModHost {
     budgets: SharedBudgets,
     segments: Arc<Segments>,
     command_claims: Arc<CommandClaims>,
+    text: Arc<TextMetrics>,
     ticks_since_flush: u32,
     connected: bool,
     reload_errors: HashMap<String, String>,
@@ -1185,6 +1219,7 @@ impl ModHost {
             budgets: SharedBudgets::default(),
             segments: Arc::default(),
             command_claims: Arc::default(),
+            text: Arc::default(),
             ticks_since_flush: 0,
             connected: false,
             reload_errors: HashMap::new(),
@@ -1351,6 +1386,7 @@ impl ModHost {
                 budgets: &self.budgets,
                 segments: &self.segments,
                 claims: &self.command_claims,
+                text: &self.text,
             };
             let component = compiled
                 .remove(&id)
@@ -1572,11 +1608,41 @@ impl ModHost {
     }
 
     /// What every enabled `draw_hud` mod wants drawn this frame, in chain
-    /// order. A mod that fails contributes nothing; the others still draw.
-    pub fn draw_hud(&mut self, frame: &HudFrame) -> Vec<HudElement> {
-        let mut elements = Vec::new();
-        self.run_hook(Hook::Hud, |loaded| loaded.draw_hud(frame, &mut elements));
-        elements
+    /// order, and the vanilla layers they replace. A mod that fails
+    /// contributes nothing; the others still draw. While the gui is hidden
+    /// only the elements that ask for it are kept.
+    pub fn draw_hud(&mut self, frame: &HudFrame) -> HudDrawn {
+        let mut drawn = HudDrawn::default();
+        self.run_hook(Hook::Hud, |loaded| loaded.draw_hud(frame, &mut drawn));
+        drawn
+    }
+
+    /// The strings mods asked the width of that the client has not measured
+    /// yet. Measure them, hand them to `set_text_widths` and draw again, so
+    /// the frame holds exact widths.
+    pub fn unmeasured_text(&self) -> Vec<String> {
+        self.text.take_wanted()
+    }
+
+    /// Records the widths of strings, in gui units, for the mods' `text`
+    /// import.
+    pub fn set_text_widths(&self, widths: impl IntoIterator<Item = (String, i32)>) {
+        self.text.set(widths);
+    }
+
+    /// Forgets the measured widths, after the font changed.
+    pub fn forget_text_widths(&self) {
+        self.text.clear();
+    }
+
+    /// What the mods asked the local player to do since the last call, in
+    /// chain order.
+    pub fn take_player_actions(&mut self) -> Vec<PlayerAction> {
+        let mut actions = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            actions.extend(loaded.store.data_mut().actions.take());
+        });
+        actions
     }
 
     /// What every enabled `screens` mod adds to the screen `frame` names, in
@@ -1666,6 +1732,30 @@ impl ModHost {
         for loaded in self.mods.iter_mut().filter(|m| m.wants(Hook::LocalPlayer)) {
             loaded.store.data_mut().player = player.cloned();
         }
+    }
+
+    /// The images the running mods package outside the folders of their
+    /// blocks, items and entities, as `<mod id>:<path>`: what a mod may
+    /// draw on the gui.
+    #[must_use]
+    pub fn gui_texture_names(&self) -> Vec<String> {
+        const WORLD_TEXTURES: [&str; 3] = ["textures/block/", "textures/item/", "textures/entity/"];
+        self.mods
+            .iter()
+            .flat_map(|loaded| {
+                let id = loaded.id();
+                loaded
+                    .package
+                    .read_namespace_assets()
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .filter(|path| {
+                        path.ends_with(".png")
+                            && !WORLD_TEXTURES.iter().any(|folder| path.starts_with(folder))
+                    })
+                    .map(move |path| format!("{id}:{path}"))
+            })
+            .collect()
     }
 
     /// `assets/<mod_id>/<path>` of the mod `mod_id`'s package, or none when
@@ -4118,6 +4208,16 @@ mod tests {
         );
         assert_eq!(functions("settings"), ["get"]);
         assert_eq!(functions("player"), ["get"]);
+        assert_eq!(
+            functions("player-control"),
+            ["select-slot", "say", "command"]
+        );
+        assert_eq!(
+            functions("hud-control"),
+            ["set-layer-hidden", "layer-hidden"]
+        );
+        assert_eq!(functions("tooltip-control"), ["add-text"]);
+        assert_eq!(functions("text"), ["width"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
         assert_eq!(functions("screens"), ["draw-screen", "clicked"]);

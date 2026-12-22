@@ -33,12 +33,15 @@ pub enum ContextualBarKind<'a> {
 
 /// Where one vanilla layer's elements sit in the list `build_hud` filled, and
 /// where it was drawn, in framebuffer pixels (`[x, y, w, h]`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpan {
     pub layer: HudLayer,
     pub start: usize,
     pub end: usize,
     pub bounds: [f32; 4],
+    /// Each icon's vertical offset in gui units (heart jitter, regeneration
+    /// wave), empty for a layer without them.
+    pub icon_offsets: Vec<i32>,
 }
 
 /// The layers `build_hud` drew this frame, for mods to attach elements to.
@@ -49,12 +52,53 @@ pub struct HudLayout {
 
 impl HudLayout {
     fn mark(&mut self, layer: HudLayer, start: usize, end: usize, bounds: [f32; 4]) {
+        self.mark_icons(layer, start, end, bounds, Vec::new());
+    }
+
+    fn mark_icons(
+        &mut self,
+        layer: HudLayer,
+        start: usize,
+        end: usize,
+        bounds: [f32; 4],
+        icon_offsets: Vec<i32>,
+    ) {
         self.layers.push(LayerSpan {
             layer,
             start,
             end,
             bounds,
+            icon_offsets,
         });
+    }
+
+    /// Marks the elements from `start` as `layer`, bounded by what they
+    /// cover; a layer that drew nothing is not marked.
+    fn mark_drawn(&mut self, layer: HudLayer, elements: &[MenuElement], start: usize) {
+        let covered = elements[start..]
+            .iter()
+            .filter_map(|element| match element {
+                MenuElement::Image { x, y, w, h, .. }
+                | MenuElement::ImageInvert { x, y, w, h, .. }
+                | MenuElement::Rect { x, y, w, h, .. } => Some([*x, *y, x + w, y + h]),
+                _ => None,
+            });
+        let bounds = covered.reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        });
+        if let Some([left, top, right, bottom]) = bounds {
+            self.mark(
+                layer,
+                start,
+                elements.len(),
+                [left, top, right - left, bottom - top],
+            );
+        }
     }
 }
 
@@ -748,7 +792,9 @@ pub fn build_hud(
 
     // TODO: vanilla also hides it for the F3 3D-crosshair entry.
     if first_person && (game_mode != 3 || spectator_crosshair) {
+        let crosshair_start = elements.len();
         build_crosshair(elements, screen_w, screen_h, cx, cy, gs, attack);
+        layout.mark_drawn(HudLayer::Crosshair, elements, crosshair_start);
     }
 
     // The bar geometry also anchors the status rows and XP bar below.
@@ -905,11 +951,16 @@ pub fn build_hud(
     }
 
     if !screen_shows_effects {
+        let effects_start = elements.len();
         build_effect_icons(elements, screen_w, gs, effects);
+        layout.mark_drawn(HudLayer::Effects, elements, effects_start);
     }
 
+    let boss_start = elements.len();
     build_boss_bars(elements, screen_w, screen_h, gs, boss_bars);
+    layout.mark_drawn(HudLayer::BossBars, elements, boss_start);
 
+    let scoreboard_start = elements.len();
     build_scoreboard(
         elements,
         screen_w,
@@ -919,6 +970,7 @@ pub fn build_hud(
         text_width_fn,
         spans_width_fn,
     );
+    layout.mark_drawn(HudLayer::Scoreboard, elements, scoreboard_start);
 
     let status_bar_y = (hotbar_y - (XP_BAR_H + 1.0 + 2.0) * gs).round();
     // Vanilla Hud shares one Random across heart jitter, food shake and bubble
@@ -932,7 +984,10 @@ pub fn build_hud(
         let absorption_halves = absorption.ceil().max(0.0) as i32;
         let hearts = heart_layout(max_health, health, absorption_halves);
         let hearts_start = elements.len();
-        build_hearts(
+        let regen_index = effects
+            .has("regeneration")
+            .then(|| (tick % (hearts.max_health + 5.0).ceil() as u64) as i32);
+        let heart_offsets = build_hearts(
             elements,
             hotbar_x,
             status_bar_y,
@@ -940,14 +995,16 @@ pub fn build_hud(
             health,
             absorption_halves,
             hardcore,
+            regen_index,
             &mut hud_rng,
             gs,
         );
-        layout.mark(
+        layout.mark_icons(
             HudLayer::HealthBar,
             hearts_start,
             elements.len(),
             status_row_bounds(hotbar_x, status_bar_y, gs),
+            heart_offsets,
         );
         // Mount hearts replace the food bar (vanilla extractPlayerHealth).
         // TODO: food shake consumes from hud_rng between hearts and bubbles in
@@ -1003,6 +1060,7 @@ pub fn build_hud(
     if let Some((vehicle_hp, _)) = vehicle_health
         && vehicle_hearts > 0
     {
+        let vehicle_start = elements.len();
         build_vehicle_hearts(
             elements,
             hotbar_x + hotbar_w,
@@ -1011,6 +1069,7 @@ pub fn build_hud(
             vehicle_hp,
             gs,
         );
+        layout.mark_drawn(HudLayer::VehicleHearts, elements, vehicle_start);
     }
 
     let bar_w = XP_BAR_W * gs;
@@ -1606,6 +1665,7 @@ fn build_crosshair(
 }
 
 struct HeartLayout {
+    max_health: f32,
     health_containers: i32,
     absorption_containers: i32,
     rows: i32,
@@ -1619,6 +1679,7 @@ fn heart_layout(max_health: f32, health: f32, absorption_halves: i32) -> HeartLa
     let health_containers = (max_health as f64 / 2.0).ceil() as i32;
     let rows = ((max_health + absorption_halves as f32) / 2.0 / 10.0).ceil() as i32;
     HeartLayout {
+        max_health,
         health_containers,
         absorption_containers: (absorption_halves as f64 / 2.0).ceil() as i32,
         rows,
@@ -1679,20 +1740,27 @@ fn build_hearts(
     health: f32,
     absorption_halves: i32,
     hardcore: bool,
+    regen_index: Option<i32>,
     rng: &mut crate::util::JavaRandom,
     gs: f32,
-) {
+) -> Vec<i32> {
     let icon_size = ICON_SIZE * gs;
     let current_health = health.ceil().max(0.0) as i32;
     let max_health_halves = layout.health_containers * 2;
-    for i in (0..layout.health_containers + layout.absorption_containers).rev() {
+    let containers = layout.health_containers + layout.absorption_containers;
+    let mut animation = vec![0; usize::try_from(containers).unwrap_or(0)];
+    for i in (0..containers).rev() {
         let x = (x_left + (i % 10 * 8) as f32 * gs).round();
         let mut y_off = -(i / 10 * layout.row_height);
+        let mut wobble = 0;
         if current_health + absorption_halves <= 4 {
-            y_off += rng.next_int(2);
+            wobble += rng.next_int(2);
         }
-        // TODO: regen wave (i < health_containers && i == heart_offset_index
-        // => y_off -= 2) once mob effects are tracked.
+        if i < layout.health_containers && regen_index == Some(i) {
+            wobble -= 2;
+        }
+        animation[i as usize] = wobble;
+        y_off += wobble;
         let y = (y_row_bottom - icon_size + y_off as f32 * gs).round();
         let mut push = |sprite| {
             elements.push(MenuElement::Image {
@@ -1718,6 +1786,7 @@ fn build_hearts(
             push(HeartType::Normal.sprite(hardcore, halves + 1 == current_health));
         }
     }
+    animation
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1939,11 +2008,16 @@ fn facing(y_rot_deg: f32) -> (&'static str, &'static str) {
 mod tests {
     use super::*;
 
-    fn heart_sprites(hardcore: bool, health: f32, absorption_halves: i32) -> Vec<SpriteId> {
+    fn draw_hearts(
+        hardcore: bool,
+        health: f32,
+        absorption_halves: i32,
+        regen_index: Option<i32>,
+    ) -> (Vec<MenuElement>, Vec<i32>) {
         let layout = heart_layout(20.0, health, absorption_halves);
         let mut elements = Vec::new();
         let mut rng = crate::util::JavaRandom::new(0);
-        build_hearts(
+        let animation = build_hearts(
             &mut elements,
             0.0,
             0.0,
@@ -1951,10 +2025,33 @@ mod tests {
             health,
             absorption_halves,
             hardcore,
+            regen_index,
             &mut rng,
             1.0,
         );
-        elements
+        (elements, animation)
+    }
+
+    #[test]
+    fn the_regeneration_wave_lifts_one_health_heart() {
+        let (_, animation) = draw_hearts(false, 20.0, 0, Some(3));
+        assert_eq!(animation, [0, 0, 0, -2, 0, 0, 0, 0, 0, 0]);
+        let (_, animation) = draw_hearts(false, 20.0, 4, Some(11));
+        assert!(animation.iter().all(|offset| *offset == 0));
+    }
+
+    #[test]
+    fn hearts_jitter_only_at_four_halves_or_less() {
+        let (_, calm) = draw_hearts(false, 6.0, 0, None);
+        assert!(calm.iter().all(|offset| *offset == 0));
+        let (_, shaking) = draw_hearts(false, 4.0, 0, None);
+        assert!(shaking.iter().all(|offset| (0..2).contains(offset)));
+        assert!(shaking.contains(&1));
+    }
+
+    fn heart_sprites(hardcore: bool, health: f32, absorption_halves: i32) -> Vec<SpriteId> {
+        draw_hearts(hardcore, health, absorption_halves, None)
+            .0
             .into_iter()
             .filter_map(|e| match e {
                 MenuElement::Image { sprite, .. } => Some(sprite),
