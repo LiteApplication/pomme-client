@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use pomme_block::BlockState;
 use pomme_mods::{
     BlockChange, ChatMessage, EntitySpawn, Hook, KeyState, KeybindDecl, Manifest, ModEvent,
-    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth, REGISTER_CHANNEL, UNREGISTER_CHANNEL,
-    decode_channels,
+    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth, REGISTER_CHANNEL, ReloadReport,
+    StagedReload, UNREGISTER_CHANNEL, decode_channels,
 };
 use pomme_protocol::serverbound::GamePacket;
 
@@ -12,6 +14,7 @@ use crate::app::core::AppCore;
 use crate::app::input::{
     DisplayText, DynamicActionDef, InputKey, InputState, KeyBindings, KeybindCategory, ModActionId,
 };
+use crate::app::mod_hud::ModSprites;
 use crate::audio::AudioEngine;
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
@@ -174,6 +177,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .collect(),
             depends: depends(entry.manifest),
             capabilities: mods.capabilities(&entry.manifest.id),
+            reload_error: entry.reload_error.map(str::to_owned),
         })
         .collect();
     rows.extend(mods.inactive().map(|entry| ModRow {
@@ -190,6 +194,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         settings: Vec::new(),
         depends: depends(entry.manifest),
         capabilities: mods.capabilities(&entry.manifest.id),
+        reload_error: entry.reload_error.map(str::to_owned),
     }));
     rows.extend(mods.load_failures().iter().map(|failure| ModRow {
         id: failure.id.clone(),
@@ -200,6 +205,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         settings: Vec::new(),
         depends: Vec::new(),
         capabilities: Vec::new(),
+        reload_error: mods.reload_error(&failure.id).map(str::to_owned),
     }));
     rows.sort_by_key(|row| row.name.to_lowercase());
 
@@ -317,6 +323,10 @@ pub fn apply_mod_requests(core: &mut AppCore) {
                 .set_host_grant(&id, &host, state)
                 .map(|restart| restart_mod(core, &id, restart))
                 .map_err(|error| error.to_string()),
+            ModRequest::Reload(id) => {
+                core.mod_reloads.request(id);
+                Ok(())
+            }
             ModRequest::Move { hook, id, earlier } => core
                 .mods
                 .move_in_order(hook, &id, earlier)
@@ -335,6 +345,100 @@ pub fn apply_mod_requests(core: &mut AppCore) {
     core.menu.set_mod_notice(notice);
     apply_playback(&core.audio, &mut core.mods);
     sync_mod_list(core);
+}
+
+/// The reloads of mods that were asked for or are being compiled, each on its
+/// own thread so a large module does not stall the frame.
+#[derive(Default)]
+pub struct ModReloads {
+    waiting: Vec<String>,
+    running: HashMap<String, Receiver<StagedReload>>,
+}
+
+impl ModReloads {
+    /// Asks for a mod to be reloaded; asking again while it compiles reloads
+    /// it once more afterwards.
+    pub fn request(&mut self, id: String) {
+        if !self.waiting.contains(&id) {
+            self.waiting.push(id);
+        }
+    }
+
+    fn start(&mut self, mods: &ModHost) {
+        for id in std::mem::take(&mut self.waiting) {
+            if self.running.contains_key(&id) {
+                self.waiting.push(id);
+                continue;
+            }
+            match mods.reload_job(&id) {
+                Ok(job) => {
+                    let (sender, receiver) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = sender.send(job.run());
+                    });
+                    self.running.insert(id, receiver);
+                }
+                Err(error) => tracing::warn!("Mod {id} cannot be reloaded: {error}"),
+            }
+        }
+    }
+
+    fn finished(&mut self) -> Vec<StagedReload> {
+        let mut done = Vec::new();
+        self.running
+            .retain(|id, receiver| match receiver.try_recv() {
+                Ok(staged) => {
+                    done.push(staged);
+                    false
+                }
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => {
+                    tracing::warn!("The reload of mod {id} stopped without an answer");
+                    false
+                }
+            });
+        done
+    }
+}
+
+/// Puts a compiled reload in place. The mod that runs after it gets its
+/// keybinds registered again, so what it had pressed is gone and the player's
+/// own bindings stay, and its drawn images are loaded again. A reload that
+/// failed leaves the running mod as it was.
+pub fn finish_reload(
+    input: &mut InputState,
+    sprites: &mut ModSprites,
+    mods: &mut ModHost,
+    staged: StagedReload,
+) -> Option<ReloadReport> {
+    let id = staged.id().to_owned();
+    let report = mods.finish_reload(staged).ok()?;
+    if report.running {
+        input.unregister_dynamic_namespace(&id);
+        register_keybinds_of(&mut input.key_bindings, mods, |mod_id| mod_id == id);
+        sprites.forget_mod(&id);
+    }
+    tracing::info!("Reloaded mod {id} {}", report.version);
+    Some(report)
+}
+
+/// Reloads the mods whose package changed on disk or that the player asked
+/// to reload, once their new code has compiled.
+pub fn update_mods(core: &mut AppCore) {
+    if let Some(watcher) = &mut core.mod_watch {
+        for id in core.mods.mods_at(&watcher.poll()) {
+            core.mod_reloads.request(id);
+        }
+    }
+    core.mod_reloads.start(&core.mods);
+    for staged in core.mod_reloads.finished() {
+        finish_reload(
+            &mut core.input,
+            &mut core.mod_sprites,
+            &mut core.mods,
+            staged,
+        );
+    }
 }
 
 /// Starts a mod over when taking back a permission left it holding sockets.
@@ -537,6 +641,40 @@ mod tests {
 
     fn decl(json: &str) -> KeybindDecl {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn asking_for_a_reload_twice_queues_it_once_and_an_unknown_mod_starts_nothing() {
+        let mut reloads = ModReloads::default();
+        reloads.request("cam".to_owned());
+        reloads.request("cam".to_owned());
+        assert_eq!(reloads.waiting, ["cam"]);
+        reloads.start(&ModHost::default());
+        assert!(reloads.waiting.is_empty());
+        assert!(reloads.running.is_empty());
+        assert!(reloads.finished().is_empty());
+    }
+
+    #[test]
+    fn a_reload_asked_for_while_one_compiles_waits_for_it() {
+        let mut reloads = ModReloads::default();
+        let (_sender, receiver) = mpsc::channel();
+        reloads.running.insert("cam".to_owned(), receiver);
+        reloads.request("cam".to_owned());
+        reloads.start(&ModHost::default());
+        assert_eq!(reloads.waiting, ["cam"]);
+        assert!(reloads.finished().is_empty());
+        assert_eq!(reloads.running.len(), 1);
+    }
+
+    #[test]
+    fn a_reload_whose_thread_died_is_dropped() {
+        let mut reloads = ModReloads::default();
+        let (sender, receiver) = mpsc::channel::<StagedReload>();
+        reloads.running.insert("cam".to_owned(), receiver);
+        drop(sender);
+        assert!(reloads.finished().is_empty());
+        assert!(reloads.running.is_empty());
     }
 
     #[test]

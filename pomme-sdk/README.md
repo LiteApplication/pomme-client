@@ -105,9 +105,9 @@ cargo install --path pomme-cargo
   mod into `<profile>/mods/<id>/` (default `target/pomme/dev-profile`) and starts the
   client with `--game-dir` on that profile. The client is `--client`, `$POMME_CLIENT` or
   `pomme-client`. Its output, with the mod's log, is the command's output. When you save
-  the manifest, the crate or an asset, it rebuilds and **restarts** the client: Pomme has
-  no hot reload yet, so a restart is how a change shows. A failed build keeps the running
-  client and prints the error.
+  the manifest, the crate or an asset, it rebuilds and installs the package again, and
+  the client (started with `--watch-mods`) **reloads** the mod without restarting, see
+  Hot reload. A failed build keeps the running client and prints the error.
 
 ## Signing
 
@@ -426,6 +426,37 @@ Queues are bounded and a message is at most 1 MiB. Every call into a mod, in any
 by its fuel or after 500 ms of wall-clock time, whichever comes first, and a worker that traps or
 overruns disables the whole mod.
 
+## Hot reload
+
+A mod can be replaced without leaving the game. Start the client with `--watch-mods`
+(`cargo pomme run` does) and it reloads a mod when its package, a folder or a zip in
+the profile's `mods` folder, has been quiet for 400 ms; the Reload button on a mod's
+page in the Mods screen does the same. The package is read and compiled on another
+thread, the new version then starts beside the running one and takes its place once it
+has run `register` (and `join`, in a world). The old version hears `unload` last, so
+anything it writes to shared state or files while unloading lands after what the new
+version read in `register`.
+
+- Kept: `/data` (open files are closed with the old instance), settings, the config
+  file, grants, trust, the chain order and the call timings, and the payload connection
+  state. A mod that was turned off, or waits for another, is only checked.
+- Fresh: the instance (its globals, listeners and registered events), its workers (their
+  queued messages are dropped) and its keybinds: what the keys had done is gone, the
+  player's own bindings stay.
+- State segments: a segment whose layout is unchanged keeps its bytes and revision; one
+  whose layout changed keeps the fields that still exist (same name and type), or is
+  zeroed when none does; new segments start as at load and removed ones go away.
+- A failed reload keeps the old version running and says why on the Mods screen: a package
+  that cannot be read, a changed id, a module that does not compile, a version the
+  mods that depend on it do not accept, a failed `register`.
+- A mod that failed to load starts at the next reload of its package.
+- A reload that changes the payload channels a mod uses takes effect at the next
+  connection. Dynamic blocks keep their ids across a reload while their properties do
+  not change, and otherwise keep the old properties until a rejoin (the host side is
+  `BlockDefinitions::reload_blocks`; no mod can register blocks yet).
+- Not reloaded: the images a mod drew before are loaded again the next time it draws
+  them; a new package dropped into the folder is found at the next start.
+
 ## Tests
 
 ```sh
@@ -435,9 +466,9 @@ just mod-sdk-test
 runs the compile-fail tests for the macros and integration tests that build the examples
 (`freecam`, `appleskin`, `capabilities`, `payloads`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
-with its signature checked, and the `run` loop against a fake client.
+with its signature checked, the `run` loop against a fake client, and `tests/reload.rs`, which reloads the counter and freecam examples.
 
 ## Not yet
 
-Hot reload (`cargo pomme run` restarts the client), `#[block]`, a
+`#[block]`, a
 host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.

@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use std::{fs, io};
@@ -29,9 +29,10 @@ use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
 use crate::payload::{self, ModPayloads, OutgoingPayload};
-use crate::segments::{self, Readable, Segments};
+use crate::segments::{self, Readable, Replaced, Segments};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
+use crate::state::StateDecl;
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
@@ -39,8 +40,10 @@ use crate::wasi::{self, ModWasi, Mounts};
 use crate::workers::{self, Peers, WorkerEnv, WorkerLink, WorkerSeed, WorkerSet};
 
 mod grants;
+mod reload;
 
 pub use grants::{Access, CapabilityStatus, GrantError};
+pub use reload::{ReloadError, ReloadJob, ReloadReport, StagedReload};
 
 use crate::manifest::MAIN_INSTANCE;
 
@@ -355,15 +358,55 @@ type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
 type MessageFunc = TypedFunc<(String, Vec<u8>), ()>;
 
 /// A mod's segments in the host's registry, saved and removed when the mod
-/// goes.
+/// goes, unless it was released to a newer version of itself.
 struct Registered {
     segments: Arc<Segments>,
     id: String,
+    armed: bool,
+}
+
+impl Registered {
+    fn start(segments: &Arc<Segments>, id: &str, decls: &[StateDecl], file: PathBuf) -> Self {
+        segments.register(id, decls, file);
+        Self {
+            segments: Arc::clone(segments),
+            id: id.to_owned(),
+            armed: true,
+        }
+    }
+
+    /// Registers the segments of a new version of a running mod. The guard
+    /// does nothing until `arm`, so a version that fails to start leaves
+    /// what `restore` puts back.
+    fn replace(
+        segments: &Arc<Segments>,
+        id: &str,
+        decls: &[StateDecl],
+        file: PathBuf,
+    ) -> (Self, Replaced) {
+        let replaced = segments.replace(id, decls, file);
+        let guard = Self {
+            segments: Arc::clone(segments),
+            id: id.to_owned(),
+            armed: false,
+        };
+        (guard, replaced)
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn release(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.segments.unregister(&self.id);
+        if self.armed {
+            self.segments.unregister(&self.id);
+        }
     }
 }
 
@@ -390,7 +433,7 @@ struct LoadedMod {
     disabled: Option<String>,
     timings: Timings,
     verification: Verification,
-    _registered: Registered,
+    registered: Registered,
 }
 
 /// One loaded mod as the future mod list shows it.
@@ -402,10 +445,19 @@ pub struct ModEntry<'a> {
     pub settings: &'a ModSettings,
     /// What the package's `signature.json` showed at load. It grants nothing.
     pub verification: &'a Verification,
+    /// Why the last reload was refused; the version that runs is the one
+    /// before it. Cleared by the next reload that works.
+    pub reload_error: Option<&'a str>,
 }
 
 impl LoadedMod {
-    fn load(env: &LoadEnv<'_>, package: ModPackage, readable: Readable) -> wasmtime::Result<Self> {
+    fn load(
+        env: &LoadEnv<'_>,
+        package: ModPackage,
+        component: Component,
+        readable: Readable,
+        registered: Registered,
+    ) -> wasmtime::Result<Self> {
         let LoadEnv {
             runtime,
             storage,
@@ -438,7 +490,6 @@ impl LoadedMod {
             declared,
             matches!(verification, Verification::Invalid(_)),
         );
-        let component = Component::new(&runtime.engine, package.read_wasm()?)?;
         let pre = runtime.linker(declared)?.instantiate_pre(&component)?;
         let data = storage.data_dir(id);
         fs::create_dir_all(&data)?;
@@ -462,11 +513,6 @@ impl LoadedMod {
         for keybind in &package.manifest.keybinds {
             keys.declare(&keybind.id);
         }
-        segments.register(id, &package.manifest.state, storage.state_file(id));
-        let registered = Registered {
-            segments: Arc::clone(segments),
-            id: id.to_owned(),
-        };
         let (peers, queues) = WorkerSet::channels(&package.manifest.workers);
         let seed = WorkerSeed {
             id: id.to_owned(),
@@ -598,7 +644,7 @@ impl LoadedMod {
             peers,
             workers,
             budgets: Arc::clone(budgets),
-            _registered: registered,
+            registered,
             lifecycle,
             view,
             input,
@@ -622,6 +668,14 @@ impl LoadedMod {
 
     fn is_disabled(&self) -> bool {
         self.disabled.is_some()
+    }
+
+    /// Tells the mod's channels which ones the server announced and whether
+    /// the connection is up.
+    fn sync_connection(&mut self, announced: &HashSet<String>, connected: bool) {
+        let payloads = &mut self.store.data_mut().payloads;
+        payloads.set_registered(announced);
+        payloads.set_connected(connected);
     }
 
     /// Mounts `/world` at the folder for `world`, or unmounts it.
@@ -820,6 +874,32 @@ struct Runtime {
     engine: Engine,
 }
 
+fn compile(engine: &Engine, package: &ModPackage) -> wasmtime::Result<Component> {
+    Component::new(engine, package.read_wasm()?)
+}
+
+/// Compiles the packages side by side, a batch per available core.
+fn compile_all(engine: &Engine, packages: &[&ModPackage]) -> Vec<wasmtime::Result<Component>> {
+    let width = std::thread::available_parallelism().map_or(1, usize::from);
+    packages
+        .chunks(width)
+        .flat_map(|batch| {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = batch
+                    .iter()
+                    .map(|package| scope.spawn(|| compile(engine, package)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|job| {
+                        job.join()
+                            .unwrap_or_else(|_| Err(wasmtime::format_err!("the compiler panicked")))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
 impl Runtime {
     /// The imports a mod may use: the base ones, and the interfaces of the
     /// capabilities its manifest declares.
@@ -859,6 +939,8 @@ pub struct InactiveEntry<'a> {
     pub manifest: &'a Manifest,
     pub source: &'a ModSource,
     pub verification: &'a Verification,
+    /// Why the last reload was refused.
+    pub reload_error: Option<&'a str>,
     /// Whether the player turned the mod off.
     pub turned_off: bool,
     /// Why the connection's server turned the mod away, until it ends.
@@ -914,6 +996,8 @@ pub struct ModHost {
     budgets: SharedBudgets,
     segments: Arc<Segments>,
     ticks_since_flush: u32,
+    connected: bool,
+    reload_errors: HashMap<String, String>,
 }
 
 impl ModHost {
@@ -960,6 +1044,8 @@ impl ModHost {
             budgets: SharedBudgets::default(),
             segments: Arc::default(),
             ticks_since_flush: 0,
+            connected: false,
+            reload_errors: HashMap::new(),
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -968,7 +1054,7 @@ impl ModHost {
             return host;
         }
         host.runtime = Self::runtime();
-        let started = host.load_packages(packages);
+        let started = host.load_packages(packages, HashMap::new());
         host.start(&started);
         host
     }
@@ -1051,7 +1137,28 @@ impl ModHost {
     /// Loads each package in turn, so that a mod comes after the mods it
     /// requires. One the player turned off, or whose requirement is off, stays
     /// inactive; one that fails is reported. Returns the ids that loaded.
-    fn load_packages(&mut self, packages: Vec<ModPackage>) -> HashSet<String> {
+    fn load_packages(
+        &mut self,
+        packages: Vec<ModPackage>,
+        mut compiled: HashMap<String, wasmtime::Result<Component>>,
+    ) -> HashSet<String> {
+        if let Some(runtime) = &self.runtime {
+            let wanted: Vec<&ModPackage> = packages
+                .iter()
+                .filter(|package| {
+                    let id = &package.manifest.id;
+                    !compiled.contains_key(id)
+                        && !self.disabled.contains(id)
+                        && !self.refused.contains_key(id)
+                })
+                .collect();
+            let results = compile_all(&runtime.engine, &wanted);
+            let ids: Vec<String> = wanted
+                .iter()
+                .map(|package| package.manifest.id.clone())
+                .collect();
+            compiled.extend(ids.into_iter().zip(results));
+        }
         let mut started = HashSet::new();
         for package in packages {
             let id = package.manifest.id.clone();
@@ -1100,7 +1207,19 @@ impl ModHost {
                 budgets: &self.budgets,
                 segments: &self.segments,
             };
-            match LoadedMod::load(&env, package, readable) {
+            let component = compiled
+                .remove(&id)
+                .unwrap_or_else(|| compile(&runtime.engine, &package));
+            let loaded = component.and_then(|component| {
+                let registered = Registered::start(
+                    &self.segments,
+                    &id,
+                    &package.manifest.state,
+                    storage.state_file(&id),
+                );
+                LoadedMod::load(&env, package, component, readable, registered)
+            });
+            match loaded {
                 Ok(loaded) => {
                     self.mods.push(loaded);
                     started.insert(id);
@@ -1124,6 +1243,9 @@ impl ModHost {
     /// and, while a world is joined, mounts it for them and tells them `join`.
     fn start(&mut self, started: &HashSet<String>) {
         self.rebuild_chains();
+        for loaded in self.mods.iter_mut().filter(|m| started.contains(m.id())) {
+            loaded.sync_connection(&self.server_channels, self.connected);
+        }
         self.notify_where(Lifecycle::Register, |id| started.contains(id));
         if let Some(world) = self.world.clone() {
             for loaded in self.mods.iter_mut().filter(|m| started.contains(m.id())) {
@@ -1361,6 +1483,7 @@ impl ModHost {
             disabled: loaded.disabled.as_deref(),
             settings: &loaded.store.data().settings,
             verification: &loaded.verification,
+            reload_error: self.reload_error(loaded.id()),
         })
     }
 
@@ -1533,7 +1656,7 @@ impl ModHost {
         let mut loaded = Vec::new();
         loop {
             let packages = waiting.drain(..).map(|inactive| inactive.package).collect();
-            let started = self.load_packages(packages);
+            let started = self.load_packages(packages, HashMap::new());
             let progressed = !started.is_empty();
             self.start(&started);
             loaded.extend(
@@ -1557,6 +1680,7 @@ impl ModHost {
             manifest: &inactive.package.manifest,
             source: &inactive.package.source,
             verification: &inactive.verification,
+            reload_error: self.reload_error(&inactive.package.manifest.id),
             turned_off: self.disabled.contains(&inactive.package.manifest.id),
             refused: self
                 .refused
@@ -1816,6 +1940,7 @@ impl ModHost {
 
     /// A connection reached its login: payloads can be sent.
     pub fn connection_started(&mut self) {
+        self.connected = true;
         for loaded in &mut self.mods {
             loaded.store.data_mut().payloads.set_connected(true);
         }
@@ -1832,6 +1957,7 @@ impl ModHost {
     /// refused.
     pub fn end_connection(&mut self) -> bool {
         let refused = !self.refused.is_empty();
+        self.connected = false;
         self.refused.clear();
         self.forget_server_channels();
         for loaded in &mut self.mods {
@@ -1878,6 +2004,7 @@ mod tests {
     use crate::keys::SecretKey;
     use crate::manifest::Manifest;
     use crate::order::ORDER_FILE;
+    use crate::segments::SegmentChange;
     use crate::signature::{InvalidSignature, SIGNATURE_FILE, sign_package};
     use crate::storage::DEFAULT_QUOTA_BYTES;
 
@@ -2006,13 +2133,19 @@ mod tests {
         let json = format!(
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":[{hooks}]{extra}}}"#
         );
+        folder_package(root, &json)
+    }
+
+    fn folder_package(root: PathBuf, json: &str) -> ModPackage {
+        let json = targeting_the_api(json);
+        std::fs::write(root.join("pomme.mod.json"), &json).unwrap();
         ModPackage {
-            manifest: manifest_targeting_the_api(&json),
+            manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(root),
         }
     }
 
-    fn manifest_targeting_the_api(json: &str) -> Manifest {
+    fn targeting_the_api(json: &str) -> String {
         let mut manifest: serde_json::Value = serde_json::from_str(json).unwrap();
         manifest
             .as_object_mut()
@@ -2022,7 +2155,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .insert(HOST_API_ID.to_owned(), "1.*".into());
-        Manifest::parse(&manifest.to_string()).unwrap()
+        manifest.to_string()
     }
 
     fn new_host(dir: &Path, packages: Vec<ModPackage>) -> ModHost {
@@ -2967,10 +3100,7 @@ mod tests {
         let json = format!(
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm"{manifest_extra}}}"#
         );
-        ModPackage {
-            manifest: manifest_targeting_the_api(&json),
-            source: ModSource::Folder(root),
-        }
+        folder_package(root, &json)
     }
 
     const MANIFEST_WITH_KEYS_AND_SETTINGS: &str = r#",
@@ -3963,5 +4093,303 @@ mod tests {
         host.receive_payload("qol:anything", b"x");
         assert!(host.take_payloads().is_empty());
         assert!(!host.mods[0].is_disabled());
+    }
+
+    fn set_version(dir: &Path, id: &str, version: &str) {
+        let file = dir.join(id).join("pomme.mod.json");
+        let json = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            file,
+            json.replace(r#""version":"1.0.0""#, &format!(r#""version":"{version}""#)),
+        )
+        .unwrap();
+    }
+
+    fn calls_of(host: &ModHost, id: &str, hook: Hook) -> u64 {
+        host.timings()
+            .find(|t| t.mod_id == id && t.kind == CallKind::Hook(hook))
+            .map_or(0, |t| t.stats.calls)
+    }
+
+    #[test]
+    fn a_reload_runs_the_new_version_and_keeps_the_chain_and_the_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                view_mod(dir.path(), "aa", "", &add_x(1.0)),
+                view_mod(dir.path(), "bb", "", &double_x()),
+            ],
+        );
+        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "bb"]);
+        assert_eq!(view_x(&mut host), 4.0);
+        view_mod(dir.path(), "aa", "", &add_x(10.0));
+        let report = host.reload("aa").unwrap();
+        assert_eq!((report.id.as_str(), report.running), ("aa", true));
+        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "bb"]);
+        assert_eq!(view_x(&mut host), 22.0);
+        assert_eq!(calls_of(&host, "aa", Hook::BuildView), 2);
+        assert_eq!(host.reload_error("aa"), None);
+    }
+
+    #[test]
+    fn a_reload_unloads_the_old_version_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ModHost::new(
+            vec![logging_mod(dir.path(), "solo", "")],
+            &storage_in(dir.path()),
+        );
+        assert_eq!(unload_logs(|| drop(host.reload("solo").unwrap())), ["solo"]);
+        assert_eq!(host.entries().count(), 1);
+    }
+
+    #[test]
+    fn a_new_version_that_traps_in_register_leaves_the_old_one_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "aa", "", &add_x(1.0))],
+        );
+        let broken = Wasm {
+            view: Some(SET_VIEW),
+            trap_in_lifecycle: Some("register"),
+            ..Wasm::default()
+        };
+        package(dir.path(), "aa", r#""build_view""#, &broken);
+        let error = host.reload("aa").unwrap_err();
+        assert!(matches!(error, ReloadError::Start(_)), "{error}");
+        assert_eq!(host.reload_error("aa"), Some(error.to_string().as_str()));
+        assert_eq!(view_x(&mut host), 2.0);
+        assert!(!host.mods[0].is_disabled());
+
+        view_mod(dir.path(), "aa", "", &add_x(5.0));
+        host.reload("aa").unwrap();
+        assert_eq!(host.reload_error("aa"), None);
+        assert_eq!(view_x(&mut host), 6.0);
+    }
+
+    #[test]
+    fn a_new_version_that_does_not_compile_or_registers_an_error_keeps_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "aa", "", &add_x(1.0))],
+        );
+        std::fs::write(dir.path().join("aa/mod.wasm"), b"not wasm").unwrap();
+        assert!(matches!(host.reload("aa"), Err(ReloadError::Compile(_))));
+        let refusing = Wasm {
+            view: Some(SET_VIEW),
+            register_error: Some("boom"),
+            ..Wasm::default()
+        };
+        package(dir.path(), "aa", r#""build_view""#, &refusing);
+        let error = host.reload("aa").unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}");
+        assert_eq!(view_x(&mut host), 2.0);
+    }
+
+    #[test]
+    fn a_package_that_changed_its_id_or_is_unknown_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "aa", "", &add_x(1.0))],
+        );
+        assert!(matches!(host.reload("ghost"), Err(ReloadError::Unknown(_))));
+        let file = dir.path().join("aa/pomme.mod.json");
+        let json = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, json.replace(r#""id":"aa""#, r#""id":"zz""#)).unwrap();
+        assert!(matches!(host.reload("aa"), Err(ReloadError::IdChanged(id)) if id == "zz"));
+        assert_eq!(view_x(&mut host), 2.0);
+    }
+
+    #[test]
+    fn a_new_version_must_keep_the_range_its_dependents_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                view_mod(dir.path(), "lib", "", &add_x(1.0)),
+                view_mod(
+                    dir.path(),
+                    "app",
+                    r#","depends":{"lib":"1.*"}"#,
+                    &add_x(1.0),
+                ),
+            ],
+        );
+        set_version(dir.path(), "lib", "2.0.0");
+        let error = host.reload("lib").unwrap_err();
+        assert!(matches!(error, ReloadError::Requirement(_)), "{error}");
+        assert!(error.to_string().contains("app"), "{error}");
+        view_mod(dir.path(), "lib", "", &add_x(1.0));
+        set_version(dir.path(), "lib", "1.4.0");
+        assert!(host.reload("lib").unwrap().running);
+        let version = host.entries().find(|e| e.manifest.id == "lib").unwrap();
+        assert_eq!(version.manifest.version.to_string(), "1.4.0");
+    }
+
+    #[test]
+    fn a_new_version_is_checked_against_what_it_depends_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                view_mod(dir.path(), "lib", "", &add_x(1.0)),
+                view_mod(dir.path(), "app", "", &add_x(1.0)),
+            ],
+        );
+        view_mod(
+            dir.path(),
+            "app",
+            r#","depends":{"ghost":"*"}"#,
+            &add_x(1.0),
+        );
+        assert!(matches!(
+            host.reload("app"),
+            Err(ReloadError::Requirement(_))
+        ));
+        let mut ids = running(&host);
+        ids.sort_unstable();
+        assert_eq!(ids, ["app", "lib"]);
+    }
+
+    #[test]
+    fn a_reload_reports_what_became_of_each_state_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = |layout: &str| format!(r#","state":[{{"name":"totals","layout":{layout}}}]"#);
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(
+                dir.path(),
+                "aa",
+                &state(r#"[["ticks","u64"]]"#),
+                &add_x(1.0),
+            )],
+        );
+        let fingerprint = host.mods[0].package.manifest.state[0].fingerprint();
+        let ticks = 7_u64.to_le_bytes().to_vec();
+        host.segments
+            .write("aa", "totals", &fingerprint, 0, ticks.clone())
+            .unwrap();
+        let reload = |host: &mut ModHost, extra: &str| {
+            view_mod(dir.path(), "aa", extra, &add_x(1.0));
+            host.reload("aa").unwrap().segments
+        };
+        let kept = reload(&mut host, &state(r#"[["ticks","u64"]]"#));
+        assert_eq!(kept, [("totals".to_owned(), SegmentChange::Kept)]);
+        assert_eq!(host.state_snapshot("aa", "totals"), Some(ticks.clone()));
+
+        let wider = reload(&mut host, &state(r#"[["ticks","u64"],["sum","u64"]]"#));
+        assert_eq!(wider, [("totals".to_owned(), SegmentChange::Migrated)]);
+        assert_eq!(
+            host.state_snapshot("aa", "totals"),
+            Some([ticks, 0_u64.to_le_bytes().to_vec()].concat())
+        );
+
+        let reset = reload(&mut host, &state(r#"[["other","u8"]]"#));
+        assert_eq!(reset, [("totals".to_owned(), SegmentChange::Reset)]);
+        assert_eq!(host.state_snapshot("aa", "totals"), Some(vec![0]));
+
+        let removed = reload(&mut host, "");
+        assert_eq!(removed, [("totals".to_owned(), SegmentChange::Removed)]);
+        assert_eq!(host.state_snapshot("aa", "totals"), None);
+    }
+
+    #[test]
+    fn a_failed_reload_gives_the_segments_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = r#","state":[{"name":"totals","layout":[["ticks","u64"]]}]"#;
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "aa", state, &add_x(1.0))],
+        );
+        let fingerprint = host.mods[0].package.manifest.state[0].fingerprint();
+        let ticks = 7_u64.to_le_bytes().to_vec();
+        host.segments
+            .write("aa", "totals", &fingerprint, 0, ticks.clone())
+            .unwrap();
+        let broken = Wasm {
+            view: Some(SET_VIEW),
+            trap_in_lifecycle: Some("register"),
+            ..Wasm::default()
+        };
+        package_with(
+            dir.path(),
+            "aa",
+            r#""build_view""#,
+            r#","state":[{"name":"totals","layout":[["other","u8"]]}]"#,
+            &broken,
+        );
+        assert!(host.reload("aa").is_err());
+        assert_eq!(host.state_snapshot("aa", "totals"), Some(ticks));
+    }
+
+    #[test]
+    fn a_mod_that_failed_to_load_starts_after_a_reload_of_a_fixed_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let hollow = Wasm::default();
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "aa", r#""build_view""#, &hollow)],
+        );
+        assert_eq!(host.load_failures().len(), 1);
+        assert!(!host.wants(Hook::BuildView));
+        view_mod(dir.path(), "aa", "", &add_x(1.0));
+        let report = host.reload("aa").unwrap();
+        assert!(report.running);
+        assert!(host.load_failures().is_empty());
+        assert_eq!(view_x(&mut host), 2.0);
+    }
+
+    #[test]
+    fn a_mod_that_is_turned_off_is_checked_and_kept_for_its_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "aa", "", &add_x(1.0))],
+        );
+        host.set_turned_off("aa", true).unwrap();
+        host.unload("aa");
+        view_mod(dir.path(), "aa", "", &add_x(10.0));
+        let report = host.reload("aa").unwrap();
+        assert!(!report.running);
+        assert_eq!(host.entries().count(), 0);
+        host.set_turned_off("aa", false).unwrap();
+        assert_eq!(host.load_enabled(), ["aa"]);
+        assert_eq!(view_x(&mut host), 11.0);
+    }
+
+    #[test]
+    fn a_reload_of_a_mod_mid_connection_keeps_the_announced_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![companion_mod(dir.path(), "copperworks", "")],
+        );
+        host.connection_started();
+        host.server_registered(["copperworks:pipes".to_owned()]);
+        companion_mod(dir.path(), "copperworks", "");
+        host.reload("copperworks").unwrap();
+        assert!(host.refuse_for_server(false).is_empty());
+        assert_eq!(running(&host), ["copperworks"]);
+    }
+
+    #[test]
+    fn mods_at_names_the_mods_whose_package_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = new_host(
+            dir.path(),
+            vec![
+                view_mod(dir.path(), "aa", "", &add_x(1.0)),
+                view_mod(dir.path(), "bb", "", &add_x(1.0)),
+            ],
+        );
+        assert_eq!(host.mods_at(&[dir.path().join("bb")]), ["bb"]);
+        assert_eq!(
+            host.mods_at(&[dir.path().join("bb"), dir.path().join("aa")]),
+            ["aa", "bb"]
+        );
+        assert!(host.mods_at(&[dir.path().join("zz")]).is_empty());
     }
 }

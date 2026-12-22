@@ -64,9 +64,31 @@ impl Slot {
     }
 }
 
-struct ModSegments {
+pub(crate) struct ModSegments {
     slots: HashMap<String, Arc<Slot>>,
     file: PathBuf,
+}
+
+/// What a reload did to one segment of a mod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentChange {
+    /// The layout is the same, so the bytes carried over.
+    Kept,
+    /// The layout changed: fields with the same name and type kept their
+    /// values, the rest start zero.
+    Migrated,
+    /// The layout changed and nothing carried over.
+    Reset,
+    /// New in this version.
+    Added,
+    /// Gone from this version.
+    Removed,
+}
+
+/// The segments a reload replaced, to put back when the reload fails.
+pub(crate) struct Replaced {
+    previous: Option<Arc<ModSegments>>,
+    pub(crate) changes: Vec<(String, SegmentChange)>,
 }
 
 #[derive(Default)]
@@ -115,36 +137,116 @@ fn restored(decl: &StateDecl, saved: Option<&Value>) -> Vec<u8> {
         .unwrap_or_else(|| decl.zero())
 }
 
+fn new_slot(decl: &StateDecl, data: Vec<u8>, dirty: bool) -> Arc<Slot> {
+    Arc::new(Slot {
+        fingerprint: decl.fingerprint(),
+        decl: decl.clone(),
+        cell: Mutex::new(Cell {
+            revision: 0,
+            data,
+            dirty,
+        }),
+    })
+}
+
+fn saved_for(decls: &[StateDecl], file: &Path) -> Map<String, Value> {
+    if decls.iter().any(|decl| decl.persist) {
+        read_saved(file)
+    } else {
+        Map::new()
+    }
+}
+
+fn fresh_slot(decl: &StateDecl, saved: &Map<String, Value>) -> Arc<Slot> {
+    let data = if decl.persist {
+        restored(decl, saved.get(&decl.name))
+    } else {
+        decl.zero()
+    };
+    new_slot(decl, data, false)
+}
+
+/// The slot of `decl` after a reload, and what became of the old one.
+fn carried_slot(decl: &StateDecl, old: &Arc<Slot>) -> (Arc<Slot>, SegmentChange) {
+    if old.fingerprint == decl.fingerprint() && old.decl.persist == decl.persist {
+        return (Arc::clone(old), SegmentChange::Kept);
+    }
+    let data = decl.migrate(&old.decl, &old.lock().data);
+    let kept_a_field = decl
+        .layout
+        .iter()
+        .any(|field| old.decl.layout.contains(field));
+    if kept_a_field && decl.validate(&data).is_ok() {
+        (new_slot(decl, data, decl.persist), SegmentChange::Migrated)
+    } else {
+        (
+            new_slot(decl, decl.zero(), decl.persist),
+            SegmentChange::Reset,
+        )
+    }
+}
+
 impl Segments {
     /// Starts the segments a mod declares, persisted ones from `file`.
     pub(crate) fn register(&self, id: &str, decls: &[StateDecl], file: PathBuf) {
-        let saved = if decls.iter().any(|decl| decl.persist) {
-            read_saved(&file)
-        } else {
-            Map::new()
-        };
+        let saved = saved_for(decls, &file);
         let slots = decls
             .iter()
-            .map(|decl| {
-                let data = if decl.persist {
-                    restored(decl, saved.get(&decl.name))
-                } else {
-                    decl.zero()
-                };
-                let slot = Slot {
-                    fingerprint: decl.fingerprint(),
-                    decl: decl.clone(),
-                    cell: Mutex::new(Cell {
-                        revision: 0,
-                        data,
-                        dirty: false,
-                    }),
-                };
-                (decl.name.clone(), Arc::new(slot))
-            })
+            .map(|decl| (decl.name.clone(), fresh_slot(decl, &saved)))
             .collect();
         self.write_lock()
             .insert(id.to_owned(), Arc::new(ModSegments { slots, file }));
+    }
+
+    /// Swaps in the segments a new version of a running mod declares. A
+    /// segment whose layout did not change keeps its bytes, one whose layout
+    /// did change carries over the fields that still exist, and one that was
+    /// not there starts as `register` would. `restore` undoes it.
+    pub(crate) fn replace(&self, id: &str, decls: &[StateDecl], file: PathBuf) -> Replaced {
+        self.flush(id);
+        let previous = self
+            .mods
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        let saved = saved_for(decls, &file);
+        let mut changes = Vec::new();
+        let slots = decls
+            .iter()
+            .map(|decl| {
+                let (slot, change) = match previous.as_ref().and_then(|p| p.slots.get(&decl.name)) {
+                    Some(old) => carried_slot(decl, old),
+                    None => (fresh_slot(decl, &saved), SegmentChange::Added),
+                };
+                changes.push((decl.name.clone(), change));
+                (decl.name.clone(), slot)
+            })
+            .collect();
+        if let Some(previous) = &previous {
+            changes.extend(
+                previous
+                    .slots
+                    .keys()
+                    .filter(|name| !decls.iter().any(|decl| decl.name == **name))
+                    .map(|name| (name.clone(), SegmentChange::Removed)),
+            );
+        }
+        self.write_lock()
+            .insert(id.to_owned(), Arc::new(ModSegments { slots, file }));
+        Replaced { previous, changes }
+    }
+
+    /// Puts back what `replace` took out.
+    pub(crate) fn restore(&self, id: &str, replaced: Replaced) {
+        match replaced.previous {
+            Some(previous) => {
+                self.write_lock().insert(id.to_owned(), previous);
+            }
+            None => {
+                self.write_lock().remove(id);
+            }
+        }
     }
 
     /// Saves what the mod's persisted segments hold and removes the mod.
@@ -368,6 +470,116 @@ mod tests {
             dir.join("owner.state.json"),
         );
         segments
+    }
+
+    fn named(name: &str, layout: &str, persist: bool) -> StateDecl {
+        serde_json::from_str(&format!(
+            r#"{{"name":"{name}","persist":{persist},"layout":{layout}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn replaced(segments: &Segments, dir: &Path, decls: &[StateDecl]) -> Replaced {
+        segments.replace("owner", decls, dir.join("owner.state.json"))
+    }
+
+    #[test]
+    fn a_reload_keeps_the_bytes_and_revision_of_a_segment_whose_layout_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let decl = decl(LAYOUT, false);
+        let segments = hub(dir.path(), &decl);
+        let fingerprint = decl.fingerprint();
+        segments
+            .write("owner", "cam", &fingerprint, 0, data(2.5, true))
+            .unwrap();
+        let swapped = replaced(&segments, dir.path(), std::slice::from_ref(&decl));
+        assert_eq!(swapped.changes, [("cam".to_owned(), SegmentChange::Kept)]);
+        let now = segments.read("owner", "cam", &fingerprint).unwrap();
+        assert_eq!((now.revision, now.data), (1, data(2.5, true)));
+    }
+
+    #[test]
+    fn a_changed_layout_carries_the_fields_that_remain_and_resets_a_segment_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = decl(LAYOUT, false);
+        let segments = hub(dir.path(), &old);
+        segments
+            .write("owner", "cam", &old.fingerprint(), 0, data(2.5, true))
+            .unwrap();
+        let wider = named("cam", r#"[["x","f64"],["y","f64"]]"#, false);
+        let swapped = replaced(&segments, dir.path(), std::slice::from_ref(&wider));
+        assert_eq!(
+            swapped.changes,
+            [("cam".to_owned(), SegmentChange::Migrated)]
+        );
+        let carried = segments.read("owner", "cam", &wider.fingerprint()).unwrap();
+        assert_eq!(
+            carried.data,
+            [2.5_f64.to_le_bytes(), 0_f64.to_le_bytes()].concat()
+        );
+
+        let unrelated = named("cam", r#"[["z","u8"]]"#, false);
+        let swapped = replaced(&segments, dir.path(), std::slice::from_ref(&unrelated));
+        assert_eq!(swapped.changes, [("cam".to_owned(), SegmentChange::Reset)]);
+        let reset = segments
+            .read("owner", "cam", &unrelated.fingerprint())
+            .unwrap();
+        assert_eq!(reset.data, unrelated.zero());
+    }
+
+    #[test]
+    fn a_reload_reports_added_and_removed_segments_and_restore_puts_the_old_ones_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = decl(LAYOUT, false);
+        let segments = hub(dir.path(), &old);
+        segments
+            .write("owner", "cam", &old.fingerprint(), 0, data(2.5, true))
+            .unwrap();
+        let other = named("other", r#"[["n","u8"]]"#, false);
+        let swapped = replaced(&segments, dir.path(), std::slice::from_ref(&other));
+        assert_eq!(
+            swapped.changes,
+            [
+                ("other".to_owned(), SegmentChange::Added),
+                ("cam".to_owned(), SegmentChange::Removed)
+            ]
+        );
+        assert_eq!(segments.peek("owner", "cam"), None);
+        segments.restore("owner", swapped);
+        assert_eq!(segments.peek("owner", "cam"), Some(data(2.5, true)));
+        assert_eq!(segments.peek("owner", "other"), None);
+    }
+
+    #[test]
+    fn a_reload_flushes_the_persisted_state_first_and_a_new_segment_reads_the_saved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let persisted = named("cam", r#"[["x","f64"]]"#, true);
+        let segments = hub(dir.path(), &persisted);
+        segments
+            .write(
+                "owner",
+                "cam",
+                &persisted.fingerprint(),
+                0,
+                4.0_f64.to_le_bytes().to_vec(),
+            )
+            .unwrap();
+        let both = [persisted.clone(), named("extra", r#"[["n","u8"]]"#, true)];
+        let swapped = replaced(&segments, dir.path(), &both);
+        assert_eq!(
+            swapped.changes,
+            [
+                ("cam".to_owned(), SegmentChange::Kept),
+                ("extra".to_owned(), SegmentChange::Added)
+            ]
+        );
+        assert!(dir.path().join("owner.state.json").is_file());
+        let fresh = Segments::default();
+        fresh.register("owner", &[persisted], dir.path().join("owner.state.json"));
+        assert_eq!(
+            fresh.peek("owner", "cam"),
+            Some(4.0_f64.to_le_bytes().to_vec())
+        );
     }
 
     #[test]

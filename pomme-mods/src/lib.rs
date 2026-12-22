@@ -38,6 +38,8 @@ mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
 #[cfg(feature = "host")]
+mod watch;
+#[cfg(feature = "host")]
 mod workers;
 
 pub use consent::{ConsentPrompt, ConsentRequest, Severity, prompt as consent_prompt};
@@ -47,7 +49,9 @@ pub use devices::{
     PlaybackEvent, Unavailable, VideoFormat, VideoFrame, VideoInput,
 };
 pub use disabled::{DISABLED_FILE, DisabledError, DisabledMods};
-pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
+pub use discovery::{
+    Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover, read_package,
+};
 #[cfg(feature = "host")]
 pub use draw::{
     Clip, DrawOp, DrawRect, DrawSprite, DrawText, EffectView, Food, FoodEffect, HudElement,
@@ -62,7 +66,7 @@ pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};
 #[cfg(feature = "host")]
 pub use host::{
     Access, Budgets, CapabilityStatus, GrantError, InactiveEntry, Lifecycle, ModEntry, ModHost,
-    ModInput, ModView, TrustError,
+    ModInput, ModView, ReloadError, ReloadJob, ReloadReport, StagedReload, TrustError,
 };
 #[cfg(feature = "host")]
 pub use imports::KeyState;
@@ -79,6 +83,8 @@ pub use payload::{
     MAX_CLIENTBOUND_BYTES, MAX_SERVERBOUND_BYTES, OutgoingPayload, REGISTER_CHANNEL,
     UNREGISTER_CHANNEL, decode_channels, encode_channels,
 };
+#[cfg(feature = "host")]
+pub use segments::SegmentChange;
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
 pub use signature::{
     FileHashes, InvalidSignature, PackageError, SIGNATURE_FILE, Verification, folder_files,
@@ -90,3 +96,5 @@ pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};
 #[cfg(feature = "host")]
 pub use timing::{CallKind, CallStats, ModTiming};
 pub use trusted::{TRUSTED_KEYS_FILE, TrustedKey, TrustedKeys, TrustedKeysError};
+#[cfg(feature = "host")]
+pub use watch::{PackageWatcher, QUIET_PERIOD};
