@@ -6,7 +6,7 @@ mod host;
 mod manifest;
 
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
-pub use host::ModHost;
+pub use host::{Lifecycle, ModHost, ModInput, ModView};
 pub use manifest::{
     Capability, Hook, KeybindDecl, Manifest, ManifestError, ServerRequirement, VersionRange,
 };

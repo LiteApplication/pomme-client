@@ -3636,9 +3636,7 @@ pub fn update_game(
         ));
         // Look is spent once per frame and before any tick, here: the one
         // boundary a host filter takes or replaces the frame's look at.
-        if core.mods.wants(Hook::FilterInput) {
-            core.mods.dispatch(Hook::FilterInput);
-        }
+        frame.filter(&mut core.mods);
         apply_frame_look(game, &mut frame);
     }
 
@@ -3821,7 +3819,9 @@ pub fn update_game(
         core.menu.view_bobbing && !game.deterministic,
     );
     if core.mods.wants(Hook::BuildView) {
-        core.mods.dispatch(Hook::BuildView);
+        let mut modded = view.to_mod();
+        core.mods.build_view(&mut modded);
+        view.apply_mod(modded);
     }
     gfx.renderer.apply_view(&view);
     gfx.renderer.set_post_effect(game.drawn_spectator_effect());

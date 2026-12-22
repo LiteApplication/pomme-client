@@ -11,6 +11,7 @@ use crate::manifest::{Manifest, ManifestError};
 
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+const MAX_WASM_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModSource {
@@ -22,6 +23,29 @@ pub enum ModSource {
 pub struct ModPackage {
     pub manifest: Manifest,
     pub source: ModSource,
+}
+
+impl ModPackage {
+    /// The bytes of the manifest's wasm entry, capped at `MAX_WASM_BYTES`.
+    pub fn read_wasm(&self) -> Result<Vec<u8>, LoadError> {
+        let Some(wasm) = &self.manifest.wasm else {
+            return Err(LoadError::MissingWasm(String::new()));
+        };
+        let mut bytes = Vec::new();
+        let read = match &self.source {
+            ModSource::Folder(dir) => File::open(dir.join(wasm))?
+                .take(MAX_WASM_BYTES + 1)
+                .read_to_end(&mut bytes)?,
+            ModSource::Zip(path) => ZipArchive::new(File::open(path)?)?
+                .by_name(wasm)?
+                .take(MAX_WASM_BYTES + 1)
+                .read_to_end(&mut bytes)?,
+        };
+        if read as u64 > MAX_WASM_BYTES {
+            return Err(LoadError::WasmTooLarge);
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -40,6 +64,8 @@ pub enum LoadError {
     Manifest(#[from] ManifestError),
     #[error("missing wasm entry {0:?}")]
     MissingWasm(String),
+    #[error("wasm entry is larger than {MAX_WASM_BYTES} bytes")]
+    WasmTooLarge,
     #[error("mod id {0:?} is already provided by another mod")]
     DuplicateId(String),
 }

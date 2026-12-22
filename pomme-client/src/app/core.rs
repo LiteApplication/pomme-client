@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_dirs::MODS_DIR;
-use pomme_mods::{Hook, ModHost, discover};
+use pomme_mods::{ModHost, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -2591,9 +2591,7 @@ impl AppCore {
                     | NetworkEvent::ChunkBiomes { .. }
             )
             .then(std::time::Instant::now);
-            if self.mods.wants(Hook::Events) {
-                self.mods.dispatch(Hook::Events);
-            }
+            // TODO: pass a curated subset of events to `Hook::Events` mods.
             match event {
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
                 NetworkEvent::LoggedIn => {
@@ -4739,6 +4737,7 @@ impl AppCore {
         neutral.set_selected_slot(self.input.selected_slot());
         let input = if input_live { &self.input } else { &neutral };
         frame.set_movement(input);
+        frame.filter(&mut self.mods);
 
         // Vanilla LocalPlayer.aiStep ride-jump charge. `was_jump_pressed`
         // still holds last tick's key here (movement::tick overwrites it
