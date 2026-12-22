@@ -64,6 +64,22 @@ pub fn bound_blocks() -> Vec<(String, u32)> {
     registry::bound_blocks()
 }
 
+/// Binds `item` (`<mod id>:<item id>`, one of a mod's `items/*.json`) to the
+/// registry id `id` the server gives it, as its stacks carry it. The client
+/// refuses an id of a vanilla item or of another mod item (the Mods screen says
+/// so), and ignores an item no installed mod declares. A mod item is
+/// unavailable until it is bound; bindings last until the connection ends.
+pub fn bind_item(item: &str, id: u32) -> Result<(), BindError> {
+    registry::bind_item(item, id)
+}
+
+/// The items this mod bound that the client took up on this connection, as
+/// item name and registry id.
+#[must_use]
+pub fn bound_items() -> Vec<(String, u32)> {
+    registry::bound_items()
+}
+
 /// The menus this mod bound that the client took up on this connection, as
 /// menu name and registry id.
 #[must_use]

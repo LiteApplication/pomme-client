@@ -176,6 +176,7 @@ mod-sdk-test:
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/overlay/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/payloads/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/pipes/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/gems/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/bridge/Cargo.toml --target wasm32-wasip2 -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/vault/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
     @CARGO_TARGET_DIR=target/mod-examples cargo test --manifest-path pomme-sdk/examples/bridge/Cargo.toml

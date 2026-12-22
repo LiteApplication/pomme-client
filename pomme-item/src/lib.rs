@@ -8,12 +8,15 @@
 
 pub mod components;
 pub mod defaults;
+pub mod dynamic;
 pub mod hash;
 mod nbt;
 
 use pomme_protocol::item as wire;
 use pomme_registry::Registry;
 use pomme_registry::builtin::{DataComponentKind, ItemKind};
+
+use crate::dynamic::{ModItemId, ModItems};
 
 /// Vanilla `ItemStack`: empty, or an item with a positive count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,6 +42,14 @@ impl ItemStack {
 
     pub fn count(&self) -> i32 {
         self.as_present().map_or(0, |data| data.count)
+    }
+
+    /// `Item.getDefaultMaxStackSize` of the item; air's when empty.
+    pub fn default_max_stack_size(&self) -> i32 {
+        self.as_present().map_or_else(
+            || defaults::ItemKindExt::max_stack_size(&ItemKind::Air),
+            ItemStackData::default_max_stack_size,
+        )
     }
 
     /// `ItemStack.getItem`: air when empty.
@@ -100,11 +111,16 @@ impl ItemStack {
 
     /// The stack a packet carried; empty for an item this version lacks.
     pub fn from_wire(stack: &wire::ItemStack) -> Self {
-        let Some(kind) = ItemKind::from_u32(stack.item) else {
-            return Self::Empty;
+        let (kind, modded) = match ItemKind::from_u32(stack.item) {
+            Some(kind) => (kind, None),
+            None => match ModItems::id_of_server(stack.item) {
+                Some(modded) => (dynamic::CARRIER, Some(modded)),
+                None => return Self::Empty,
+            },
         };
         Self::from(ItemStackData {
             kind,
+            modded,
             count: stack.count,
             component_patch: ComponentPatch::from_wire(&stack.patch),
         })
@@ -136,7 +152,10 @@ impl From<ItemKind> for ItemStack {
 /// A stack that isn't empty: its item, count and component patch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemStackData {
+    /// The item, or the carrier of a mod item.
     pub kind: ItemKind,
+    /// The mod item this stack is, when it is one.
+    pub modded: Option<ModItemId>,
     pub count: i32,
     pub component_patch: ComponentPatch,
 }
@@ -145,8 +164,63 @@ impl ItemStackData {
     pub fn new(item: ItemKind, count: i32) -> Self {
         Self {
             kind: item,
+            modded: None,
             count,
             component_patch: ComponentPatch::default(),
+        }
+    }
+
+    /// `count` of the mod item `item`.
+    pub fn of_mod(item: ModItemId, count: i32) -> Self {
+        Self {
+            kind: dynamic::CARRIER,
+            modded: Some(item),
+            count,
+            component_patch: ComponentPatch::default(),
+        }
+    }
+
+    /// The item's registry name: a mod item's `<mod>:<item>`.
+    pub fn registry_name(&self) -> String {
+        match self.modded {
+            Some(item) => item.name(),
+            None => self.kind.to_str().to_owned(),
+        }
+    }
+
+    /// The id the server numbers the item with.
+    pub fn wire_item(&self) -> u32 {
+        match self.modded {
+            Some(item) => item.server_id().unwrap_or_else(|| ItemKind::Air.to_u32()),
+            None => self.kind.to_u32(),
+        }
+    }
+
+    /// `Item.getDefaultMaxStackSize`: one for an item without the component.
+    pub fn default_max_stack_size(&self) -> i32 {
+        self.default_component::<components::MaxStackSize>()
+            .map_or(1, |size| size.count)
+    }
+
+    /// The item's own default `T`, whatever the patch says.
+    pub fn default_component<T: components::Component>(&self) -> Option<T> {
+        T::from_bytes(self.default_bytes(T::KIND)?)
+    }
+
+    fn default_bytes(&self, kind: DataComponentKind) -> Option<&[u8]> {
+        match self.modded.and_then(ModItemId::item) {
+            Some(item) => item.get(kind),
+            None => defaults::get(self.kind, kind),
+        }
+    }
+
+    fn default_kinds(&self) -> Vec<DataComponentKind> {
+        match self.modded.and_then(ModItemId::item) {
+            Some(item) => item.components().iter().map(|(kind, _)| *kind).collect(),
+            None => defaults::of(self.kind)
+                .iter()
+                .map(|(kind, _)| *kind)
+                .collect(),
         }
     }
 
@@ -168,7 +242,7 @@ impl ItemStackData {
     /// The stack as a packet carries it.
     pub fn to_wire(&self) -> wire::ItemStack {
         wire::ItemStack {
-            item: self.kind.to_u32(),
+            item: self.wire_item(),
             count: self.count,
             patch: self.component_patch.to_wire(),
         }
@@ -182,7 +256,7 @@ impl ItemStackData {
         }
         self.component_patch
             .get(kind)
-            .or_else(|| defaults::get(self.kind, kind))
+            .or_else(|| self.default_bytes(kind))
     }
 
     /// `DataComponentHolder.get`; `None` too for a value that doesn't read.
@@ -205,7 +279,7 @@ impl ItemStackData {
     /// `ItemStack.getComponents().keySet()`: every component the stack has,
     /// in component order.
     pub fn component_kinds(&self) -> Vec<DataComponentKind> {
-        let defaults = defaults::of(self.kind).iter().map(|(kind, _)| *kind);
+        let defaults = self.default_kinds().into_iter();
         let patched = self.component_patch.iter().map(|(kind, _)| kind);
         let mut kinds: Vec<_> = defaults
             .chain(patched)
@@ -244,7 +318,9 @@ impl ItemStackData {
     // but written differently (a map's entries in another order) don't
     // match; compare decoded values once the components are typed.
     pub fn is_same_item_and_components(&self, other: &ItemStackData) -> bool {
-        self.kind == other.kind && self.component_patch == other.component_patch
+        self.kind == other.kind
+            && self.modded == other.modded
+            && self.component_patch == other.component_patch
     }
 }
 

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use pomme_item::components::{BlockItemStateProperties, EquipmentSlot, Equippable};
-use pomme_item::defaults::ItemKindExt;
+use pomme_item::dynamic::{ModItemId, ModItems};
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_registry::builtin::{DataComponentKind, ItemKind};
 
@@ -107,6 +107,24 @@ struct TabMeta {
 }
 
 impl CreativeTab {
+    /// The name a mod's item file gives the tab (`creative_tab`).
+    fn mod_key(self) -> &'static str {
+        match self {
+            CreativeTab::BuildingBlocks => "building_blocks",
+            CreativeTab::ColoredBlocks => "colored_blocks",
+            CreativeTab::NaturalBlocks => "natural_blocks",
+            CreativeTab::FunctionalBlocks => "functional_blocks",
+            CreativeTab::RedstoneBlocks => "redstone_blocks",
+            CreativeTab::ToolsAndUtilities => "tools_and_utilities",
+            CreativeTab::Combat => "combat",
+            CreativeTab::FoodAndDrinks => "food_and_drinks",
+            CreativeTab::Ingredients => "ingredients",
+            CreativeTab::SpawnEggs => "spawn_eggs",
+            CreativeTab::OpBlocks => "op_blocks",
+            CreativeTab::Hotbar | CreativeTab::Search | CreativeTab::SurvivalInventory => "",
+        }
+    }
+
     fn meta(self) -> TabMeta {
         match self {
             CreativeTab::BuildingBlocks => TabMeta {
@@ -670,7 +688,7 @@ pub fn build_creative_inventory(
                         // gets a full stack of the display item.
                         action = CreativeAction::SetSlot(
                             target,
-                            stack_with_count(data, data.kind.max_stack_size()),
+                            stack_with_count(data, data.default_max_stack_size()),
                         );
                         swap_consumed_digit = hotbar_swap.is_some();
                     } else if let Some(whole_stack) = drop
@@ -680,7 +698,7 @@ pub fn build_creative_inventory(
                         && let ItemStack::Present(data) = &item
                     {
                         let count = if whole_stack {
-                            data.kind.max_stack_size()
+                            data.default_max_stack_size()
                         } else {
                             1
                         };
@@ -689,7 +707,7 @@ pub fn build_creative_inventory(
                         && state.cursor_item.is_empty()
                         && let ItemStack::Present(data) = &item
                     {
-                        state.cursor_item = stack_with_count(data, data.kind.max_stack_size());
+                        state.cursor_item = stack_with_count(data, data.default_max_stack_size());
                     } else if grid_clicked || right_clicked {
                         match std::mem::replace(&mut state.cursor_item, ItemStack::Empty) {
                             ItemStack::Present(mut carried) => {
@@ -705,7 +723,7 @@ pub fn build_creative_inventory(
                                     // carried stack up to its max. A different
                                     // item or empty cell discards it (stays
                                     // empty).
-                                    if carried.count < carried.kind.max_stack_size() {
+                                    if carried.count < carried.default_max_stack_size() {
                                         carried.count += 1;
                                     }
                                     state.cursor_item = ItemStack::Present(carried);
@@ -1178,15 +1196,29 @@ fn build_item_tooltip_lines(
     lines
 }
 
+fn mod_tab_titles(key: &str, operator_tab: bool) -> Vec<&'static str> {
+    shown_tabs(operator_tab)
+        .filter(|tab| tab.mod_key() == key)
+        .map(|tab| tab.meta().title)
+        .collect()
+}
+
 /// The shown tabs holding `data`, a line each. The tabs hold default stacks,
 /// so one with components set is in none of them.
 fn tab_name_lines(data: &ItemStackData, operator_tab: bool) -> Vec<TooltipLine> {
     if data.component_patch.iter().next().is_some() {
         return Vec::new();
     }
-    tabs_containing(data.kind, operator_tab)
-        .iter()
-        .map(|&title| TooltipLine::new(title.to_string(), TOOLTIP_TAB_COLOR))
+    let titles: Vec<&str> = match data.modded {
+        Some(item) => item
+            .item()
+            .map(|item| mod_tab_titles(item.tab(), operator_tab))
+            .unwrap_or_default(),
+        None => tabs_containing(data.kind, operator_tab).to_vec(),
+    };
+    titles
+        .into_iter()
+        .map(|title| TooltipLine::new(title.to_string(), TOOLTIP_TAB_COLOR))
         .collect()
 }
 
@@ -1337,7 +1369,7 @@ fn double_click_gather(state: &mut CreativeState, inventory: &Inventory) -> Vec<
     let ItemStack::Present(mut carried) = state.cursor_item.clone() else {
         return Vec::new();
     };
-    let max = carried.kind.max_stack_size();
+    let max = carried.default_max_stack_size();
     let mut changed: HashMap<u16, ItemStack> = HashMap::new();
     for pass in 0..2 {
         for slot in SLOT_MAIN_BASE..=SLOT_OFFHAND {
@@ -1355,7 +1387,7 @@ fn double_click_gather(state: &mut CreativeState, inventory: &Inventory) -> Vec<
             if !carried.is_same_item_and_components(&existing) {
                 continue;
             }
-            if pass == 0 && existing.count >= existing.kind.max_stack_size() {
+            if pass == 0 && existing.count >= existing.default_max_stack_size() {
                 continue;
             }
             let take = (max - carried.count).min(existing.count);
@@ -1435,7 +1467,7 @@ fn compute_drag_preview(
         ClickKind::Left => carried.count / n.max(1),
         ClickKind::Right => 1,
     };
-    let max = carried.kind.max_stack_size();
+    let max = carried.default_max_stack_size();
     let mut remainder = carried.count;
     let mut slots = HashMap::new();
     for &slot in &drag.slots {
@@ -1709,19 +1741,27 @@ fn visible_items(state: &CreativeState) -> Vec<ItemStack> {
             list.iter()
                 .map(|&kind| stack_of(kind))
                 .chain(extra.iter().cloned())
+                .chain(mod_stacks(ModItems::available_in(state.tab.mod_key())))
                 .collect()
         }
         ItemSource::Search => {
             let raw = state.search.value().to_lowercase();
             let needle = raw.strip_prefix('#').unwrap_or(&raw);
-            let matches = |kind: ItemKind| {
-                needle.is_empty() || item_resource_name(kind).to_lowercase().contains(needle)
+            let matches = |stack: &ItemStack| {
+                needle.is_empty()
+                    || stack.as_present().is_some_and(|data| match data.modded {
+                        Some(item) => item.name().to_lowercase().contains(needle),
+                        None => item_resource_name(data.kind)
+                            .to_lowercase()
+                            .contains(needle),
+                    })
             };
             search_items_cached(state.operator_tab)
                 .iter()
                 .map(|&kind| stack_of(kind))
                 .chain(state.operator_stacks.iter().cloned())
-                .filter(|stack| matches(stack.kind()))
+                .chain(mod_stacks(ModItems::available()))
+                .filter(matches)
                 .collect()
         }
         ItemSource::Empty => Vec::new(),
@@ -1790,16 +1830,18 @@ fn preset_paintings(sizes: &[(i32, i32)], placeable: &[i32]) -> Vec<u32> {
     ids
 }
 
+fn mod_stacks(items: Vec<ModItemId>) -> impl Iterator<Item = ItemStack> {
+    items
+        .into_iter()
+        .map(|item| ItemStack::Present(ItemStackData::of_mod(item, 1)))
+}
+
 fn stack_of(kind: ItemKind) -> ItemStack {
     ItemStack::Present(stack_data(kind))
 }
 
 fn stack_data(kind: ItemKind) -> ItemStackData {
-    ItemStackData {
-        kind,
-        count: 1,
-        component_patch: Default::default(),
-    }
+    ItemStackData::new(kind, 1)
 }
 
 /// The search tab's items: every shown tab's, in tab order.
@@ -1840,6 +1882,16 @@ mod tests {
         );
         assert_eq!(tabs_containing(command_block, true), ["Operator Utilities"]);
         assert!(tabs_containing(command_block, false).is_empty());
+    }
+
+    #[test]
+    fn a_mod_items_tab_key_names_its_tab() {
+        assert_eq!(
+            mod_tab_titles("tools_and_utilities", false),
+            ["Tools & Utilities"]
+        );
+        assert!(mod_tab_titles("op_blocks", false).is_empty());
+        assert!(mod_tab_titles("nowhere", true).is_empty());
     }
 
     #[test]

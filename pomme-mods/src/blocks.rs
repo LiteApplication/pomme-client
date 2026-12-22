@@ -362,6 +362,8 @@ pub struct BlockDef {
     pub shapes: Vec<StateShape>,
     pub tint: Option<BlockTint>,
     pub cache: Option<BlockCache>,
+    /// Whether the block has a block item (`item`, true by default).
+    pub item: bool,
 }
 
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -472,6 +474,8 @@ struct RawBlock {
     tint: Option<BlockTint>,
     #[serde(default)]
     cache: Option<RawCache>,
+    #[serde(default = "default_item")]
+    item: bool,
 }
 
 #[derive(Deserialize)]
@@ -504,6 +508,10 @@ struct RawCacheField {
     values: Option<Vec<String>>,
     #[serde(default)]
     default: Option<serde_json::Value>,
+}
+
+fn default_item() -> bool {
+    true
 }
 
 fn default_hardness() -> f32 {
@@ -803,6 +811,7 @@ impl BlockDef {
             shapes,
             cache,
             tint: raw.tint,
+            item: raw.item,
             id: raw.id,
             hardness: raw.hardness,
             requires_correct_tool: raw.requires_correct_tool,

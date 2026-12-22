@@ -1,6 +1,5 @@
 //! Villager trades: vanilla `MerchantOffer` and its `ItemCost`.
 
-use pomme_item::defaults::ItemKindExt;
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_protocol::container::{TradeCost, TradeOffer};
 #[cfg(test)]
@@ -91,7 +90,7 @@ impl Offer {
         let demand = (base.wrapping_mul(self.demand) as f32 * self.price_multiplier).floor() as i32;
         base.saturating_add(demand.max(0))
             .saturating_add(self.special_price_diff)
-            .clamp(1, cost.stack.kind.max_stack_size().max(1))
+            .clamp(1, cost.stack.default_max_stack_size().max(1))
     }
 
     /// `MerchantOffer.getBaseCostA`.

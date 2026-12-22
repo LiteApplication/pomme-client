@@ -1,0 +1,8 @@
+{
+  "id": "ruby_pickaxe",
+  "name": "Ruby Pickaxe",
+  "texture": "gems:item/ruby_pickaxe",
+  "durability": 100,
+  "rarity": "epic",
+  "creative_tab": "tools_and_utilities"
+}

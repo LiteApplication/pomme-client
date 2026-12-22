@@ -772,7 +772,24 @@ dropped when the connection ends. Content mods list the bridge under `depends`.
 `examples/bridge` is a bridge for a test server that sends `bridge:sync` lines; Fabric and
 NeoForge bridges need their registry sync packet formats, see the technical reference.
 
+## Items
+
+A mod declares items in `items/<id>.json`: `name` (default: the title-cased id), `texture` or
+`model` (an item model of the mod's assets) or `block` (the item draws as that block),
+`stack_size` (1 to 99), `durability`, `rarity` (`common`, `uncommon`, `rare`, `epic`),
+`tooltip` lines and `creative_tab`. A block file with `"item": false` has no block item;
+otherwise each block gets one named like it. Mod items are stacks of a carrier item with the mod's
+components over it, so inventories, the hotbar, the creative tabs and tooltips treat them like
+any other stack. Their ids are `<mod>:<id>`, which `UseItemEvent.item` and tooltip callbacks see.
+
+A server only knows the items of its own mods, so a bridge calls `registry::bind_item(item, id)`
+with the server's item id for each one it learns (`registry::bound_items()` lists them). An item
+bound to a vanilla id or to an id another mod item holds is refused for the connection, and the Mods
+screen names the mod and the item. An item that is never bound cannot be held on a server.
+`examples/gems` declares two items and a block item and reacts to them with a use callback and a
+tooltip line; the bridge example binds items from `item <name> <id>` sync lines.
+
 ## Not yet
 
-Mod items (see Items), a mod render API for block entities, and the 13 blocks whose
+A mod render API for block entities, and the 13 blocks whose
 `canBeReplaced` differs from the default (a click on one still places next to it for mods).

@@ -588,6 +588,17 @@ interface registry {
     /// The state count this mod declared on this connection, if any.
     bound-state-count: func() -> option<u32>;
     bound-menus: func() -> list<tuple<string, u32>>;
+
+    /// Tells the client the registry id the server gives an item of a content
+    /// mod (`<mod id>:<item id>`, one of the mod's `items/*.json`). The client
+    /// refuses an id that is a vanilla item's or another mod item's, and
+    /// ignores an item no installed mod declares. A mod item is unavailable
+    /// until it is bound.
+    bind-item: func(item: string, id: u32) -> result<_, bind-error>;
+
+    /// The items, as name and id, this mod bound that the client took up on
+    /// this connection.
+    bound-items: func() -> list<tuple<string, u32>>;
 }
 
 interface state {

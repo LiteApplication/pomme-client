@@ -482,6 +482,7 @@ mod tests {
             manifest: Manifest::parse(&json).unwrap(),
             source: ModSource::Folder(PathBuf::from(id)),
             blocks: BlockSet::default(),
+            items: crate::ItemSet::default(),
             screens: ScreenSet::default(),
         }
     }

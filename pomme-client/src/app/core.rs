@@ -30,7 +30,7 @@ use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
 use crate::app::{
-    POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_devices, mod_host, mod_screens,
+    POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_devices, mod_host, mod_items, mod_screens,
 };
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
@@ -4538,6 +4538,7 @@ impl AppCore {
         }
 
         apply_block_bindings(&mut self.mods, &self.block_definitions, game);
+        mod_items::apply_item_bindings(&mut self.mods);
         mod_screens::apply_menu_bindings(&mut self.mods, game);
         crate::app::mod_block_cache::run(&mut self.mods, game, &mut priority_remesh);
         let player_chunk = game.player_chunk();
