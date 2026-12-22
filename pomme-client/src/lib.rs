@@ -60,6 +60,10 @@ pub use crate::app::input::{
 pub use crate::args::{LAUNCH_FILE, LaunchArgs};
 pub use crate::logging::install_panic_hook;
 use crate::user::UserData;
+pub use crate::world::block::BlockDefinitions;
+pub use crate::world::block::dynamic_blocks::{
+    BlockRegistrationError, DynamicBlockData, DynamicBlockId,
+};
 
 /// macOS has no system Vulkan: releases ship MoltenVK beside the binary,
 /// and the loader only finds it through its manifest.

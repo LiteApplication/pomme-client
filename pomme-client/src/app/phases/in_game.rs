@@ -3527,6 +3527,7 @@ pub fn update_game(
     // duration.
     let frame_start = std::time::Instant::now();
     let prev_phases = game.last_update_phases;
+    game.block_registry.sync_dynamic_blocks();
 
     // Position the audio listener at the player's head and push current
     // volumes before draining sound packets this frame.
