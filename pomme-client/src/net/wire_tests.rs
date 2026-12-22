@@ -4613,3 +4613,105 @@ fn configuration_forgets_every_index_lift() {
     session.translate_config_frame(keep_alive.into_boxed_slice());
     assert_eq!(entity_nine_index(&session, 767, 10), 10);
 }
+
+/// A menu id a version numbers still decodes as the menu it names, and one
+/// past that version's menu registry stays an id for a mod to claim, for
+/// every protocol.
+#[test]
+fn open_screen_menus_decode_in_every_version() {
+    use pomme_protocol::version::{NATIVE, VERSIONS};
+    use pomme_protocol::{ClientRegistry, RegistryTable};
+    use pomme_registry::Registry;
+    use pomme_registry::builtin::MenuKind;
+
+    use crate::net::MenuId;
+    use crate::net::container_wire::menu_id;
+    use crate::net::translate::TranslationSession;
+
+    let native_menu = |name: &str| {
+        (0..)
+            .map_while(MenuKind::from_u32)
+            .find(|kind| kind.to_str().trim_start_matches("minecraft:") == name)
+    };
+    let mut checked = 0;
+    for version in VERSIONS {
+        let Some(table) = RegistryTable::for_protocol(version.protocol) else {
+            continue;
+        };
+        let translation = TranslationSession::for_protocol(version.protocol);
+        if version.protocol != NATIVE.protocol && translation.is_none() {
+            continue;
+        }
+        let decode = |id: u32| {
+            menu_id(id, |wire| match &translation {
+                Some(translation) => translation.remap_to_native(ClientRegistry::Menu, wire),
+                None => Some(wire),
+            })
+        };
+        let names = table.names(ClientRegistry::Menu);
+        for (id, name) in names.iter().enumerate() {
+            let id = id as u32;
+            let expected = native_menu(name).map_or(MenuId::Wire(id), MenuId::Vanilla);
+            assert_eq!(decode(id), expected, "{} menu {name}", version.name);
+        }
+        let past = names.len() as u32;
+        assert_eq!(decode(past), MenuId::Wire(past), "{}", version.name);
+        assert_eq!(decode(u32::MAX), MenuId::Wire(u32::MAX), "{}", version.name);
+        checked += 1;
+    }
+    assert!(checked > 1);
+}
+
+/// The game's own open_screen frame decodes as before, and the same frame
+/// naming a menu past the registry reaches the client as that id.
+#[test]
+fn open_screen_packet_carries_unknown_menus() {
+    use pomme_registry::builtin::MenuKind;
+
+    use crate::net::MenuId;
+
+    let events = fixture_events("open_screen", "open_screen/chest").collect::<Vec<_>>();
+    let [
+        NetworkEvent::OpenScreen {
+            container_id: 3,
+            menu: MenuId::Vanilla(MenuKind::Generic9x3),
+            title,
+        },
+    ] = &events[..]
+    else {
+        panic!("wrong event");
+    };
+    assert_eq!(title, "Chest");
+
+    let past = pomme_protocol::RegistryTable::native()
+        .names(pomme_protocol::ClientRegistry::Menu)
+        .len() as u32;
+    let chest = pomme_protocol::vanilla_fixtures::case("open_screen/chest");
+    let mut frame = Vec::new();
+    wire::write_varint(
+        &mut frame,
+        table_id(Phase::Game, Direction::Clientbound, "open_screen"),
+    );
+    wire::write_varint(&mut frame, 3);
+    wire::write_varint(&mut frame, past);
+    frame.extend_from_slice(&chest[2..]);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (took, _) = crate::net::handler::handle_raw_for_test(
+        &frame,
+        crate::world::block::BlockStateTable::native(),
+        &tx,
+    );
+    assert!(took);
+    let events = rx.try_iter().collect::<Vec<_>>();
+    let [
+        NetworkEvent::OpenScreen {
+            container_id: 3,
+            menu: MenuId::Wire(id),
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("wrong event");
+    };
+    assert_eq!(*id, past);
+}

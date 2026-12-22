@@ -2,6 +2,7 @@ pub mod brush;
 pub mod click;
 pub mod default_skin;
 pub mod entity_interact;
+pub mod exhaustion;
 pub mod interaction;
 pub mod inventory;
 pub mod item_cooldowns;
@@ -10,6 +11,7 @@ pub mod menu_click;
 pub mod skin;
 pub mod tab_list;
 
+use exhaustion::{DAMAGE_EXHAUSTION, ExhaustionEstimate, Food, Travel};
 use glam::{dvec2, dvec3};
 use inventory::Inventory;
 
@@ -293,6 +295,8 @@ pub struct LocalPlayer {
     pub food: u32,
     pub armor: u32,
     pub saturation: f32,
+    /// What the client makes of the food exhaustion the server never sends.
+    pub exhaustion: ExhaustionEstimate,
     pub inventory: Inventory,
     pub sprinting: bool,
     /// The physical CROUCHING pose, chosen by `Player.updatePlayerPose`.
@@ -480,6 +484,7 @@ impl LocalPlayer {
             food: 20,
             armor: 0,
             saturation: 5.0,
+            exhaustion: ExhaustionEstimate::default(),
             inventory: Inventory::new(),
             sprinting: false,
             crouching: false,
@@ -580,6 +585,7 @@ impl LocalPlayer {
         self.food = 20;
         self.armor = 0;
         self.saturation = 5.0;
+        self.exhaustion.reset();
         self.experience_level = 0;
         self.experience_progress = 0.0;
         self.flying = false;
@@ -705,6 +711,10 @@ impl LocalPlayer {
     pub fn apply_server_health(&mut self, health: f32) {
         if self.flash_on_set_health && health < self.health {
             self.mark_hurt();
+            // TODO: `DamageType.exhaustion` is 0 for some types (starvation,
+            // drowning, magic); every loss of health is taken to cost the usual
+            // 0.1.
+            self.exhaustion.add(self.game_mode, DAMAGE_EXHAUSTION);
         }
         self.health = health;
         self.flash_on_set_health = true;
@@ -823,6 +833,21 @@ impl LocalPlayer {
 
     /// Accumulates walk distance and a smoothed bob amplitude for view bobbing,
     /// mirroring vanilla `AbstractClientPlayer.updateBob`.
+    /// The rest of the tick's food exhaustion: the distance travelled,
+    /// `extra` from attacks and breaks, and `FoodData.tick`.
+    pub fn tick_exhaustion(&mut self, travel: Travel, extra: f32) {
+        self.exhaustion.travelled(self.game_mode, travel);
+        self.exhaustion.add(self.game_mode, extra);
+        self.exhaustion.tick(
+            self.game_mode,
+            Food {
+                level: self.food,
+                saturation: self.saturation,
+                hurt: self.health < self.max_health,
+            },
+        );
+    }
+
     pub fn tick_bob(&mut self, dx: f64, dz: f64, dead: bool) {
         self.prev_walk_dist = self.walk_dist;
         // Vanilla LocalPlayer.move: addWalkedDistance(len * 0.6).

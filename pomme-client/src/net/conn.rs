@@ -7,6 +7,7 @@
 
 use std::io::{self, Cursor};
 
+use pomme_mods::{FrameFilter, FrameOutcome, FramePhase};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, SimplexStream, WriteHalf};
 use tokio::net::TcpStream;
 
@@ -33,11 +34,16 @@ pub struct RawWriter {
     stream: NetWriter,
     compression_threshold: Option<u32>,
     enc_cipher: Option<Encryptor>,
+    /// The mods that see the configuration and game phase frames that go
+    /// out, and, through the connection, those that come in.
+    pub frames: Option<FrameFilter>,
 }
 
 /// Held as two fields rather than behind accessors so the game loop can read
 /// and write in one `select!` on disjoint borrows.
 pub struct Conn {
+    /// Where a TCP connection ended up; absent for the in-memory pipe.
+    pub peer: Option<std::net::IpAddr>,
     /// Translation state owned by this connection; absent for native sessions.
     pub translation: Option<std::sync::Arc<super::translate::TranslationSession>>,
     pub reader: RawReader,
@@ -100,6 +106,24 @@ impl RawWriter {
         }
         self.stream.write_all(&wire).await
     }
+
+    /// Writes a frame of `phase`, as the mods with a `frames_out` hook leave
+    /// it: dropped, or replaced by other frames.
+    pub async fn write_filtered(&mut self, phase: FramePhase, frame: &[u8]) -> io::Result<()> {
+        let outcome = self
+            .frames
+            .as_ref()
+            .map(|filter| filter.outbound(phase, frame));
+        match outcome {
+            Some(FrameOutcome::Replace(frames)) => {
+                for frame in frames {
+                    self.write(&frame).await?;
+                }
+                Ok(())
+            }
+            _ => self.write(frame).await,
+        }
+    }
 }
 
 /// One side of an in-process connection.
@@ -139,8 +163,12 @@ impl Conn {
     }
 
     pub fn from_tcp(stream: TcpStream) -> Self {
+        let peer = stream.peer_addr().ok().map(|address| address.ip());
         let (read, write) = stream.into_split();
-        Self::new(NetReader::Tcp(read), NetWriter::Tcp(write))
+        Self {
+            peer,
+            ..Self::new(NetReader::Tcp(read), NetWriter::Tcp(write))
+        }
     }
 
     pub fn from_memory(end: MemoryEnd) -> Self {
@@ -149,6 +177,7 @@ impl Conn {
 
     fn new(stream_in: NetReader, stream_out: NetWriter) -> Self {
         Self {
+            peer: None,
             translation: None,
             reader: RawReader {
                 stream: stream_in,
@@ -161,6 +190,7 @@ impl Conn {
                 stream: stream_out,
                 compression_threshold: None,
                 enc_cipher: None,
+                frames: None,
             },
         }
     }
@@ -238,6 +268,22 @@ mod tests {
             a.writer.write(&ping(7)).await.unwrap();
             assert_eq!(recv(&mut b).await, ping(7), "threshold {threshold:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_game_frame_with_no_mod_to_change_it_is_written_as_it_is() {
+        let (mut a, mut b) = pipe_pair();
+        a.writer
+            .write_filtered(FramePhase::Game, &ping(3))
+            .await
+            .unwrap();
+        a.writer.frames = Some(FrameFilter::default());
+        a.writer
+            .write_filtered(FramePhase::Game, &ping(4))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut b).await, ping(3));
+        assert_eq!(recv(&mut b).await, ping(4));
     }
 
     #[tokio::test]

@@ -60,6 +60,7 @@ mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 pomme-gpu-allocator = { path = "../pomme-gpu-allocator" }
 pomme-dirs = { path = "../pomme-dirs" }
+pomme-mods = { path = "../pomme-mods" }
 pomme-protocol = { path = "../pomme-protocol" }
 pomme-install = { path = "../pomme-install" }
 pomme-singleplayer = { path = "../pomme-singleplayer", optional = true }
@@ -105,6 +106,9 @@ gilrs = "0.11.2"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 pyronyx = { workspace = true, features = ["rwh_06"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
+# Camera and file dialog for the capability-gated mod devices; phones have neither backend.
+nokhwa = { version = "0.10.11", default-features = false, features = ["decoding", "input-native"] }
+rfd = "0.17.2"
 
 # Windows and Linux load the Vulkan loader at runtime, so a machine without
 # one gets an error instead of the exe failing to start. Apple platforms keep
@@ -116,6 +120,8 @@ pyronyx = { workspace = true, features = ["loaded"] }
 # Android has no OS credential store for pomme-auth (see `account::store`).
 [target.'cfg(not(target_os = "android"))'.dependencies]
 pomme-auth = { path = "../pomme-auth", features = ["keyring"] }
+# Microphone for the capability-gated mod devices; Android's AAudio needs the NDK to verify.
+cpal = "0.18.1"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 raw-window-metal = "1.1"

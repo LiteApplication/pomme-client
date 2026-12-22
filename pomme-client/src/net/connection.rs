@@ -1,8 +1,11 @@
 use crossbeam_channel::Sender;
+#[cfg(test)]
+use pomme_mods::decode_channels;
+use pomme_mods::{FrameFilter, FrameOutcome, FramePhase, REGISTER_CHANNEL, encode_channels};
 use pomme_protocol::configuration::{ConfigPacket, ServerboundConfig};
 use pomme_protocol::lifecycle::LifecyclePacket;
 use pomme_protocol::login::{self, LoginPacket, ServerboundLogin};
-use pomme_protocol::serverbound::GamePacket;
+use pomme_protocol::serverbound::{ClientInformation, GamePacket};
 use pomme_protocol::status::ClientIntent;
 use pomme_protocol::tags::Tags;
 use pomme_protocol::{Direction, PacketTable, Phase};
@@ -88,12 +91,20 @@ pub struct ConnectArgs {
     pub view_distance: u8,
     pub chat_options: crate::ui::chat::ChatOptions,
     pub skin_options: crate::ui::menu::SkinOptions,
+    /// The custom payload channels the mods listen on, announced to the
+    /// server with `minecraft:register`.
+    pub mod_channels: Vec<String>,
+    /// The mods that see the game-phase frames, if any.
+    pub frames: Option<FrameFilter>,
 }
 
 pub struct ConnectionHandle {
     pub event_rx: crossbeam_channel::Receiver<NetworkEvent>,
     pub packet_tx: PacketSender,
     pub task: tokio::task::JoinHandle<()>,
+    /// Lets the harness deliver an event as if the server had sent it.
+    #[cfg(feature = "test-harness")]
+    pub event_tx: crossbeam_channel::Sender<NetworkEvent>,
 }
 
 impl Drop for ConnectionHandle {
@@ -112,6 +123,8 @@ pub fn spawn_connection(rt: &tokio::runtime::Runtime, args: ConnectArgs) -> Conn
     let (packet_tx, packet_rx) = mpsc::unbounded_channel::<Outbound>();
     let game_packet_tx = packet_tx.clone();
     let packet_tx = PacketSender::new(packet_tx);
+    #[cfg(feature = "test-harness")]
+    let harness_event_tx = event_tx.clone();
     let task = rt.spawn(async move {
         if let Err(e) = connect_to_server(args, event_tx.clone(), game_packet_tx, packet_rx).await {
             tracing::error!("Network error: {e}");
@@ -123,6 +136,8 @@ pub fn spawn_connection(rt: &tokio::runtime::Runtime, args: ConnectArgs) -> Conn
         event_rx,
         packet_tx,
         task,
+        #[cfg(feature = "test-harness")]
+        event_tx: harness_event_tx,
     }
 }
 
@@ -140,6 +155,8 @@ pub async fn connect_to_server(
         view_distance,
         chat_options,
         skin_options,
+        mod_channels,
+        frames,
     } = args;
 
     if let Some(token) = &access_token {
@@ -152,10 +169,17 @@ pub async fn connect_to_server(
                 .ok_or_else(|| ConnectionError::InvalidAddress(server.clone()))?;
             let wire = negotiate_wire_version(&server_addr, protocol).await?;
             select_block_protocol(&event_tx, wire);
-            (
-                super::resolve::connect(&server_addr, ClientIntent::Login).await?,
-                wire,
-            )
+            let conn = super::resolve::connect(&server_addr, ClientIntent::Login).await?;
+            if let Some(address) = conn.peer {
+                send_ordered(
+                    &event_tx,
+                    NetworkEvent::ServerAddress {
+                        name: server,
+                        address,
+                    },
+                );
+            }
+            (conn, wire)
         }
         Transport::Memory { end, protocol } => {
             // The integrated server's protocol is known, so there is nothing
@@ -171,6 +195,7 @@ pub async fn connect_to_server(
 
     conn.translation =
         super::translate::TranslationSession::for_protocol(wire).map(std::sync::Arc::new);
+    conn.writer.frames.clone_from(&frames);
 
     let frame = ServerboundLogin::Hello {
         name: username.clone(),
@@ -214,9 +239,8 @@ pub async fn connect_to_server(
         Joined {
             configured: config_sequence(
                 &mut conn,
-                view_distance,
-                chat_options,
-                skin_options,
+                &super::client_information(view_distance, chat_options, skin_options),
+                &mod_channels,
                 &event_tx,
                 &mut game_packet_rx,
                 None,
@@ -248,6 +272,8 @@ pub async fn connect_to_server(
             view_distance,
             chat_options,
             skin_options,
+            mod_channels,
+            frames,
             chat: ChatSender::new(profile_id, uuid, access_token, key_pair_tx),
             key_pair_rx,
         },
@@ -487,9 +513,8 @@ async fn handle_encryption(
 
 async fn config_sequence(
     conn: &mut Conn,
-    view_distance: u8,
-    chat_options: crate::ui::chat::ChatOptions,
-    skin_options: crate::ui::menu::SkinOptions,
+    information: &ClientInformation,
+    mod_channels: &[String],
     event_tx: &Sender<NetworkEvent>,
     outbound_rx: &mut mpsc::UnboundedReceiver<Outbound>,
     // `Some` on a mid-session reconfiguration: the previous registries,
@@ -511,8 +536,10 @@ async fn config_sequence(
             data: super::brand_payload(),
         };
         write_config_packet(conn, &brand).await?;
-        let information = super::client_information(view_distance, chat_options, skin_options);
-        write_config_packet(conn, &GamePacket::ClientInformation(information)).await?;
+        write_config_packet(conn, &GamePacket::ClientInformation(information.clone())).await?;
+    }
+    if let Some(register) = register_payload(mod_channels) {
+        write_config_packet(conn, &register).await?;
     }
 
     // Older wire versions translate each frame first (765's registry_data
@@ -526,9 +553,20 @@ async fn config_sequence(
                 raw = conn.reader.read() => {
                     let raw = raw?;
                     super::capture::record(Phase::Configuration, &raw);
+                    let raws = match conn
+                        .writer
+                        .frames
+                        .as_ref()
+                        .map(|filter| filter.inbound(FramePhase::Configuration, &raw))
+                    {
+                        Some(FrameOutcome::Replace(rewritten)) => {
+                            rewritten.into_iter().map(Vec::into_boxed_slice).collect()
+                        }
+                        _ => vec![raw],
+                    };
                     let frames = match conn.translation.as_deref() {
-                        Some(t) => t.translate_config_frame(raw),
-                        None => vec![raw],
+                        Some(t) => raws.into_iter().flat_map(|raw| t.translate_config_frame(raw)).collect(),
+                        None => raws,
                     };
                     for frame in frames {
                         if super::dialog::handle_raw_dialog_packet(
@@ -552,7 +590,10 @@ async fn config_sequence(
                             write_config_frame(conn, frame).await?;
                         }
                     } else if let Outbound::Packet(packet) = outbound
-                        && matches!(*packet, GamePacket::ResourcePack { .. })
+                        && matches!(
+                            *packet,
+                            GamePacket::ResourcePack { .. } | GamePacket::CustomPayload { .. }
+                        )
                     {
                         write_config_packet(conn, &packet).await?;
                     }
@@ -838,6 +879,8 @@ struct GameLoopArgs {
     view_distance: u8,
     chat_options: crate::ui::chat::ChatOptions,
     skin_options: crate::ui::menu::SkinOptions,
+    mod_channels: Vec<String>,
+    frames: Option<FrameFilter>,
     chat: ChatSender,
     key_pair_rx: mpsc::UnboundedReceiver<Option<std::sync::Arc<ProfileKeyPair>>>,
 }
@@ -855,6 +898,8 @@ async fn game_loop(
         view_distance,
         chat_options,
         skin_options,
+        mod_channels,
+        frames,
         mut chat,
         mut key_pair_rx,
     } = args;
@@ -900,10 +945,16 @@ async fn game_loop(
             data: super::brand_payload(),
         };
         write_game_frame(&mut conn.writer, translation, brand.encode()).await?;
+        if let Some(register) = register_payload(&mod_channels) {
+            write_game_frame(&mut conn.writer, translation, register.encode()).await?;
+        }
     }
+    let mut replaced_frames = std::collections::VecDeque::new();
     loop {
-        let raw = if let Some(raw) = deferred_login.take() {
-            Ok(raw)
+        let (raw, from_server) = if let Some(raw) = replaced_frames.pop_front() {
+            (Ok(raw), false)
+        } else if let Some(raw) = deferred_login.take() {
+            (Ok(raw), true)
         } else {
             // TODO: reads and writes share this task, so a blocked write stops
             // the client reading. Harmless against a socket, but an integrated
@@ -924,11 +975,19 @@ async fn game_loop(
                     chat.tick();
                     continue;
                 }
-                raw = conn.reader.read() => raw,
+                raw = conn.reader.read() => (raw, true),
             }
         };
         let raw = raw?;
-        super::capture::record(Phase::Game, &raw);
+        if from_server {
+            super::capture::record(Phase::Game, &raw);
+            if let Some(filter) = &frames
+                && let FrameOutcome::Replace(rewritten) = filter.inbound(FramePhase::Game, &raw)
+            {
+                replaced_frames.extend(rewritten.into_iter().map(Vec::into_boxed_slice));
+                continue;
+            }
+        }
         if let Some(flag) = translation.and_then(|t| t.server_data_secure_chat(&raw)) {
             super::lifecycle_wire::send_secure_chat(flag, event_tx);
         }
@@ -997,9 +1056,8 @@ async fn game_loop(
                 write_game_frame(&mut conn.writer, translation, ack).await?;
                 let next = config_sequence(
                     &mut conn,
-                    view_distance,
-                    chat_options,
-                    skin_options,
+                    &super::client_information(view_distance, chat_options, skin_options),
+                    &mod_channels,
                     event_tx,
                     &mut outbound_rx,
                     Some(&configured),
@@ -1061,7 +1119,7 @@ async fn write_outbound(
     if let Outbound::UseSwing(hand) = out {
         // Already the wire version's frame: the native one has no such packet.
         if let Some(frame) = translation.and_then(|t| t.use_swing_frame(hand)) {
-            writer.write(&frame).await?;
+            writer.write_filtered(FramePhase::Game, &frame).await?;
         }
         return Ok(());
     }
@@ -1105,6 +1163,14 @@ fn outbound_frame(
     })
 }
 
+/// `minecraft:register` listing the channels the mods listen on, if any.
+fn register_payload(mod_channels: &[String]) -> Option<GamePacket> {
+    (!mod_channels.is_empty()).then(|| GamePacket::CustomPayload {
+        id: REGISTER_CHANNEL.into(),
+        data: encode_channels(mod_channels),
+    })
+}
+
 /// A custom click action for `phase`, unless the wire version predates the
 /// packet (the id translation passes appended packets through unmapped) or
 /// the action doesn't encode.
@@ -1137,7 +1203,7 @@ async fn write_game_frame(
         _ => vec![frame],
     };
     for frame in frames {
-        writer.write(&frame).await?;
+        writer.write_filtered(FramePhase::Game, &frame).await?;
     }
     Ok(())
 }
@@ -1165,7 +1231,10 @@ async fn write_config_frame(conn: &mut Conn, frame: Vec<u8>) -> Result<(), Conne
         },
         None => frame,
     };
-    Ok(conn.writer.write(&frame).await?)
+    Ok(conn
+        .writer
+        .write_filtered(FramePhase::Configuration, &frame)
+        .await?)
 }
 
 fn friendly_error_reason(err: &ConnectionError) -> String {
@@ -1344,6 +1413,8 @@ mod tests {
                 view_distance: 8,
                 chat_options: crate::ui::chat::ChatOptions::default(),
                 skin_options: crate::ui::menu::SkinOptions::default(),
+                mod_channels: Vec::new(),
+                frames: None,
             },
             event_tx,
             packet_tx,
@@ -1360,21 +1431,41 @@ mod tests {
 
     #[tokio::test]
     async fn joins_an_integrated_server_over_the_pipe() {
-        joins_over_the_pipe(false).await;
+        joins_over_the_pipe(false, None, None).await;
     }
 
     /// The server asks for encryption without authentication: everything
     /// after the client's key is encrypted both ways.
     #[tokio::test]
     async fn joins_a_server_that_turns_encryption_on() {
-        joins_over_the_pipe(true).await;
+        joins_over_the_pipe(true, None, None).await;
+    }
+
+    /// A `frames_in` mod unwraps the finish of configuration, which the
+    /// server sent inside a frame of the mod's own.
+    #[tokio::test]
+    #[ignore = "builds the examples for wasm32-wasip2"]
+    async fn a_frames_mod_rewrites_configuration_frames() {
+        const WRAPPER: u8 = 0x7c;
+        let (_dir, mods) = crate::app::mod_examples::loaded("translator", &[]);
+        let filter = mods.frame_filter();
+        let started = std::time::Instant::now();
+        while filter.inbound(FramePhase::Configuration, &[WRAPPER, 9]) == FrameOutcome::Pass {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        joins_over_the_pipe(false, Some(filter), Some(WRAPPER)).await;
     }
 
     /// The whole join over an in-memory pipe, against a peer that sends only
     /// the frames the client actually requires: the hello when `encrypted`,
     /// login finished, then finish configuration. No registry data and no
     /// compression.
-    async fn joins_over_the_pipe(encrypted: bool) {
+    async fn joins_over_the_pipe(
+        encrypted: bool,
+        frames: Option<FrameFilter>,
+        wrapper: Option<u8>,
+    ) {
         use pomme_protocol::codec::Reader;
         use pomme_protocol::wire::{write_utf, write_varint};
         use uuid::Uuid;
@@ -1423,6 +1514,11 @@ mod tests {
                 view_distance: 8,
                 chat_options: crate::ui::chat::ChatOptions::default(),
                 skin_options: crate::ui::menu::SkinOptions::default(),
+                mod_channels: vec![
+                    "copperworks:pipes".to_owned(),
+                    "copperworks:ping".to_owned(),
+                ],
+                frames,
             },
             event_tx,
             packet_tx,
@@ -1466,8 +1562,25 @@ mod tests {
         let mut r = Reader::new(&information);
         r.utf(16).unwrap();
         assert_eq!(r.u8(), Ok(8), "the view distance");
+        let register = sent(&mut peer, Phase::Configuration, "custom_payload").await;
+        let mut r = Reader::new(&register);
+        assert_eq!(r.identifier(), Ok(REGISTER_CHANNEL));
+        let channels = r.bytes(r.remaining()).unwrap();
+        assert_eq!(
+            decode_channels(channels),
+            ["copperworks:pipes", "copperworks:ping"]
+        );
 
-        send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await;
+        match wrapper {
+            Some(wrapper) => {
+                let finish = frame(Phase::Configuration, "finish_configuration", &[]);
+                peer.writer
+                    .write(&[&[wrapper][..], &finish].concat())
+                    .await
+                    .unwrap();
+            }
+            None => send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await,
+        }
         sent(&mut peer, Phase::Configuration, "finish_configuration").await;
 
         // Protocol selection and the end of login precede configuration; the

@@ -3,12 +3,26 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pomme_item::dynamic::ModItems;
+use pomme_item::{ItemStack, ItemStackData};
+use pomme_mods::RawEvent;
+use pomme_registry::builtin::ItemKind;
 use serde_json::{Value, json};
+use winit::dpi::PhysicalPosition;
+use winit::event::{MouseScrollDelta, TouchPhase as WinitTouchPhase};
 
 use super::protocol::{self, Command, CreativeSetSlot};
-use crate::app::core::AppCore;
+use crate::app::core::{AppCore, set_block_and_remesh};
 use crate::app::input::{Action, InputKey};
+use crate::app::mod_block_cache::store;
+use crate::app::mod_input::{
+    RawInput, cursor_input, key_input, mouse_button_input, scroll_input, touch_input,
+};
 use crate::app::phases::AppPhase;
+use crate::app::phases::in_game::GameState;
+use crate::net::connection::ConnectionHandle;
+use crate::net::{MenuId, NetworkEvent};
+use crate::position::BlockPos;
 
 /// How long a requested screenshot may take to be written.
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,7 +49,7 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
     };
     Outcome::Done(match command {
         Command::Chat { text } => {
-            connection.packet_tx.send_chat(text.clone());
+            core.send_chat_message(game, connection, text.clone());
             Ok(Value::Null)
         }
         Command::OpenInventory | Command::CloseMenu => {
@@ -98,10 +112,16 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             }
             Ok(Value::Null)
         }
+        Command::ModBlock(block) => set_mod_block(core, game, block),
+        Command::ModMenu(menu) => open_mod_menu(core, game, connection, menu),
+        Command::ModItem(item) => give_mod_item(connection, item),
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Scroll { y } => {
             if game.gui_open() || game.options_from_game {
-                core.input.on_menu_scroll_xy(0.0, *y);
+                let input = scroll_input(MouseScrollDelta::LineDelta(0.0, *y));
+                if delivered(core, &input) {
+                    core.input.on_menu_scroll_xy(0.0, *y);
+                }
                 Ok(Value::Null)
             } else {
                 Err("scroll needs a screen open".into())
@@ -137,6 +157,7 @@ pub fn runs_anywhere(command: &Command) -> bool {
             | Command::Text { .. }
             | Command::MouseDown { .. }
             | Command::MouseUp { .. }
+            | Command::Touch(_)
             | Command::Screenshot { .. }
     )
 }
@@ -150,17 +171,26 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
                 AppPhase::InGame { game, .. } => game.wants_text_input(),
                 _ => true,
             };
-            core.input.press_key(code, press.ctrl, to_screen);
+            let modifiers = core.input.modifiers_state();
+            let down = delivered(core, &key_input(code, true, false, modifiers));
+            delivered(core, &key_input(code, false, false, modifiers));
+            if down {
+                core.input.press_key(code, press.ctrl, to_screen);
+            }
             Value::Null
         }),
         Command::KeyDown(key) | Command::KeyUp(key) => {
             keyboard_key(&key.action, &key.key).map(|code| {
                 let down = matches!(command, Command::KeyDown(_));
-                core.input.hold_key(code, down, key.repeat);
+                let modifiers = core.input.modifiers_state();
+                if delivered(core, &key_input(code, down, key.repeat, modifiers)) {
+                    core.input.hold_key(code, down, key.repeat);
+                }
                 Value::Null
             })
         }
         Command::Focus { focused } => {
+            delivered(core, &RawInput::plain(RawEvent::Focus(*focused)));
             crate::app::focus_changed(core, phase, *focused);
             Ok(Value::Null)
         }
@@ -173,7 +203,10 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
             .ok_or_else(|| "no window yet".to_owned())
             .map(|gfx| {
                 let gs = gui_scale(core, gfx);
-                core.input.on_cursor_moved(at[0] * gs, at[1] * gs);
+                let (x, y) = (at[0] * gs, at[1] * gs);
+                if delivered(core, &cursor_input(f64::from(x), f64::from(y))) {
+                    core.input.on_cursor_moved(x, y);
+                }
                 Value::Null
             }),
         Command::CursorToButton { label } => super::buttons::find(label)
@@ -183,7 +216,20 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
                 Value::Null
             }),
         Command::Text { text } => {
-            core.input.type_text(text.clone());
+            if core.input.raw_gate.delivers_text(&mut core.mods, text) {
+                core.input.type_text(text.clone());
+            }
+            Ok(Value::Null)
+        }
+        Command::Touch(touch) => {
+            let phase = match touch.phase {
+                protocol::TouchPhase::Started => WinitTouchPhase::Started,
+                protocol::TouchPhase::Moved => WinitTouchPhase::Moved,
+                protocol::TouchPhase::Ended => WinitTouchPhase::Ended,
+                protocol::TouchPhase::Cancelled => WinitTouchPhase::Cancelled,
+            };
+            let at = PhysicalPosition::new(touch.at[0], touch.at[1]);
+            delivered(core, &touch_input(touch.id, phase, at));
             Ok(Value::Null)
         }
         Command::MouseDown { button } | Command::MouseUp { button } => {
@@ -192,7 +238,10 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
             } else {
                 winit::event::ElementState::Released
             };
-            core.input.harness_mouse_button((*button).into(), state);
+            let button = (*button).into();
+            if delivered(core, &mouse_button_input(button, state)) {
+                core.input.harness_mouse_button(button, state);
+            }
             Ok(Value::Null)
         }
         Command::Screenshot { path, keep_chat } => {
@@ -212,6 +261,12 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
         }
         _ => unreachable!("runs_anywhere lists the commands run here"),
     })
+}
+
+/// Whether the game handles `input` once the mods that want raw input have
+/// seen it, as for a window event.
+fn delivered(core: &mut AppCore, input: &RawInput) -> bool {
+    core.input.raw_gate.delivers(&mut core.mods, input)
 }
 
 fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
@@ -270,6 +325,141 @@ fn keyboard_key(
         },
         _ => Err("a key takes one of action or key".into()),
     }
+}
+
+/// The container id a harness-opened mod menu has.
+const HARNESS_CONTAINER_ID: i32 = 100;
+
+fn open_mod_menu(
+    core: &mut AppCore,
+    game: &mut GameState,
+    connection: &ConnectionHandle,
+    menu: &protocol::ModMenu,
+) -> Result<Value, String> {
+    let layout = core
+        .mods
+        .screen_layout(&menu.menu)
+        .ok_or_else(|| format!("{} has no layout", menu.menu))?;
+    let contents = layout.slot_count();
+    let mut items = vec![ItemStack::Empty; contents];
+    for slot in &menu.slots {
+        let kind = slot
+            .item
+            .parse::<ItemKind>()
+            .map_err(|()| format!("{} is not an item", slot.item))?;
+        let stack = items
+            .get_mut(slot.slot)
+            .ok_or_else(|| format!("{} has no slot {}", menu.menu, slot.slot))?;
+        *stack = ItemStack::new(kind, slot.count);
+    }
+    items.extend((9..45).map(|slot| game.player.inventory.slot(slot).clone()));
+    game.mod_menus.insert(menu.id, menu.menu.clone());
+    let events = [
+        NetworkEvent::OpenScreen {
+            container_id: HARNESS_CONTAINER_ID,
+            menu: MenuId::Wire(menu.id),
+            title: menu.title.clone(),
+        },
+        NetworkEvent::ContainerContent {
+            container_id: HARNESS_CONTAINER_ID,
+            items,
+            carried: ItemStack::Empty,
+            state_id: 0,
+        },
+    ];
+    for event in events {
+        connection
+            .event_tx
+            .try_send(event)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(Value::Null)
+}
+
+/// Server ids a mod item gets in the harness, past the vanilla ones.
+const HARNESS_ITEM_ID_BASE: u32 = 1 << 20;
+
+fn give_mod_item(connection: &ConnectionHandle, item: &protocol::ModItem) -> Result<Value, String> {
+    let id = ModItems::id_of(&item.name)
+        .ok_or_else(|| format!("{} is not a registered mod item", item.name))?;
+    if id.server_id().is_none() {
+        let server_id = HARNESS_ITEM_ID_BASE + ModItems::available().len() as u32;
+        ModItems::bind(&item.name, server_id)
+            .map_err(|error| format!("{}: {error:?}", item.name))?;
+    }
+    let stack = ItemStack::from(ItemStackData::of_mod(id, item.count));
+    connection
+        .event_tx
+        .try_send(NetworkEvent::PlayerInventorySlot {
+            index: item.slot,
+            item: stack,
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(Value::Null)
+}
+
+/// State ids a mod block gets in the harness, past the vanilla ones.
+const HARNESS_STATE_STRIDE: u32 = 256;
+
+fn set_mod_block(
+    core: &mut AppCore,
+    game: &mut GameState,
+    block: &protocol::ModBlock,
+) -> Result<Value, String> {
+    let id = core
+        .block_definitions
+        .block_id(&block.name)
+        .ok_or_else(|| format!("{} is not a registered mod block", block.name))?;
+    if !core.block_definitions.is_block_available(&block.name) {
+        let first = game.block_registry.block_state_table().state_count() as u32
+            + id.index() as u32 * HARNESS_STATE_STRIDE;
+        core.block_definitions
+            .bind_block(&block.name, first)
+            .map_err(|error| format!("{}: {error:?}", block.name))?;
+    }
+    game.sync_dynamic_blocks();
+    let table = game.block_registry.block_state_table();
+    let mut state = table
+        .first_state_of(&block.name)
+        .ok_or_else(|| format!("{} has no states", block.name))?;
+    for (key, value) in &block.properties {
+        state = table
+            .with_property(state, key, value)
+            .ok_or_else(|| format!("{} has no {key}={value}", block.name))?;
+    }
+    let [x, y, z] = block.at;
+    let pos = BlockPos::new(x, y, z);
+    set_block_and_remesh(game, pos, state);
+    if !block.cache.is_empty() {
+        set_block_cache(game, pos, &block.cache)?;
+    }
+    Ok(Value::Null)
+}
+
+fn set_block_cache(
+    game: &mut GameState,
+    pos: BlockPos,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+    let (cache, name) = game
+        .block_registry
+        .cached_block(state)
+        .ok_or("the block declares no cache")?;
+    let default = cache.default_combination();
+    let combination = cache
+        .combination_of(
+            values
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str())),
+        )
+        .map_err(|error| format!("{name}: {error}"))?;
+    let mut remesh = Vec::new();
+    store(game, &mut remesh, pos, combination, default);
+    for (column, section) in remesh {
+        game.enqueue_section_edit(column, section);
+    }
+    Ok(())
 }
 
 fn bind_keys(core: &mut AppCore, bind: &protocol::Bind) -> Result<Value, String> {

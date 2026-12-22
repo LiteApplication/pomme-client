@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet};
 
 use gilrs::ff::{BaseEffect, Effect, EffectBuilder, Repeat, Replay};
 use gilrs::{Button, GamepadId, Gilrs};
-use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, Touch};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use pomme_mods::{Hook, ModHost, ModInput};
+use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, Touch};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
-use self::touch::{TouchControls, TouchLayout, TouchOutput};
+use self::touch::{MAX_MOD_BUTTONS, TouchControls, TouchLayout, TouchOutput};
 use crate::app::TICK_RATE_MS;
+use crate::app::mod_input::RawInputGate;
 use crate::app::phases::AppPhase;
 use crate::app::state_slot::StateSlot;
 
@@ -23,11 +25,11 @@ pub mod key_bindings;
 mod metadata;
 pub mod touch;
 
-pub use action::Action;
+pub use action::{Action, DynamicActionDef, DynamicActionHandle, KeybindCategory, RegisterError};
 pub use controls::ControlOptions;
 pub use input_key::InputKey;
-pub use key_bindings::KeyBindings;
-pub use metadata::{ActionId, BindingMetadata, DisplayText, NOT_BOUND, StringId};
+pub use key_bindings::{KeyBindings, KeybindTarget};
+pub use metadata::{ActionId, BindingMetadata, DisplayText, ModActionId, NOT_BOUND, StringId};
 
 /// Left-stick deflection past which a direction counts as a digital press.
 pub const STICK_MOVEMENT_THRESHOLD: f32 = 0.25;
@@ -43,6 +45,7 @@ pub(crate) fn gamepad_movement_axes(analog: glam::Vec2) -> glam::Vec2 {
 pub const SHORT_RUMBLE_TIME: u32 = 5;
 
 pub struct InputState {
+    pub raw_gate: RawInputGate,
     pub key_bindings: KeyBindings,
     /// The Controls screen's options, as the menu holds them.
     pub controls: ControlOptions,
@@ -142,6 +145,179 @@ pub struct InputState {
     touch_actions_down: HashSet<Action>,
     /// Touch taps' releases, held back until the presses have been read.
     tap_releases: Vec<Action>,
+    /// Mod actions pressed since `clear_just_pressed_actions`, like
+    /// `recent_actions` but keyed by the live registry id.
+    dynamic_just_pressed: HashSet<ModActionId>,
+    /// Mod actions a touch tap pressed, kept down until its release, like
+    /// `touch_actions_down`.
+    dynamic_touch_down: HashSet<ModActionId>,
+    dynamic_tap_releases: Vec<ModActionId>,
+    /// Mod actions' queued presses, like `click_counts`.
+    dynamic_click_counts: HashMap<ModActionId, u32>,
+}
+
+/// One frame's player input, before it reaches the player and the view: the
+/// movement the player packet carries and the look the player turns by. The
+/// two are read separately, so a later filter can drop one and keep the other.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct InputFrame {
+    movement: PlayerInputState,
+    look: LookDelta,
+}
+
+impl InputFrame {
+    /// The tick's movement keys and stick, with no look yet.
+    pub fn from_input(input: &InputState) -> Self {
+        let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
+        Self {
+            movement: player_input_state(
+                input,
+                analog_move,
+                input.performing_action(Action::Sprint),
+            ),
+            look: LookDelta::default(),
+        }
+    }
+
+    pub fn movement(&self) -> &PlayerInputState {
+        &self.movement
+    }
+
+    /// Fills the movement half from the input the tick is allowed to read.
+    pub fn set_movement(&mut self, input: &InputState) {
+        self.movement = Self::from_input(input).movement;
+    }
+
+    /// Adds this frame's look, in the units `Entity.turn` adds.
+    pub fn set_look(&mut self, look: LookDelta) {
+        self.look = look;
+    }
+
+    pub fn to_mod(self) -> ModInput {
+        let m = &self.movement;
+        ModInput {
+            forward: m.forward,
+            backward: m.backward,
+            left: m.left,
+            right: m.right,
+            jump: m.jump,
+            sneak: m.shift,
+            sprint: m.sprint,
+            look_yaw: self.look.y_rot_deg,
+            look_pitch: self.look.x_rot_deg,
+        }
+    }
+
+    pub fn filter(&mut self, mods: &mut ModHost) {
+        if mods.wants(Hook::FilterInput) {
+            let mut input = self.to_mod();
+            mods.filter_input(&mut input);
+            self.apply_mod(input);
+        }
+    }
+
+    pub fn apply_mod(&mut self, input: ModInput) {
+        self.movement = PlayerInputState {
+            forward: input.forward,
+            backward: input.backward,
+            left: input.left,
+            right: input.right,
+            jump: input.jump,
+            shift: input.sneak,
+            sprint: input.sprint,
+        };
+        self.look = LookDelta::new(input.look_yaw, input.look_pitch);
+    }
+
+    /// Takes the frame's look for whoever turns by it, once. A host filter
+    /// replaces it with `set_look` before this call; the player then turns by
+    /// whatever it left, and the view reads the player's look afterwards.
+    pub fn take_look(&mut self) -> LookDelta {
+        std::mem::take(&mut self.look)
+    }
+}
+
+/// A frame's look turning, already scaled by sensitivity and the invert
+/// options: exactly the deltas `Entity.turn` adds to (yaw, pitch).
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct LookDelta {
+    y_rot_deg: f32,
+    x_rot_deg: f32,
+}
+
+impl LookDelta {
+    pub const fn new(y_rot_deg: f32, x_rot_deg: f32) -> Self {
+        Self {
+            y_rot_deg,
+            x_rot_deg,
+        }
+    }
+
+    pub const fn y_rot_deg(self) -> f32 {
+        self.y_rot_deg
+    }
+
+    pub const fn x_rot_deg(self) -> f32 {
+        self.x_rot_deg
+    }
+}
+
+impl std::ops::Add for LookDelta {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(
+            self.y_rot_deg + other.y_rot_deg,
+            self.x_rot_deg + other.x_rot_deg,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct PlayerInputState {
+    forward: bool,
+    backward: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+    shift: bool,
+    sprint: bool,
+}
+
+pub fn player_input_state(
+    input: &InputState,
+    analog_move: glam::Vec2,
+    sprint_key_down: bool,
+) -> PlayerInputState {
+    PlayerInputState {
+        forward: input.action_held(Action::Forward) || analog_move.y > STICK_MOVEMENT_THRESHOLD,
+        backward: input.action_held(Action::Backward) || analog_move.y < -STICK_MOVEMENT_THRESHOLD,
+        left: input.action_held(Action::StrafeLeft) || analog_move.x > STICK_MOVEMENT_THRESHOLD,
+        right: input.action_held(Action::StrafeRight) || analog_move.x < -STICK_MOVEMENT_THRESHOLD,
+        jump: input.performing_action(Action::Jump),
+        shift: input.performing_action(Action::Sneak),
+        sprint: sprint_key_down,
+    }
+}
+
+impl PlayerInputState {
+    /// Vanilla `LocalPlayer.tick`'s `input.jump() || autoJumping`.
+    pub fn with_jump(mut self, jump: bool) -> Self {
+        self.jump |= jump;
+        self
+    }
+}
+
+pub fn serverbound_player_input(state: &PlayerInputState) -> pomme_protocol::serverbound::Input {
+    pomme_protocol::serverbound::Input {
+        forward: state.forward,
+        backward: state.backward,
+        left: state.left,
+        right: state.right,
+        jump: state.jump,
+        shift: state.shift,
+        sprint: state.sprint,
+    }
 }
 
 #[derive(Default)]
@@ -203,6 +379,7 @@ impl InputState {
         };
 
         Self {
+            raw_gate: RawInputGate::default(),
             key_bindings: KeyBindings::default(),
             controls: ControlOptions::default(),
             toggle_keys: controls::ToggleKeys::default(),
@@ -266,16 +443,22 @@ impl InputState {
             recent_actions: HashMap::new(),
             touch_actions_down: HashSet::new(),
             tap_releases: Vec::new(),
+            dynamic_just_pressed: HashSet::new(),
+            dynamic_touch_down: HashSet::new(),
+            dynamic_tap_releases: Vec::new(),
+            dynamic_click_counts: HashMap::new(),
         }
     }
 
-    pub fn update(&mut self, phase: &mut StateSlot<AppPhase>) -> bool {
+    pub(crate) fn update(&mut self, phase: &mut StateSlot<AppPhase>, mods: &mut ModHost) -> bool {
         let events: Vec<gilrs::Event> = match self.gamepad_manager.as_mut() {
             Some(manager) => std::iter::from_fn(|| manager.next_event()).collect(),
             None => Vec::new(),
         };
         for event in &events {
-            self.on_gamepad_event(event);
+            if self.raw_gate.delivers_gamepad(mods, event.id, &event.event) {
+                self.on_gamepad_event(event);
+            }
         }
         let held = self
             .touch
@@ -308,6 +491,7 @@ impl InputState {
                     } else if !game.paused
                         && !game.dead
                         && !game.full_screen_open()
+                        && game.mod_screen.is_none()
                         && game.player.game_mode != 3
                         && !game.chat.is_open()
                         && game.game_mode_switcher.is_none()
@@ -330,6 +514,9 @@ impl InputState {
                         should_apply_cursor_grab = true;
                     } else if game.sign_editor.is_some() {
                         game.close_sign_editor(&connection.packet_tx);
+                        should_apply_cursor_grab = true;
+                    } else if game.mod_screen.is_some() {
+                        game.mod_screen = None;
                         should_apply_cursor_grab = true;
                     } else if game.chunk_load_bench.is_some() {
                         // Cancel a running benchmark instead of opening the
@@ -518,9 +705,14 @@ impl InputState {
             gilrs::EventType::ButtonReleased(button, _) => (button, false),
             _ => return,
         };
+        self.press_gamepad_button(button, pressed);
+    }
+
+    fn press_gamepad_button(&mut self, button: Button, pressed: bool) {
         let actions = self.bound_actions(InputKey::Controller(button));
         if pressed {
             self.press_toggle_keys(&actions);
+            self.press_dynamic_actions(&InputKey::Controller(button));
         }
         for action in actions {
             match action {
@@ -554,9 +746,88 @@ impl InputState {
             .collect()
     }
 
+    /// Every live mod action bound to `input`.
+    fn bound_dynamic_actions(&self, input: &InputKey) -> Vec<ModActionId> {
+        self.key_bindings
+            .dynamic_actions_for_input(input)
+            .cloned()
+            .collect()
+    }
+
     /// Queues one press of `action`, vanilla `KeyMapping.click`.
     fn click(&mut self, action: Action) {
         *self.click_counts.entry(action).or_insert(0) += 1;
+    }
+
+    fn click_dynamic(&mut self, id: &ModActionId) {
+        *self.dynamic_click_counts.entry(id.clone()).or_insert(0) += 1;
+    }
+
+    /// A press of `input` reaching every mod action bound to it, with no
+    /// screen or text field taking the input.
+    fn press_dynamic_actions(&mut self, input: &InputKey) {
+        if !self.gameplay() {
+            return;
+        }
+        for id in self.bound_dynamic_actions(input) {
+            self.dynamic_just_pressed.insert(id.clone());
+            self.click_dynamic(&id);
+        }
+    }
+
+    /// Whether any input bound to the mod action is held, or a touch tap has it
+    /// down.
+    pub fn dynamic_action_held(&self, id: &ModActionId) -> bool {
+        self.dynamic_touch_down.contains(id)
+            || self
+                .key_bindings
+                .dynamic_inputs(id)
+                .is_some_and(|mut inputs| inputs.any(|input| self.input_pressed(input)))
+    }
+
+    /// Whether the mod action was pressed since `clear_just_pressed_actions`.
+    pub fn dynamic_action_just_pressed(&self, id: &ModActionId) -> bool {
+        self.dynamic_just_pressed.contains(id)
+    }
+
+    /// Every queued press of the mod action, like `take_clicks`.
+    pub fn dynamic_take_clicks(&mut self, id: &ModActionId) -> u32 {
+        self.dynamic_click_counts.remove(id).unwrap_or(0)
+    }
+
+    /// A touch tap of a live mod action, held down until the next
+    /// `clear_just_pressed_actions` like `TouchOutput::Tap`.
+    pub fn tap_dynamic_action(&mut self, id: &ModActionId) {
+        if !self.key_bindings.registry().contains(id) {
+            return;
+        }
+        self.dynamic_touch_down.insert(id.clone());
+        self.dynamic_just_pressed.insert(id.clone());
+        self.click_dynamic(id);
+        self.dynamic_tap_releases.push(id.clone());
+    }
+
+    /// Unloads one mod action and forgets everything it had pressed or queued.
+    pub fn unregister_dynamic_action(&mut self, handle: &DynamicActionHandle) -> bool {
+        if !self.key_bindings.unregister(handle) {
+            return false;
+        }
+        self.forget_dynamic_actions(|id| id == handle.id());
+        true
+    }
+
+    /// Unloads every mod action of `namespace`, as a mod unload does.
+    pub fn unregister_dynamic_namespace(&mut self, namespace: &str) -> usize {
+        let removed = self.key_bindings.unregister_namespace(namespace);
+        self.forget_dynamic_actions(|id| id.namespace() == namespace);
+        removed
+    }
+
+    fn forget_dynamic_actions(&mut self, gone: impl Fn(&ModActionId) -> bool) {
+        self.dynamic_just_pressed.retain(|id| !gone(id));
+        self.dynamic_touch_down.retain(|id| !gone(id));
+        self.dynamic_tap_releases.retain(|id| !gone(id));
+        self.dynamic_click_counts.retain(|id, _| !gone(id));
     }
 
     fn click_spectator_hotbar(&mut self) {
@@ -653,6 +924,7 @@ impl InputState {
 
     pub fn clear_just_pressed_actions(&mut self) {
         self.recent_actions.clear();
+        self.dynamic_just_pressed.clear();
 
         self.left_click.just_pressed = false;
         self.left_click.just_released = false;
@@ -663,6 +935,9 @@ impl InputState {
         // A release in the same pass as its press would overwrite it.
         for release in std::mem::take(&mut self.tap_releases) {
             self.touch_actions_down.remove(&release);
+        }
+        for release in std::mem::take(&mut self.dynamic_tap_releases) {
+            self.dynamic_touch_down.remove(&release);
         }
     }
 
@@ -706,6 +981,11 @@ impl InputState {
         } else {
             self.pressed.remove(&key);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cursor_captured_for_test(&mut self, captured: bool) {
+        self.cursor_captured = captured;
     }
 
     /// Pressed since the last `end_frame`, OS key repeats included (vanilla
@@ -760,6 +1040,7 @@ impl InputState {
 
     pub fn clear_click_counts(&mut self) {
         self.click_counts.clear();
+        self.dynamic_click_counts.clear();
         self.spectator_slot_presses.clear();
     }
 
@@ -984,6 +1265,7 @@ impl InputState {
         let actions = self.bound_actions(input);
         let gameplay = self.gameplay();
         self.press_toggle_keys(&actions);
+        self.press_dynamic_actions(&input);
         // Vanilla `handleKeybinds` visits slots in order: the last selects,
         // and in spectator each one reaches the menu.
         if gameplay {
@@ -1084,6 +1366,10 @@ impl InputState {
 
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
+    }
+
+    pub fn modifiers_state(&self) -> ModifiersState {
+        self.modifiers.state()
     }
 
     pub fn on_menu_key_event(&mut self, event: &winit::event::KeyEvent) {
@@ -1271,6 +1557,28 @@ impl InputState {
         &self.touch
     }
 
+    /// The mod actions that get a touch button, in the order of the Key Binds
+    /// screen, as many as fit.
+    pub fn touch_mod_actions(&self) -> Vec<&DynamicActionDef> {
+        let mut actions: Vec<_> = self.key_bindings.registry().iter().collect();
+        actions.sort_by(|a, b| {
+            a.ui_order
+                .cmp(&b.ui_order)
+                .then_with(|| (a.id.namespace(), a.id.path()).cmp(&(b.id.namespace(), b.id.path())))
+        });
+        actions.truncate(MAX_MOD_BUTTONS);
+        actions
+    }
+
+    pub fn touch_layout(&self, width: f32, height: f32, gs: f32) -> TouchLayout {
+        TouchLayout {
+            width,
+            height,
+            gs,
+            mod_actions: self.touch_mod_actions().len(),
+        }
+    }
+
     /// Gameplay gestures target actions independently of physical bindings;
     /// screen touches remain pointer events.
     fn apply_touch(&mut self, out: Vec<TouchOutput>) {
@@ -1299,6 +1607,15 @@ impl InputState {
                     self.touch_actions_down.insert(action);
                     self.recent_actions.insert(action, true);
                     self.tap_releases.push(action);
+                }
+                TouchOutput::ModAction(index) => {
+                    let id = self
+                        .touch_mod_actions()
+                        .get(index)
+                        .map(|def| def.id.clone());
+                    if let Some(id) = id {
+                        self.tap_dynamic_action(&id);
+                    }
                 }
                 TouchOutput::Hotbar(slot) => self.select_hotbar(slot),
                 TouchOutput::PointerMove(p) => self.on_cursor_moved(p.x, p.y),
@@ -1396,6 +1713,15 @@ impl InputState {
     }
 }
 
+/// A wheel step in GLFW's units, which vanilla reads: lines, with precise
+/// (trackpad) deltas at a tenth of a pixel on macOS and Wayland.
+pub fn scroll_amount(delta: MouseScrollDelta) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x, y),
+        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 10.0, p.y as f32 / 10.0),
+    }
+}
+
 /// The key's code, with Android's Back as Escape: it arrives with no physical
 /// code, and closes screens and chat as Escape does.
 pub fn key_code(event: &KeyEvent) -> Option<KeyCode> {
@@ -1463,9 +1789,106 @@ fn build_rumble_effect(
         .ok()
 }
 
+impl Default for InputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod binding_capture_tests {
     use super::*;
+
+    fn input_with(key: KeyCode) -> InputState {
+        let mut input = InputState::released();
+        input.set_key_pressed_for_test(key, true);
+        input
+    }
+
+    #[test]
+    fn a_frame_carries_the_movement_keys_and_the_sprint_key() {
+        let input = input_with(KeyCode::KeyW);
+        let frame = InputFrame::from_input(&input);
+        assert!(frame.movement().forward);
+        assert!(!frame.movement().backward);
+        assert!(!frame.movement().sprint);
+
+        let input = input_with(KeyCode::ControlLeft);
+        assert_eq!(
+            InputFrame::from_input(&input).movement().sprint,
+            input.action_held(Action::Sprint)
+        );
+    }
+
+    #[test]
+    fn a_frame_round_trips_through_the_mod_form() {
+        let mut frame = InputFrame::from_input(&input_with(KeyCode::KeyW));
+        frame.set_look(LookDelta::new(3.0, -1.0));
+        let mut swallowed = frame.to_mod();
+        assert!(swallowed.forward);
+        assert_eq!((swallowed.look_yaw, swallowed.look_pitch), (3.0, -1.0));
+        swallowed.forward = false;
+        swallowed.look_yaw = 0.0;
+        frame.apply_mod(swallowed);
+        assert!(!frame.movement().forward);
+        assert_eq!(frame.take_look(), LookDelta::new(0.0, -1.0));
+    }
+
+    #[test]
+    fn a_frame_starts_with_no_look() {
+        let mut frame = InputFrame::from_input(&InputState::released());
+        assert_eq!(frame.take_look(), LookDelta::default());
+    }
+
+    #[test]
+    fn filling_the_movement_later_keeps_the_look() {
+        let mut frame = InputFrame::from_input(&InputState::released());
+        frame.set_look(LookDelta::new(3.0, -1.0));
+        frame.set_movement(&input_with(KeyCode::KeyW));
+        assert!(frame.movement().forward);
+        assert_eq!(frame.take_look(), LookDelta::new(3.0, -1.0));
+    }
+
+    #[test]
+    fn taking_the_look_keeps_the_movement() {
+        let mut frame = InputFrame::from_input(&input_with(KeyCode::KeyW));
+        frame.set_look(LookDelta::new(4.0, -2.0));
+        assert_eq!(frame.take_look(), LookDelta::new(4.0, -2.0));
+        assert_eq!(frame.take_look(), LookDelta::default());
+        assert!(frame.movement().forward);
+    }
+
+    #[test]
+    fn the_jump_a_frame_carries_can_be_forced_on() {
+        let state = player_input_state(&InputState::released(), glam::Vec2::ZERO, false);
+        assert!(state.with_jump(true).jump);
+        assert!(serverbound_player_input(&state.with_jump(true)).jump);
+        assert!(!state.with_jump(false).jump);
+    }
+
+    #[test]
+    fn a_frames_movement_converts_to_the_player_input_packet_unchanged() {
+        let input = input_with(KeyCode::KeyW);
+        let frame = InputFrame::from_input(&input);
+        let packet = serverbound_player_input(frame.movement());
+        assert!(packet.forward);
+        assert!(!packet.backward && !packet.left && !packet.right);
+    }
+
+    #[test]
+    fn a_neutral_frame_sends_a_neutral_packet() {
+        let frame = InputFrame::from_input(&InputState::released());
+        let packet = serverbound_player_input(frame.movement());
+        assert!(
+            !packet.forward
+                && !packet.backward
+                && !packet.left
+                && !packet.right
+                && !packet.jump
+                && !packet.shift
+                && !packet.sprint
+        );
+    }
 
     #[test]
     fn fixed_catalog_escape_preserves_legacy_pause_routing() {
@@ -1631,6 +2054,7 @@ mod key_code_tests {
 
 #[cfg(test)]
 mod binding_lookup_tests {
+    use super::action::DynamicActionDef;
     use super::*;
 
     #[test]
@@ -1764,6 +2188,210 @@ mod binding_lookup_tests {
         assert!(input.left_just_pressed());
         input.apply_touch(vec![TouchOutput::PointerUp]);
         assert!(input.left_click.just_released);
+    }
+
+    fn register_mod_action(
+        input: &mut InputState,
+        id: &str,
+        defaults: Vec<InputKey>,
+    ) -> DynamicActionHandle {
+        input
+            .key_bindings
+            .register(DynamicActionDef::for_test(id, defaults))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_mod_action_is_held_just_pressed_and_clicked_from_the_keyboard() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        let id = wave.id();
+        assert!(!input.dynamic_action_held(id));
+
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, true);
+        assert!(input.dynamic_action_held(id));
+        assert!(input.dynamic_action_just_pressed(id));
+        assert_eq!(input.dynamic_take_clicks(id), 2);
+        assert_eq!(input.dynamic_take_clicks(id), 0);
+
+        input.clear_just_pressed_actions();
+        assert!(!input.dynamic_action_just_pressed(id));
+        assert!(input.dynamic_action_held(id));
+        input.on_key(KeyCode::KeyG, ElementState::Released, false);
+        assert!(!input.dynamic_action_held(id));
+    }
+
+    #[test]
+    fn a_touch_button_taps_the_mod_action_in_its_place_in_the_list() {
+        let mut input = InputState::released();
+        let first = register_mod_action(&mut input, "mymod:aaa", vec![]);
+        let second = register_mod_action(&mut input, "mymod:bbb", vec![]);
+        assert_eq!(input.touch_mod_actions().len(), 2);
+        input.apply_touch(vec![TouchOutput::ModAction(1)]);
+        assert!(input.dynamic_action_just_pressed(second.id()));
+        assert!(!input.dynamic_action_just_pressed(first.id()));
+        input.apply_touch(vec![TouchOutput::ModAction(7)]);
+    }
+
+    #[test]
+    fn a_mod_action_follows_its_rebinding_and_a_screen_blocks_its_presses() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        input
+            .key_bindings
+            .set_dynamic(wave.id(), vec![InputKey::Keyboard(KeyCode::KeyH)]);
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+        input.on_key(KeyCode::KeyH, ElementState::Pressed, false);
+        assert!(input.dynamic_action_just_pressed(wave.id()));
+        input.set_menu_capture(true);
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 0);
+        input.on_key(KeyCode::KeyH, ElementState::Pressed, false);
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+    }
+
+    #[test]
+    fn a_mod_action_is_clicked_by_a_gamepad_button_and_a_mouse_button() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Controller(Button::South)],
+        );
+        input.press_gamepad_button(Button::South, true);
+        assert!(input.dynamic_action_just_pressed(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 1);
+        input.press_gamepad_button(Button::South, false);
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 0);
+
+        input
+            .key_bindings
+            .set_dynamic(wave.id(), vec![InputKey::Mouse(MouseButton::Middle)]);
+        input.on_mouse_button(MouseButton::Middle, ElementState::Pressed);
+        assert!(input.dynamic_action_held(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 1);
+        input.on_mouse_button(MouseButton::Middle, ElementState::Released);
+        assert!(!input.dynamic_action_held(wave.id()));
+    }
+
+    #[test]
+    fn a_mod_action_tap_stays_down_until_the_presses_are_read() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(&mut input, "mymod:wave", Vec::new());
+        input.tap_dynamic_action(wave.id());
+        assert!(input.dynamic_action_held(wave.id()));
+        assert!(input.dynamic_action_just_pressed(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 1);
+        input.clear_just_pressed_actions();
+        assert!(!input.dynamic_action_held(wave.id()));
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+
+        let absent = ModActionId::parse("mymod:absent").unwrap();
+        input.tap_dynamic_action(&absent);
+        assert!(!input.dynamic_action_held(&absent));
+        assert_eq!(input.dynamic_take_clicks(&absent), 0);
+    }
+
+    #[test]
+    fn opening_a_screen_or_capture_drops_pending_mod_action_presses() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        input.screen_opened();
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 0);
+
+        input.set_menu_capture(false);
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        input.set_binding_capture(true);
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 0);
+    }
+
+    #[test]
+    fn unloading_a_mod_action_clears_its_state_but_keeps_its_saved_bindings() {
+        let mut input = InputState::released();
+        let wave = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        let other = register_mod_action(
+            &mut input,
+            "othermod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        input
+            .key_bindings
+            .set_dynamic(wave.id(), vec![InputKey::Keyboard(KeyCode::KeyH)]);
+        input.on_key(KeyCode::KeyH, ElementState::Pressed, false);
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+        input.tap_dynamic_action(wave.id());
+        assert!(input.dynamic_action_just_pressed(wave.id()));
+
+        assert!(input.unregister_dynamic_action(&wave));
+        assert!(!input.unregister_dynamic_action(&wave));
+        assert!(!input.dynamic_action_just_pressed(wave.id()));
+        assert!(!input.dynamic_action_held(wave.id()));
+        assert_eq!(input.dynamic_take_clicks(wave.id()), 0);
+        input.clear_just_pressed_actions();
+        assert!(input.dynamic_action_held(other.id()));
+        assert_eq!(input.dynamic_take_clicks(other.id()), 1);
+
+        let reloaded = register_mod_action(
+            &mut input,
+            "mymod:wave",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        assert!(
+            input
+                .key_bindings
+                .dynamic_matches(reloaded.id(), &InputKey::Keyboard(KeyCode::KeyH))
+        );
+        assert!(!input.dynamic_action_just_pressed(reloaded.id()));
+    }
+
+    #[test]
+    fn unloading_a_namespace_clears_only_its_actions() {
+        let mut input = InputState::released();
+        let one = register_mod_action(
+            &mut input,
+            "mymod:one",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        let two = register_mod_action(
+            &mut input,
+            "mymod:two",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        let kept = register_mod_action(
+            &mut input,
+            "keep:one",
+            vec![InputKey::Keyboard(KeyCode::KeyG)],
+        );
+        input.on_key(KeyCode::KeyG, ElementState::Pressed, false);
+
+        assert_eq!(input.unregister_dynamic_namespace("mymod"), 2);
+        for gone in [&one, &two] {
+            assert!(!input.dynamic_action_just_pressed(gone.id()));
+            assert_eq!(input.dynamic_take_clicks(gone.id()), 0);
+        }
+        assert!(input.dynamic_action_just_pressed(kept.id()));
+        assert_eq!(input.dynamic_take_clicks(kept.id()), 1);
     }
 
     #[test]

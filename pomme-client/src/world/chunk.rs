@@ -7,7 +7,7 @@ use pomme_protocol::section::{BitStorage, PalettedContainer, Section, Strategy, 
 use thiserror::Error;
 
 use super::block_entity::BlockEntities;
-use crate::position::ChunkPos;
+use crate::position::{BlockPos, ChunkPos};
 use crate::world::block::BlockStateTable;
 use crate::world::light::DataLayer;
 
@@ -272,10 +272,32 @@ fn state_in(sections: &[Section], x: u32, y: i32, z: u32, min_y: i32) -> BlockSt
         })
 }
 
+/// The cache combination a mod computed for one block of a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CacheEntry {
+    pub y: i32,
+    pub z: u8,
+    pub x: u8,
+    pub combination: u32,
+}
+
+impl CacheEntry {
+    fn key(&self) -> (i32, u8, u8) {
+        (self.y, self.z, self.x)
+    }
+
+    fn at(x: u32, y: i32, z: u32) -> (i32, u8, u8) {
+        (y, z as u8, x as u8)
+    }
+}
+
 /// A loaded column: what the client keeps of vanilla `LevelChunk`.
 #[derive(Debug)]
 pub struct Chunk {
     pub sections: Box<[Section]>,
+    /// Sorted by position, copied on write so a mesh job keeps the table it
+    /// started with.
+    block_cache: Arc<[CacheEntry]>,
     // TODO: only `MotionBlocking` is read (weather); the other kinds the
     // server sends cost ~0.7 KB per column.
     heightmaps: Vec<Heightmap>,
@@ -287,6 +309,7 @@ impl Chunk {
     pub fn empty(section_count: usize) -> Self {
         Self {
             sections: vec![Section::default(); section_count].into(),
+            block_cache: Arc::default(),
             heightmaps: Vec::new(),
         }
     }
@@ -307,6 +330,7 @@ impl Chunk {
             .collect::<DecodeResult<Vec<_>>>()?;
         Ok(Self {
             sections: sections.into(),
+            block_cache: Arc::default(),
             heightmaps: heightmaps
                 .iter()
                 .map(|(kind, raw)| Heightmap::new(*kind, height, min_y, raw))
@@ -344,6 +368,23 @@ impl Chunk {
         )
     }
 
+    /// The state the light engines read at a position: the cache variant the
+    /// mod chose for it, whose light rules may differ from the block's.
+    pub(crate) fn light_state(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        min_y: i32,
+        blocks: BlockStateTable,
+    ) -> BlockState {
+        let state = self.block_state(x, y, z, min_y);
+        match self.cache_combination(x, y, z) {
+            Some(combination) => blocks.cache_variant(state, combination),
+            None => state,
+        }
+    }
+
     /// Vanilla `LevelChunk.setBlockState`'s storage half: the section write,
     /// then the heightmaps. Returns the previous state.
     fn get_and_set_block_state(
@@ -360,10 +401,75 @@ impl Chunk {
         };
         let local_y = (y - min_y).rem_euclid(16) as u32;
         let previous = set_section_state(section, x, local_y, z, state, blocks);
+        if previous != state {
+            self.set_cache_combination(x, y, z, None);
+        }
         for heightmap in &mut self.heightmaps {
             heightmap.update(x, y, z, state, &self.sections);
         }
         previous
+    }
+
+    /// The cache combination stored for the block at a position of this
+    /// column.
+    pub(crate) fn cache_combination(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let key = CacheEntry::at(x.rem_euclid(16) as u32, y, z.rem_euclid(16) as u32);
+        let index = self
+            .block_cache
+            .binary_search_by_key(&key, CacheEntry::key)
+            .ok()?;
+        Some(self.block_cache[index].combination)
+    }
+
+    pub(crate) fn cache_entries(&self) -> &Arc<[CacheEntry]> {
+        &self.block_cache
+    }
+
+    /// Stores or removes the combination of a block; whether the table changed.
+    pub(crate) fn set_cache_combination(
+        &mut self,
+        x: u32,
+        y: i32,
+        z: u32,
+        combination: Option<u32>,
+    ) -> bool {
+        let key = CacheEntry::at(x, y, z);
+        let found = self.block_cache.binary_search_by_key(&key, CacheEntry::key);
+        let mut entries = Vec::new();
+        match (found, combination) {
+            (Ok(index), Some(value)) if self.block_cache[index].combination == value => {
+                return false;
+            }
+            (Err(_), None) => return false,
+            (Ok(index), Some(combination)) => {
+                entries.extend_from_slice(&self.block_cache);
+                entries[index].combination = combination;
+            }
+            (Ok(index), None) => {
+                entries.extend_from_slice(&self.block_cache);
+                entries.remove(index);
+            }
+            (Err(index), Some(combination)) => {
+                entries.extend_from_slice(&self.block_cache);
+                entries.insert(
+                    index,
+                    CacheEntry {
+                        y,
+                        z: z as u8,
+                        x: x as u8,
+                        combination,
+                    },
+                );
+            }
+        }
+        self.block_cache = entries.into();
+        true
+    }
+
+    pub(crate) fn clear_cache(&mut self) -> bool {
+        let had = !self.block_cache.is_empty();
+        self.block_cache = Arc::default();
+        had
     }
 
     /// The biome registry id at a block, or `None` outside the column.
@@ -655,6 +761,67 @@ impl ChunkStore {
         (old, (was_empty != is_empty).then_some(is_empty))
     }
 
+    /// The cache combination stored for the block at a position.
+    pub(crate) fn block_cache_combination(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        self.get_chunk(&ChunkPos::new(x.div_euclid(16), z.div_euclid(16)))?
+            .read()
+            .cache_combination(x, y, z)
+    }
+
+    /// The blocks with a stored cache combination in the columns within
+    /// `blocks` of `center` on X and Z: a superset of those within `blocks`.
+    pub(crate) fn cached_blocks_near(
+        &self,
+        center: glam::DVec3,
+        blocks: f64,
+    ) -> Vec<(BlockPos, u32)> {
+        let columns =
+            |at: f64| ((at - blocks).floor() as i32 >> 4)..=((at + blocks).floor() as i32 >> 4);
+        columns(center.x)
+            .flat_map(|x| columns(center.z).map(move |z| ChunkPos::new(x, z)))
+            .filter_map(|column| Some((column, self.get_chunk(&column)?)))
+            .flat_map(|(column, chunk)| {
+                chunk
+                    .read()
+                    .cache_entries()
+                    .iter()
+                    .map(|entry| {
+                        let pos = BlockPos::new(
+                            column.x * 16 + i32::from(entry.x),
+                            entry.y,
+                            column.z * 16 + i32::from(entry.z),
+                        );
+                        (pos, entry.combination)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Stores or removes the cache combination of the block at a position;
+    /// whether the stored value changed.
+    pub(crate) fn set_block_cache(&self, x: i32, y: i32, z: i32, combination: Option<u32>) -> bool {
+        let Some(chunk) = self.get_chunk(&ChunkPos::new(x.div_euclid(16), z.div_euclid(16))) else {
+            return false;
+        };
+        chunk.write().set_cache_combination(
+            x.rem_euclid(16) as u32,
+            y,
+            z.rem_euclid(16) as u32,
+            combination,
+        )
+    }
+
+    /// Drops every computed cache value; the columns that held some.
+    pub(crate) fn clear_block_caches(&self) -> Vec<ChunkPos> {
+        self.loaded_positions()
+            .filter(|pos| {
+                self.get_chunk(pos)
+                    .is_some_and(|chunk| chunk.write().clear_cache())
+            })
+            .collect()
+    }
+
     /// Reads a cell through a borrowed column; missing columns read as air.
     pub fn get_block_state(&self, x: i32, y: i32, z: i32) -> BlockState {
         let chunk_pos = ChunkPos::new(x.div_euclid(16), z.div_euclid(16));
@@ -663,6 +830,27 @@ impl ChunkStore {
         };
         let chunk = chunk_lock.read();
         chunk.block_state(x, y, z, self.min_y)
+    }
+
+    /// The state to take shapes from: the cache variant of the block when a
+    /// mod computed one, else the state itself.
+    pub(crate) fn get_shape_state(
+        &self,
+        table: BlockStateTable,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> BlockState {
+        let state = self.get_block_state(x, y, z);
+        if !table.has_cache() {
+            return state;
+        }
+        let Some(chunk) = self.borrow_chunk(&ChunkPos::new(x.div_euclid(16), z.div_euclid(16)))
+        else {
+            return state;
+        };
+        let combination = chunk.read().cache_combination(x, y, z);
+        combination.map_or(state, |combination| table.cache_variant(state, combination))
     }
 
     pub fn height(&self) -> u32 {
@@ -748,6 +936,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cache_combinations_stay_sorted_and_go_with_their_block() {
+        let mut chunk = Chunk::empty(24);
+        assert!(chunk.set_cache_combination(3, 70, 4, Some(5)));
+        assert_eq!(chunk.cache_combination(3 + 32, 70, 4 - 16), Some(5));
+        assert_eq!(chunk.cache_combination(3, 70, 5), None);
+        assert!(chunk.set_cache_combination(1, -20, 9, Some(2)));
+        assert!(chunk.set_cache_combination(3, 70, 2, Some(7)));
+        assert!(!chunk.set_cache_combination(3, 70, 4, Some(5)));
+        assert!(chunk.set_cache_combination(3, 70, 4, Some(6)));
+        let entries: Vec<_> = chunk
+            .cache_entries()
+            .iter()
+            .map(|e| (e.x, e.y, e.z, e.combination))
+            .collect();
+        assert_eq!(entries, [(1, -20, 9, 2), (3, 70, 2, 7), (3, 70, 4, 6)]);
+        let kept = Arc::clone(chunk.cache_entries());
+        let stone = BlockStateTable::native().find_state("stone", &[]);
+        chunk.get_and_set_block_state(3, 70, 4, stone, OVERWORLD_MIN_Y, BlockStateTable::native());
+        assert_eq!(chunk.cache_entries().len(), 2);
+        assert_eq!(kept.len(), 3);
+        assert!(!chunk.set_cache_combination(3, 70, 4, None));
+        assert!(chunk.clear_cache());
+        assert!(chunk.cache_entries().is_empty());
+    }
 
     #[test]
     fn sky_light_tells_absent_layers_from_dark_ones() {

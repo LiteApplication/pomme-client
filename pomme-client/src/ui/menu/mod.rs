@@ -5,7 +5,9 @@ mod debug_options;
 mod friends_screen;
 pub(crate) mod helpers;
 mod main_screen;
+mod mods;
 mod options;
+pub(crate) use mods::{HookOrder, ModRequest, ModRow, ModStatus, ModsView};
 pub(crate) use options::{apply_resource_pack_options, sync_resource_packs};
 mod servers;
 mod splash;
@@ -17,12 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use pomme_dirs::MODS_DIR;
 use pomme_install::client::Channel;
 use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
 use crate::app::core::DisplayMode;
-use crate::app::input::{Action, ControlOptions, KeyBindings};
+use crate::app::input::{ControlOptions, KeyBindings, KeybindTarget};
 use crate::audio::SoundCategory;
 use crate::renderer::CloudMode;
 use crate::renderer::pipelines::menu_overlay::{
@@ -724,6 +727,10 @@ enum Screen {
     OptionsPommePerformance,
     OptionsPommeShaders,
     OptionsPommeUpdates,
+    OptionsMods,
+    OptionsModDetail(String),
+    OptionsModSettings(String),
+    OptionsModOrder,
     OptionsSkinCustomization,
     OptionsMusicSounds,
     OptionsControls,
@@ -753,6 +760,10 @@ impl Screen {
             Self::OptionsPommePerformance => Self::OptionsPommePerformance,
             Self::OptionsPommeShaders => Self::OptionsPommeShaders,
             Self::OptionsPommeUpdates => Self::OptionsPommeUpdates,
+            Self::OptionsMods => Self::OptionsMods,
+            Self::OptionsModDetail(id) => Self::OptionsModDetail(id.clone()),
+            Self::OptionsModSettings(id) => Self::OptionsModSettings(id.clone()),
+            Self::OptionsModOrder => Self::OptionsModOrder,
             Self::OptionsSkinCustomization => Self::OptionsSkinCustomization,
             Self::OptionsMusicSounds => Self::OptionsMusicSounds,
             Self::OptionsControls => Self::OptionsControls,
@@ -876,7 +887,7 @@ impl Default for SkinOptions {
 }
 
 pub struct MainMenu {
-    action_binding: Option<Action>,
+    action_binding: Option<KeybindTarget>,
     username: String,
     version: String,
     screen: Screen,
@@ -1060,6 +1071,7 @@ pub struct MainMenu {
     pub reload_fonts: bool,
     pack_search: TextFieldState,
     debug_search: TextFieldState,
+    mods: mods::ModsUi,
 }
 
 /// Vanilla EditBox max lengths (UTF-16 units): server name uses the EditBox
@@ -1087,7 +1099,7 @@ impl MainMenu {
         // boot.
         let ping_results: PingResults = Default::default();
         let settings = load_settings(game_dir);
-        *key_bindings = settings.key_bindings;
+        key_bindings.apply_saved(settings.key_bindings);
         let mut menu = Self {
             action_binding: None,
             username,
@@ -1233,6 +1245,7 @@ impl MainMenu {
             reload_fonts: false,
             pack_search: TextFieldState::new(MAX_SEARCH),
             debug_search: TextFieldState::new(MAX_SEARCH),
+            mods: mods::ModsUi::new(game_dir.join(MODS_DIR)),
         };
         // Saved on Bedrock but its files are gone: start on Default and pick
         // Bedrock again, which downloads them and then switches.
@@ -1267,6 +1280,10 @@ impl MainMenu {
         {
             self.scroll_offset = 0.0;
         }
+        if mods::is_mods_screen(&screen) || mods::is_mods_screen(&self.screen) {
+            self.scroll_offset = 0.0;
+        }
+        self.mods.leave_screen();
         self.scrollbar_drag = None;
         self.screen = screen;
         self.end_binding_capture();
@@ -1602,6 +1619,10 @@ impl MainMenu {
                 | Screen::OptionsPommePerformance
                 | Screen::OptionsPommeShaders
                 | Screen::OptionsPommeUpdates
+                | Screen::OptionsMods
+                | Screen::OptionsModDetail(_)
+                | Screen::OptionsModSettings(_)
+                | Screen::OptionsModOrder
                 | Screen::OptionsSkinCustomization
                 | Screen::OptionsMusicSounds
                 | Screen::OptionsControls
@@ -1915,6 +1936,18 @@ impl MainMenu {
                 &text_width_fn,
                 key_bindings,
             ),
+            Screen::OptionsMods => {
+                self.build_mods_list(screen_w, screen_h, input, &text_width_fn, key_bindings)
+            }
+            Screen::OptionsModDetail(_) => {
+                self.build_mod_detail(screen_w, screen_h, input, &text_width_fn, key_bindings)
+            }
+            Screen::OptionsModSettings(_) => {
+                self.build_mod_settings(screen_w, screen_h, input, &text_width_fn, key_bindings)
+            }
+            Screen::OptionsModOrder => {
+                self.build_mod_order(screen_w, screen_h, input, &text_width_fn, key_bindings)
+            }
             Screen::OptionsSkinCustomization => {
                 self.build_options_skin(screen_w, screen_h, input, &text_width_fn, key_bindings)
             }

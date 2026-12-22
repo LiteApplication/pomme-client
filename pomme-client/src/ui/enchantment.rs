@@ -14,6 +14,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, push_cursor_stack, push_panel,
     resolve_gesture,
 };
+use super::container_geometry::DEFAULT_TITLE;
 use super::text::TextSpan;
 use crate::net::registry_holder::RegistryHolder;
 use crate::player::menu_click::ContainerKind;
@@ -228,7 +229,7 @@ pub fn build_enchantment(
         SpriteId::EnchantingTableBackground,
     );
     elements.push(MenuElement::PictureInPicture);
-    panel.label(elements, 8.0, 6.0, title);
+    panel.label(elements, DEFAULT_TITLE.0, DEFAULT_TITLE.1, title);
     panel.inventory_label(elements, 72.0);
 
     let item = |num: u16| slots.get(num as usize).unwrap_or(&ItemStack::Empty);
@@ -518,10 +519,7 @@ fn push_clue_tooltip(
             continue;
         };
 
-        let mut lines = vec![TooltipLine {
-            spans: clue,
-            right_align: false,
-        }];
+        let mut lines = vec![TooltipLine::from_spans(clue)];
         if !creative {
             lines.push(TooltipLine::new(String::new(), WHITE));
             if experience_level < min_level {
@@ -547,6 +545,7 @@ fn push_clue_tooltip(
             x: cursor.0,
             y: cursor.1,
             lines,
+            subject: None,
             scale: FONT_SIZE * s,
             screen_w,
             screen_h,

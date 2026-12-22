@@ -239,11 +239,24 @@ fn template_value(stack: &ItemStack, names: &dyn Names) -> Option<Value> {
 // TODO: a component with no form here is left out, as is one holding an
 // entry `names` lacks.
 pub fn stack_json(stack: &crate::ItemStackData, names: &dyn Names) -> serde_json::Value {
-    let components: serde_json::Map<_, _> = patch_values(&stack.component_patch, names)
-        .filter_map(|(name, value)| Some((name, value?.to_json())))
+    let own = stack
+        .modded
+        .and_then(crate::dynamic::ModItemId::item)
+        .into_iter()
+        .flat_map(|item| item.own_components())
+        .filter(|(kind, _)| !stack.component_patch.has(*kind))
+        .filter_map(|(kind, bytes)| {
+            let name = pomme_registry::Identifier::from(*kind).to_string();
+            Some((name, value_of(*kind, bytes, names)?.to_json()))
+        });
+    let components: serde_json::Map<_, _> = own
+        .chain(
+            patch_values(&stack.component_patch, names)
+                .filter_map(|(name, value)| Some((name, value?.to_json()))),
+        )
         .collect();
     serde_json::json!({
-        "id": pomme_registry::Identifier::from(stack.kind).to_string(),
+        "id": stack.registry_name(),
         "count": stack.count,
         "components": components,
     })

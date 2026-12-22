@@ -1,0 +1,13 @@
+error: unknown hook build_viw, expected one of build_view, filter_input
+ --> tests/ui/unknown_hook_attribute.rs:5:8
+  |
+5 | #[hook(build_viw)]
+  |        ^^^^^^^^^
+
+warning: unused import: `RenderView`
+ --> tests/ui/unknown_hook_attribute.rs:1:17
+  |
+1 | use pomme_sdk::{RenderView, hook, mod_main};
+  |                 ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

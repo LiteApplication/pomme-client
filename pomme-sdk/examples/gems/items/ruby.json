@@ -1,0 +1,10 @@
+{
+  "id": "ruby",
+  "name": "Ruby",
+  "texture": "gems:item/ruby",
+  "rarity": "rare",
+  "tooltip": [
+    "A very red stone."
+  ],
+  "stack_size": 16
+}

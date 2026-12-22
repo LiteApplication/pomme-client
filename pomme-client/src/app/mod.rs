@@ -7,6 +7,19 @@ mod illusioner;
 pub mod input;
 mod install;
 pub mod level_load;
+pub(crate) mod mod_block_cache;
+pub(crate) mod mod_block_models;
+pub(crate) mod mod_blocks;
+pub(crate) mod mod_chat;
+pub(crate) mod mod_devices;
+#[cfg(test)]
+pub(crate) mod mod_examples;
+pub mod mod_host;
+pub(crate) mod mod_hud;
+pub(crate) mod mod_input;
+pub(crate) mod mod_items;
+pub(crate) mod mod_screens;
+pub(crate) mod mod_sound;
 pub(crate) mod phantom;
 pub mod phases;
 mod sniffer;
@@ -18,6 +31,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "test-harness")]
+use pomme_mods::Devices;
+use pomme_mods::WorldKey;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -26,7 +42,6 @@ use winit::window::{Window, WindowId};
 
 use crate::app::core::AppCore;
 use crate::app::input::Action;
-use crate::app::input::touch::TouchLayout;
 use crate::app::phases::connecting::{ConnectingUpdateResult, update_connecting};
 use crate::app::phases::in_game::{GameState, GameUpdateResult, start_chunk_load, update_game};
 use crate::app::phases::in_menu::{self, MenuUpdateResult, update_menu};
@@ -178,6 +193,13 @@ fn leave_world(
 ) -> AppPhase {
     drop(connection);
     core.audio.stop_all_sounds();
+    core.mods.disconnect();
+    core.mods.set_server(None);
+    core.forget_companion_check();
+    mod_host::end_connection(&mut core.input, &mut core.mods);
+    core.block_definitions.clear_block_bindings();
+    pomme_item::dynamic::ModItems::clear_bindings();
+    core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;
 
@@ -201,6 +223,19 @@ pub enum QuickPlay {
     Multiplayer(String),
     /// A save folder name.
     Singleplayer(String),
+}
+
+/// Names the world a mod's `/world` folder belongs to: the save folder, or
+/// the server address.
+fn mod_world_key(world: Option<&World>, transport: &Transport) -> Option<WorldKey> {
+    match (world, transport) {
+        (Some(world), _) => world
+            .dir()
+            .file_name()
+            .map(|name| WorldKey::singleplayer(&name.to_string_lossy())),
+        (None, Transport::Remote { server, .. }) => Some(WorldKey::server(server)),
+        (None, Transport::Memory { .. }) => None,
+    }
 }
 
 /// Connects with `connect_args`; `world` is the integrated server for a
@@ -233,6 +268,7 @@ fn start_connecting(
         ),
         (None, Transport::Memory { .. }) => None,
     };
+    core.mod_world = mod_world_key(world.as_ref(), &connect_args.transport);
     let connection = spawn_connection(&core.tokio_rt, connect_args);
     // An options save from before the session is no reason to tell this
     // server: the configuration phase sends the options as they stand.
@@ -288,6 +324,12 @@ impl App {
             harness: None,
             chunk_bench: None,
         }
+    }
+
+    /// Reloads a mod when its package changes on disk.
+    #[cfg(not(mobile))]
+    pub fn watch_mods(&mut self) {
+        self.core.watch_mods();
     }
 
     /// A `--chunk-bench` run: borderless, as most players play, never paused
@@ -379,16 +421,19 @@ impl App {
             AppPhase::InGame {
                 gfx,
                 connection,
+                mut game,
                 world: world @ Some(_),
-                ..
-            } => leave_world(
-                &mut self.core,
-                gfx,
-                Panorama::new(),
-                connection,
-                world,
-                AfterSaving::Quit,
-            ),
+            } => {
+                mod_screens::close_screens(&mut self.core.mods, &mut game);
+                leave_world(
+                    &mut self.core,
+                    gfx,
+                    Panorama::new(),
+                    connection,
+                    world,
+                    AfterSaving::Quit,
+                )
+            }
             AppPhase::SavingWorld {
                 gfx,
                 panorama,
@@ -501,6 +546,7 @@ impl App {
         if harness.is_some() {
             self.core.pause_on_lost_focus = false;
             self.core.test_window = true;
+            self.core.mods.set_devices(Devices::default());
         }
         self.harness = harness;
         self
@@ -796,7 +842,7 @@ impl ApplicationHandler for App {
                     &window,
                     self.core.resources(),
                     self.core.font_sources(),
-                    self.core.use_vanilla_block_cache(),
+                    self.core.block_cache_mode(),
                     &self.core.data_dirs.cache_dir,
                     self.core.menu.vsync,
                 ) {
@@ -831,7 +877,7 @@ impl ApplicationHandler for App {
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
-        event: WindowEvent,
+        mut event: WindowEvent,
     ) {
         if let Some(install) = &mut self.install {
             match event {
@@ -882,6 +928,26 @@ impl ApplicationHandler for App {
                 || !matches!(event, WindowEvent::CursorMoved { .. }))
         {
             self.last_input = Instant::now();
+        }
+        let modifiers = self.core.input.modifiers_state();
+        if !self
+            .core
+            .input
+            .raw_gate
+            .delivers_window(&mut self.core.mods, &event, modifiers)
+        {
+            return;
+        }
+        if let WindowEvent::KeyboardInput { event: key, .. } = &mut event
+            && key.state.is_pressed()
+            && let Some(text) = &key.text
+            && !self
+                .core
+                .input
+                .raw_gate
+                .delivers_text(&mut self.core.mods, text)
+        {
+            key.text = None;
         }
         let binding_capture = self.core.menu.binding_capture_active()
             && self.core.unfocused_since.is_none()
@@ -1041,6 +1107,7 @@ impl ApplicationHandler for App {
                                     }
                                 } else if game.server_dialog.is_some()
                                     || game.pack_prompt.is_some()
+                                    || game.mod_consent.is_some()
                                     || (game.chat.has_pending_modal_prompt()
                                         && !game.chat.is_open())
                                 {
@@ -1205,17 +1272,10 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                // In GLFW's units, which vanilla reads: lines, with precise
-                // (trackpad) deltas at a tenth of a pixel on macOS and Wayland.
                 // TODO: vanilla then applies `mouseWheelSensitivity` and
                 // `discreteMouseScroll` (MouseHandler.onScroll); pomme has
                 // neither option, so these act as their defaults (1.0, off).
-                let (scroll_x, scroll_y) = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    winit::event::MouseScrollDelta::PixelDelta(p) => {
-                        (p.x as f32 / 10.0, p.y as f32 / 10.0)
-                    }
-                };
+                let (scroll_x, scroll_y) = input::scroll_amount(delta);
                 let scroll = scroll_y;
                 match self.phase.get_mut() {
                     AppPhase::InMenu { .. } | AppPhase::Connecting { .. } => {
@@ -1269,11 +1329,8 @@ impl ApplicationHandler for App {
                 if let Some(gfx) = self.phase.gfx_mut() {
                     let width = gfx.renderer.screen_width() as f32;
                     let height = gfx.renderer.screen_height() as f32;
-                    let layout = TouchLayout {
-                        width,
-                        height,
-                        gs: self.core.menu.gui_scale(width, height),
-                    };
+                    let gs = self.core.menu.gui_scale(width, height);
+                    let layout = self.core.input.touch_layout(width, height, gs);
                     self.core.input.on_touch(&touch, gameplay, &layout);
                 }
             }
@@ -1338,7 +1395,7 @@ impl ApplicationHandler for App {
                 if !matches!(self.phase.get(), AppPhase::InGame { .. }) {
                     core.input.set_menu_capture(true);
                 }
-                let should_apply_cursor_grab = core.input.update(&mut self.phase);
+                let should_apply_cursor_grab = core.input.update(&mut self.phase, &mut core.mods);
                 if should_apply_cursor_grab
                     && let AppPhase::InGame { gfx, game, .. } = self.phase.get_mut()
                 {
@@ -1430,6 +1487,10 @@ impl ApplicationHandler for App {
                                 // have left set.
                                 gfx.window.set_cursor(winit::window::CursorIcon::Default);
                                 core.apply_cursor_grab(&gfx.window, Some(&mut game));
+                                core.check_companions(world.is_some());
+                                if let Some(key) = &core.mod_world {
+                                    core.mods.join(key);
+                                }
 
                                 AppPhase::InGame {
                                     gfx,
@@ -1459,15 +1520,19 @@ impl ApplicationHandler for App {
                                 world,
                             },
                             result @ (GameUpdateResult::ManualDisconnect
-                            | GameUpdateResult::ExitToTitle) => disconnect(
-                                core,
-                                gfx,
-                                Panorama::new(),
-                                connection,
-                                world,
-                                matches!(result, GameUpdateResult::ExitToTitle),
-                            ),
+                            | GameUpdateResult::ExitToTitle) => {
+                                mod_screens::close_screens(&mut core.mods, &mut game);
+                                disconnect(
+                                    core,
+                                    gfx,
+                                    Panorama::new(),
+                                    connection,
+                                    world,
+                                    matches!(result, GameUpdateResult::ExitToTitle),
+                                )
+                            }
                             GameUpdateResult::Disconnected { reason } => {
+                                mod_screens::close_screens(&mut core.mods, &mut game);
                                 core.menu.show_disconnect(
                                     Disconnection::lost(reason, world.is_some()),
                                     &core.input.key_bindings,
@@ -1514,6 +1579,7 @@ impl ApplicationHandler for App {
                     }
                 }
 
+                mod_sound::rule(&mut core.mods, &mut core.audio);
                 core.input.end_frame();
                 self.tick_chunk_bench(event_loop);
 
@@ -1558,6 +1624,11 @@ impl ApplicationHandler for App {
             && !self.core.test_window
             && self.core.input.is_cursor_captured()
             && self.world_has_pointer()
+            && self
+                .core
+                .input
+                .raw_gate
+                .delivers_look(&mut self.core.mods, delta)
         {
             self.core.input.on_mouse_motion(delta);
             self.last_input = Instant::now();

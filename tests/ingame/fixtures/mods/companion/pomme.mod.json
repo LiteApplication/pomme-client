@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "companion",
+  "version": "1.0.0",
+  "name": "Companion Pipes",
+  "depends": { "pomme-api": "1.*" },
+  "server": { "requires": true, "namespace": "companion" }
+}

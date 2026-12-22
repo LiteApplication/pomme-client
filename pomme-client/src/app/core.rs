@@ -1,23 +1,37 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Add;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
+use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
+use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey, discover};
+#[cfg(not(mobile))]
+use pomme_mods::{PackageWatcher, QUIET_PERIOD};
 use pomme_protocol::serverbound::{
-    ClientCommand, GamePacket, Input, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
+    ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
+use pomme_protocol::{Direction, PacketTable, Phase};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use winit::keyboard::KeyCode;
 use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window};
 
-use crate::app::input::{Action, InputState, STICK_MOVEMENT_THRESHOLD};
+use crate::app::input::{
+    Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
+};
 use crate::app::level_load::ReadyInputs;
+use crate::app::mod_blocks::{ModBlocks, apply_block_bindings};
+use crate::app::mod_chat::{self, Outgoing};
+use crate::app::mod_host::ModReloads;
+use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
-use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
+use crate::app::{
+    POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ, mod_devices, mod_host, mod_items, mod_screens,
+};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::audio::{CATEGORY_PLAYERS, SoundRef};
@@ -30,11 +44,10 @@ use crate::entity::{living_entity_aabb, ravager};
 use crate::entity::ridden::Rider;
 use crate::entity::{camel, horse, is_camel, is_equine};
 use crate::net::connection::ConnectionHandle;
-use crate::net::{DimensionInfo, NetworkEvent};
-use crate::particle::{ServerParticleKind, next_gaussian};
-use crate::physics::collision::CollisionWorld;
+use crate::net::{DimensionInfo, MenuId, NetworkEvent};
 use crate::physics::movement;
-use crate::player::interaction::{BrushingWorld, play_block_sound};
+use crate::player::LocalPlayer;
+use crate::player::exhaustion::Travel;
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::player::{LocalPlayer, brush};
@@ -45,26 +58,41 @@ use crate::resources::ResourceManager;
 use crate::resources::managers::ReloadableResourceManager;
 use crate::resources::pack_resources::{FileResourcesSupplier, PackType};
 use crate::resources::packs::{
-    BuiltinRepositorySource, FolderRepositorySource, Pack, PackEnablementConfig, PackId,
-    PackLocationInfo, PackPosition, PackRepository, PhysicalPack, RegisteredRepositorySource,
-    ServerPackRequest, SymlinkPolicy, ThemeSpecification, download_server_pack, pack_url,
+    BuiltinRepositorySource, FolderRepositorySource, ModRepositorySource, Pack,
+    PackEnablementConfig, PackId, PackLocationInfo, PackPosition, PackRepository, PhysicalPack,
+    RegisteredRepositorySource, ServerPackRequest, SymlinkPolicy, ThemeSpecification,
+    download_server_pack, pack_url,
 };
 use crate::ui::common::HeadProfile;
 use crate::ui::menu::{
     CREDITS_KEY_CTRL_L, CREDITS_KEY_CTRL_R, CREDITS_KEY_SPACE, CREDITS_KEY_UP, MainMenu, MenuInput,
     PanoramaTheme,
 };
+use crate::ui::mod_consent::ModConsentPrompt;
 use crate::ui::pack_prompt::PackPrompt;
 use crate::ui::server_list::{JoinedServer, ServerPackStatus};
 use crate::ui::text::InlineObject;
 use crate::user::UserData;
 use crate::world::block::block_registry::BlockDefinitions;
+use crate::world::block::render_assets::BlockCacheMode;
 use crate::world::block_entity::PotWobble;
 use crate::world::chunk::ChunkStore;
 use crate::world::environment::EnvironmentProbe;
 use crate::world::spawner::trial_spawner_event_sound;
 
 /// A server pack's status, as `ServerboundResourcePackPacket`.
+fn load_mods(game_dir: &Path) -> ModHost {
+    let storage = ModStorage::new(game_dir.join(MOD_DATA_DIR), game_dir.join(CONFIG_DIR));
+    let discovery = discover(&game_dir.join(MODS_DIR));
+    for failure in &discovery.failures {
+        tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
+    }
+    let mut host = ModHost::new(discovery.mods, &storage);
+    host.set_devices(mod_devices::devices());
+    host.add_discovery_failures(discovery.failures);
+    host
+}
+
 fn send_pack_status(connection: &ConnectionHandle, id: uuid::Uuid, action: ResourcePackAction) {
     connection.packet_tx.send(GamePacket::ResourcePack {
         id: id.as_u128(),
@@ -163,6 +191,20 @@ enum InlineObjectContent {
 }
 
 /// Vanilla `PlayerSkinRenderCache.CACHE_DURATION`.
+/// What a server with no configuration phase gets to announce its payload
+/// channels after the join.
+const COMPANION_WAIT_TICKS: u32 = 100;
+
+/// Whether the connection's wire version has a configuration phase, which is
+/// where a server announces its channels before the join.
+fn session_has_configuration() -> bool {
+    PacketTable::for_protocol(crate::version::session_protocol()).is_none_or(|table| {
+        table
+            .name_of(Phase::Configuration, Direction::Clientbound, 0)
+            .is_some()
+    })
+}
+
 const GLYPH_CACHE_DURATION: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// How long a frame spends on chunk packets before the rest wait for the
 /// next.
@@ -248,6 +290,7 @@ fn write_block(
     );
     game.edited_columns
         .insert(crate::position::ChunkPos::containing(pos));
+    crate::app::mod_block_cache::block_changed(game, pos);
     dirty_sections_for_block(
         priority_remesh,
         pos.x,
@@ -343,6 +386,18 @@ pub(crate) fn tick_moving_pistons(game: &mut GameState) {
             );
         }
     });
+    enqueue_edits(game, &remesh);
+}
+
+/// A block the client sets on its own, remeshed at once.
+#[cfg(feature = "test-harness")]
+pub(crate) fn set_block_and_remesh(
+    game: &mut GameState,
+    pos: crate::position::BlockPos,
+    state: pomme_block::BlockState,
+) {
+    let mut remesh = Vec::new();
+    set_client_block(game, &mut remesh, pos, state);
     enqueue_edits(game, &remesh);
 }
 
@@ -705,6 +760,24 @@ impl GameState {
         }
     }
 
+    /// Takes up blocks the mods added or rebound: the mesher reads the table
+    /// that holds them, so it starts over on it.
+    pub(crate) fn sync_dynamic_blocks(&mut self) {
+        if !self.block_registry.sync_dynamic_blocks() {
+            return;
+        }
+        self.mesh_dispatcher = self
+            .mesh_dispatcher
+            .recreate_for_version(self.block_registry.owned_render_view());
+        self.sync_distant_colors();
+        self.set_distant_cache_key();
+        self.light_engine
+            .set_block_state_table(self.block_registry.block_state_table());
+        crate::app::mod_block_cache::blocks_changed(self);
+        self.reset_mesh_columns();
+        self.remesh_all_columns();
+    }
+
     /// A fresh light engine for the chunk store's level, reading the current
     /// block table.
     fn respawn_light(&mut self, has_sky: bool) {
@@ -862,6 +935,7 @@ impl GameState {
             self.light_engine.chunk_loaded((pos.x, pos.z), chunk);
         }
         self.walker.update(VisUpdate::Load(pos));
+        crate::app::mod_block_cache::column_loaded(self, pos);
         // The column meshes once its queued light applies (vanilla
         // schedules the rebuild from enableChunkLight, not here).
         queue_light_apply(self, pos, light, true);
@@ -1001,7 +1075,7 @@ fn queue_light_apply(
 /// its own 16³ section plus any neighbour section it touches when on a boundary
 /// (the 3×3×3-block cascade → up to a few sections). Pushes deduped
 /// `(column, section_index)` keys.
-fn dirty_sections_for_block(
+pub(crate) fn dirty_sections_for_block(
     out: &mut Vec<(crate::position::ChunkPos, i32)>,
     x: i32,
     y: i32,
@@ -1075,33 +1149,6 @@ impl DisplayMode {
                 })
             }
         }
-    }
-}
-
-#[derive(Default, PartialEq)]
-pub struct PlayerInputState {
-    forward: bool,
-    backward: bool,
-    left: bool,
-    right: bool,
-    jump: bool,
-    shift: bool,
-    sprint: bool,
-}
-
-fn player_input_state(
-    input: &InputState,
-    analog_move: glam::Vec2,
-    sprint_key_down: bool,
-) -> PlayerInputState {
-    PlayerInputState {
-        forward: input.action_held(Action::Forward) || analog_move.y > STICK_MOVEMENT_THRESHOLD,
-        backward: input.action_held(Action::Backward) || analog_move.y < -STICK_MOVEMENT_THRESHOLD,
-        left: input.action_held(Action::StrafeLeft) || analog_move.x > STICK_MOVEMENT_THRESHOLD,
-        right: input.action_held(Action::StrafeRight) || analog_move.x < -STICK_MOVEMENT_THRESHOLD,
-        jump: input.performing_action(Action::Jump),
-        shift: input.performing_action(Action::Sneak),
-        sprint: sprint_key_down,
     }
 }
 
@@ -1204,18 +1251,6 @@ fn resolve_player_position_correction(
     })
 }
 
-fn serverbound_player_input(state: &PlayerInputState) -> Input {
-    Input {
-        forward: state.forward,
-        backward: state.backward,
-        left: state.left,
-        right: state.right,
-        jump: state.jump,
-        shift: state.shift,
-        sprint: state.sprint,
-    }
-}
-
 // GLFW's key-repeat shape, so a held DPad steps like a held arrow key
 // instead of once per rendered frame.
 const MENU_REPEAT_DELAY: f32 = 0.4;
@@ -1267,6 +1302,7 @@ pub struct AppCore {
     builtin_resources: BuiltinRepositorySource,
     folder_resources: FolderRepositorySource,
     registered_resources: RegisteredRepositorySource,
+    pub(crate) mod_resources: ModRepositorySource,
     resource_repository: PackRepository,
     resources: ReloadableResourceManager,
     // The active view can advance before GPU refresh fails. Cache eligibility
@@ -1282,6 +1318,17 @@ pub struct AppCore {
     asset_reload_revision: u64,
     server_resource_ids: HashMap<uuid::Uuid, PackId>,
     pub(crate) block_definitions: Rc<BlockDefinitions>,
+    pub(crate) mods: ModHost,
+    pub(crate) menu_mod_consent: Option<ModConsentPrompt>,
+    pub(crate) mod_blocks: ModBlocks,
+    pub(crate) mod_sprites: ModSprites,
+    pub(crate) mod_world: Option<WorldKey>,
+    #[cfg(not(mobile))]
+    pub(crate) mod_watch: Option<PackageWatcher>,
+    pub(crate) mod_reloads: ModReloads,
+    /// Ticks until a server with no configuration phase has had time to
+    /// announce its channels.
+    companion_check: Option<u32>,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
     /// Vanilla `ClientCommonPacketListenerImpl.serverData`; `None` in a world.
@@ -1415,18 +1462,25 @@ impl AppCore {
         user: UserData,
         window_size: winit::dpi::LogicalSize<u32>,
     ) -> Self {
+        let mods = load_mods(&data_dirs.game_dir);
         let pack_type = PackType::ClientResources;
         let builtin_resources = BuiltinRepositorySource::new(None);
         let folder_resources = FolderRepositorySource::new(Vec::new(), None, pack_type, None);
         let registered_resources = RegisteredRepositorySource::new(pack_type, None);
+        let mod_resources = ModRepositorySource::default();
+        let block_definitions = Rc::new(BlockDefinitions::new());
+        let mut mod_blocks = ModBlocks::default();
+        mod_blocks.sync(&mods, &block_definitions, &mod_resources);
         let resource_repository = PackRepository::new(vec![
             Box::new(builtin_resources.clone()),
+            Box::new(mod_resources.clone()),
             Box::new(folder_resources.clone()),
             Box::new(registered_resources.clone()),
         ]);
         let resources = ReloadableResourceManager::new(pack_type);
 
         let mut input = InputState::new();
+        mod_host::register_keybinds(&mut input.key_bindings, &mods);
         let menu = MainMenu::new(
             &data_dirs.game_dir,
             data_dirs.bedrock_assets_dir.clone(),
@@ -1457,6 +1511,7 @@ impl AppCore {
             builtin_resources,
             folder_resources,
             registered_resources,
+            mod_resources,
             active_resource_ids: resource_repository.enabled_ids().to_vec(),
             active_custom_resource_ids: Vec::new(),
             completed_custom_resource_ids: Vec::new(),
@@ -1467,7 +1522,16 @@ impl AppCore {
             server_resource_ids: HashMap::new(),
             resource_repository,
             resources,
-            block_definitions: Rc::new(BlockDefinitions::new()),
+            block_definitions,
+            mods,
+            menu_mod_consent: None,
+            mod_blocks,
+            mod_sprites: ModSprites::default(),
+            mod_world: None,
+            #[cfg(not(mobile))]
+            mod_watch: None,
+            mod_reloads: ModReloads::default(),
+            companion_check: None,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
             joined_server: None,
@@ -1552,8 +1616,35 @@ impl AppCore {
         });
     }
 
+    /// Starts reloading the mods whose package changes in the mods folder.
+    #[cfg(not(mobile))]
+    pub(crate) fn watch_mods(&mut self) {
+        let dir = self.data_dirs.game_dir.join(MODS_DIR);
+        let watcher = std::fs::create_dir_all(&dir)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                PackageWatcher::new(&dir, QUIET_PERIOD).map_err(|error| error.to_string())
+            });
+        match watcher {
+            Ok(watcher) => self.mod_watch = Some(watcher),
+            Err(error) => tracing::warn!("Mods are not watched for changes: {error}"),
+        }
+    }
+
     pub(crate) fn resources(&self) -> &dyn crate::resources::ResourceManager {
         &self.resources
+    }
+
+    /// What drawing a mod's content needs, borrowed together.
+    pub(crate) fn mod_draw(
+        &mut self,
+    ) -> (
+        &mut ModHost,
+        &mut ModSprites,
+        &dyn crate::resources::ResourceManager,
+    ) {
+        self.mod_sprites.preload(&self.mods, &self.resources);
+        (&mut self.mods, &mut self.mod_sprites, &self.resources)
     }
 
     pub(crate) fn update_menu_music(&mut self, dt: f32) {
@@ -1600,6 +1691,7 @@ impl AppCore {
                 menu.load_splashes(resources);
                 audio.reload_assets(resources);
             })?;
+        self.mods.notify(Lifecycle::ResourcesReloaded);
         self.asset_head_skins.clear();
         self.asset_head_skins_stale = true;
         self.head_skins_dirty = true;
@@ -1611,7 +1703,9 @@ impl AppCore {
             .resource_repository
             .enabled_packs()
             .filter(|pack| {
-                !pack.enablement_config().required || server_ids.values().any(|id| id == pack.id())
+                !pack.enablement_config().required
+                    || server_ids.values().any(|id| id == pack.id())
+                    || self.mod_resources.is_mod_pack(pack.id())
             })
             .map(|pack| pack.id().clone())
             .collect();
@@ -1932,8 +2026,19 @@ impl AppCore {
         game.respawn_sent = true;
     }
 
-    pub fn send_chat_message(&self, connection: &ConnectionHandle, msg: String) {
-        connection.packet_tx.send_chat(msg);
+    /// Sends a line the player submitted, unless a client command or a mod
+    /// takes it.
+    pub fn send_chat_message(
+        &mut self,
+        game: &mut GameState,
+        connection: &ConnectionHandle,
+        msg: String,
+    ) {
+        match mod_chat::outgoing(&mut self.mods, msg) {
+            Outgoing::Send(line) => connection.packet_tx.send_chat(line),
+            Outgoing::Taken(Some(error)) => game.chat.push_message(mod_chat::command_error(error)),
+            Outgoing::Taken(None) => {}
+        }
     }
 
     /// Queues a tab-list player's entity skin: the textures the server sent,
@@ -2464,6 +2569,41 @@ impl AppCore {
 
     /// Vanilla `PackConfirmScreen`'s callback: the reason to disconnect when a
     /// required pack is turned down.
+    /// Records the answer to the open mod prompt, then opens the next one.
+    pub(crate) fn settle_mod_consent(&mut self, slot: &mut Option<ModConsentPrompt>) {
+        let pending = self.mods.consent_prompts();
+        if slot.as_ref().is_some_and(|prompt| {
+            prompt.answer.is_none() && !pending.iter().any(|p| &p.request == prompt.request())
+        }) {
+            *slot = None;
+        }
+        if let Some(prompt) = slot.take_if(|prompt| prompt.answer.is_some())
+            && let Some(allow) = prompt.answer
+        {
+            let request = prompt.request();
+            if let Err(error) = self.mods.answer_consent(request, allow) {
+                tracing::warn!(%error, "could not record a mod permission");
+            }
+            mod_host::sync_mod_list(self);
+        }
+        if slot.is_none() {
+            *slot = self
+                .mods
+                .consent_prompts()
+                .into_iter()
+                .next()
+                .map(ModConsentPrompt::new);
+        }
+    }
+
+    /// The same for the prompt shown over the menus, where a mod can ask
+    /// before any world is open.
+    pub(crate) fn settle_menu_mod_consent(&mut self) {
+        let mut slot = self.menu_mod_consent.take();
+        self.settle_mod_consent(&mut slot);
+        self.menu_mod_consent = slot;
+    }
+
     fn answer_pack_prompt(
         &mut self,
         connection: &ConnectionHandle,
@@ -2670,8 +2810,17 @@ impl AppCore {
         self.complete_resource_selection();
     }
 
-    pub(crate) fn use_vanilla_block_cache(&self) -> bool {
-        self.active_custom_resource_ids.is_empty()
+    /// What the block caches may hold: the stock assets alone, or those with
+    /// the mods' packs added to them, but not a pack of the player's.
+    pub(crate) fn block_cache_mode(&self) -> BlockCacheMode {
+        let ids = &self.active_custom_resource_ids;
+        if ids.is_empty() {
+            BlockCacheMode::Vanilla
+        } else if ids.iter().all(|id| self.mod_resources.is_mod_pack(id)) {
+            BlockCacheMode::VanillaWithMods
+        } else {
+            BlockCacheMode::Off
+        }
     }
 
     fn reload_pack_assets(
@@ -2680,6 +2829,7 @@ impl AppCore {
         prepared: crate::renderer::PreparedResources,
     ) {
         renderer.reload_assets(self.font_sources(), prepared);
+        self.mods.forget_text_widths();
         // A pack swap changes what the sprites look like, so they reload.
         self.inline_objects
             .retain(|_, entry| matches!(entry.content, InlineObjectContent::Head { .. }));
@@ -2693,6 +2843,7 @@ impl AppCore {
     pub fn apply_font_options(&mut self, renderer: &mut Renderer) {
         if std::mem::take(&mut self.menu.reload_fonts) {
             renderer.reload_fonts(self.font_sources());
+            self.mods.forget_text_widths();
         }
     }
 
@@ -2717,6 +2868,7 @@ impl AppCore {
         if let Some(prompt) = game.pack_prompt.take_if(|prompt| prompt.answer.is_some()) {
             disconnect_reason = self.answer_pack_prompt(connection, prompt);
         }
+        self.settle_mod_consent(&mut game.mod_consent);
 
         // Vanilla `PacketProcessor.processQueuedPackets` drains everything
         // before this frame's ticks. A departure: after `CHUNK_PACKET_BUDGET`
@@ -2741,9 +2893,34 @@ impl AppCore {
                     | NetworkEvent::ChunkBiomes { .. }
             )
             .then(std::time::Instant::now);
+            let mut event = event;
+            let chat_shown = mod_chat::filter_received(&mut self.mods, &mut event);
+            if chat_shown
+                && self.mods.wants(Hook::Events)
+                && let Some(mod_event) = mod_host::mod_event(&event, |state| {
+                    mod_host::namespaced(game.block_registry.block_state_data(state).id())
+                })
+                && self.mods.event(&mod_event).consumed()
+            {
+                continue;
+            }
             match event {
-                NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
+                NetworkEvent::ProtocolSelected { protocol } => {
+                    game.select_protocol(protocol);
+                    self.mods.set_vanilla_state_counts(
+                        game.block_registry
+                            .block_state_table()
+                            .vanilla_state_counts(),
+                    );
+                }
+                NetworkEvent::ServerAddress { name, address } => {
+                    self.mods.set_server(Some(ServerEndpoint {
+                        name,
+                        addresses: vec![address],
+                    }));
+                }
                 NetworkEvent::LoggedIn => {
+                    self.mods.connection_started();
                     if let Some(state) = connect_phase.as_deref_mut() {
                         state.login_finished();
                     }
@@ -2809,7 +2986,7 @@ impl AppCore {
                     relative,
                 } => {
                     if game.apply_player_position(connection, id, &change, &relative) {
-                        // The camera is the eye, as `sync_camera_pos` keeps it
+                        // The camera is the eye, as `apply_view` keeps it
                         // every frame; the feet would seed it a block and a
                         // half low until the first in-game frame.
                         renderer.reset_camera(game.player.eye_pos(), game.player.look_dir);
@@ -3110,45 +3287,27 @@ impl AppCore {
                 }
                 NetworkEvent::OpenScreen {
                     container_id,
-                    menu_type,
+                    menu,
                     title,
                 } => {
                     use pomme_item::ItemStack;
-                    use pomme_registry::builtin::MenuKind;
 
                     use crate::app::phases::in_game::ContainerScreen;
-                    use crate::ui::furnace::FurnaceVariant;
-                    let screen = match menu_type {
-                        MenuKind::Crafting => Some(ContainerScreen::CraftingTable),
-                        MenuKind::Furnace => {
-                            Some(ContainerScreen::Furnace(FurnaceVariant::Furnace))
+                    let opened = match menu {
+                        MenuId::Vanilla(kind) => ContainerScreen::of(kind).map(|screen| {
+                            let name = kind.to_str().trim_start_matches("minecraft:");
+                            (screen, None, name.to_owned())
+                        }),
+                        MenuId::Wire(id) => {
+                            let menu = mod_screens::menu_for(&mut self.mods, game, id);
+                            if menu.is_none() {
+                                tracing::debug!("No mod menu is bound to the server's menu {id}");
+                            }
+                            menu.map(|menu| (ContainerScreen::Mod, Some(menu.clone()), menu.name))
                         }
-                        MenuKind::BlastFurnace => {
-                            Some(ContainerScreen::Furnace(FurnaceVariant::BlastFurnace))
-                        }
-                        MenuKind::Smoker => Some(ContainerScreen::Furnace(FurnaceVariant::Smoker)),
-                        MenuKind::Generic9x1 => Some(ContainerScreen::Chest { rows: 1 }),
-                        MenuKind::Generic9x2 => Some(ContainerScreen::Chest { rows: 2 }),
-                        MenuKind::Generic9x3 => Some(ContainerScreen::Chest { rows: 3 }),
-                        MenuKind::Generic9x4 => Some(ContainerScreen::Chest { rows: 4 }),
-                        MenuKind::Generic9x5 => Some(ContainerScreen::Chest { rows: 5 }),
-                        MenuKind::Generic9x6 => Some(ContainerScreen::Chest { rows: 6 }),
-                        MenuKind::ShulkerBox => Some(ContainerScreen::ShulkerBox),
-                        MenuKind::Anvil => Some(ContainerScreen::Anvil),
-                        MenuKind::Enchantment => Some(ContainerScreen::Enchantment),
-                        MenuKind::Hopper => Some(ContainerScreen::Hopper),
-                        MenuKind::Generic3x3 => Some(ContainerScreen::Dispenser),
-                        MenuKind::BrewingStand => Some(ContainerScreen::BrewingStand),
-                        MenuKind::Crafter3x3 => Some(ContainerScreen::Crafter),
-                        MenuKind::Smithing => Some(ContainerScreen::Smithing),
-                        MenuKind::Stonecutter => Some(ContainerScreen::Stonecutter),
-                        MenuKind::CartographyTable => Some(ContainerScreen::CartographyTable),
-                        MenuKind::Merchant => Some(ContainerScreen::Merchant),
-                        MenuKind::Lectern => Some(ContainerScreen::Lectern),
-                        _ => None,
                     };
                     tracing::info!("The server opened menu {container_id}");
-                    if let Some(screen) = screen {
+                    if let Some((screen, mod_menu, _name)) = opened {
                         if game.inventory_open || game.recipe_book_ui.captures_typing() {
                             game.recipe_book_ui
                                 .reset_for_closed_screen(&mut game.recipe_book);
@@ -3157,13 +3316,19 @@ impl AppCore {
                         game.inventory_open = false;
                         game.inv_drag = None;
                         game.inv_last_click = None;
+                        let kind = mod_menu.as_ref().map_or_else(
+                            || screen.click_kind(),
+                            crate::ui::mod_screen::ModMenu::kind,
+                        );
+                        let slots = vec![ItemStack::Empty; kind.slot_count()];
                         game.open_container = Some(crate::app::phases::in_game::OpenContainer {
                             id: container_id,
                             title,
                             #[cfg(feature = "test-harness")]
-                            menu: menu_type,
+                            menu: _name,
                             screen,
-                            slots: vec![ItemStack::Empty; screen.click_kind().slot_count()],
+                            mod_menu,
+                            slots,
                             data: [0; 10],
                             anvil: (screen == ContainerScreen::Anvil)
                                 .then(crate::ui::anvil::AnvilState::new),
@@ -3242,6 +3407,9 @@ impl AppCore {
                     // The server initiated the close; don't echo one back.
                     game.container_was_open = None;
                     self.apply_cursor_grab(window, Some(game));
+                }
+                NetworkEvent::ChatMessage { signature, .. } if !chat_shown => {
+                    mod_chat::hide(&mut game.chat, signature);
                 }
                 NetworkEvent::ChatMessage {
                     component,
@@ -3523,6 +3691,7 @@ impl AppCore {
                         )
                         .load_over(game.chunk_store.block_entities.get(&pos));
                         game.chunk_store.block_entities.insert(pos, entity);
+                        crate::app::mod_block_cache::block_entity_changed(game, pos);
                     }
                 }
                 NetworkEvent::BlockEvent {
@@ -3969,11 +4138,11 @@ impl AppCore {
                             .set_record_playing_nearby(pos, event_type == 1010);
                     }
                     if event_type == MOB_SPAWN_PARTICLES_EVENT {
+                        let anchor = game.gameplay_anchor(1.0);
                         for _ in 0..MOB_SPAWN_PARTICLE_PAIRS {
                             let offset = || (fastrand::f64() - 0.5) * 2.0;
                             let at = pos.center() + dvec3(offset(), offset(), offset());
-                            game.particle_store
-                                .add_spawner_particles(at, renderer.camera_render_position());
+                            game.particle_store.add_spawner_particles(at, anchor);
                         }
                     }
                     if event_type == 1009 {
@@ -4018,6 +4187,7 @@ impl AppCore {
                     max_speed,
                     count,
                 } => {
+                    let anchor = game.gameplay_anchor(1.0);
                     game.particle_store.add_particles_from_packet(
                         kind,
                         override_limiter,
@@ -4025,7 +4195,7 @@ impl AppCore {
                         glam::dvec3(x_dist as f64, y_dist as f64, z_dist as f64),
                         max_speed as f64,
                         count,
-                        renderer.camera_render_position(),
+                        anchor,
                     );
                 }
                 NetworkEvent::TrackExplosion(explosion) => {
@@ -4166,6 +4336,7 @@ impl AppCore {
                     }
                 }
                 NetworkEvent::FoxEat { id } => {
+                    let anchor = game.gameplay_anchor(1.0);
                     if let Some(fox) = game.entity_store.living.get(&id)
                         && let Some(texture) = mouth_item_texture(fox)
                     {
@@ -4173,7 +4344,7 @@ impl AppCore {
                             &texture,
                             fox.position.into(),
                             fox.look_dir,
-                            renderer.camera_render_position(),
+                            anchor,
                         );
                     }
                 }
@@ -4261,7 +4432,8 @@ impl AppCore {
                         play_own_damage_sound(&self.audio, game, "entity.player.death");
                     }
                     game.entity_store.mark_dead(id);
-                    thrown_item_break(game, id, renderer.camera_render_position());
+                    let anchor = game.gameplay_anchor(1.0);
+                    thrown_item_break(game, id, anchor);
                 }
                 NetworkEvent::ItemPickedUp {
                     item_id,
@@ -4445,8 +4617,12 @@ impl AppCore {
                 }
                 // A server may pop an id it already popped, or never pushed.
                 NetworkEvent::ResourcePackPop { id } => self.pop_server_packs(id, game, renderer),
+                NetworkEvent::ModPayload { id, data } => {
+                    mod_host::apply_payload(&mut self.mods, &connection.packet_tx, &id, &data);
+                }
                 NetworkEvent::Reconfiguring => {
                     tracing::info!("Server re-entered configuration");
+                    self.mods.forget_server_channels();
                     game.set_block_tags(None);
                     self.audio.stop_all_sounds();
                     game.clear_entities();
@@ -4556,6 +4732,10 @@ impl AppCore {
             self.start_next_server_pack();
         }
 
+        apply_block_bindings(&mut self.mods, &self.block_definitions, game);
+        mod_items::apply_item_bindings(&mut self.mods);
+        mod_screens::apply_menu_bindings(&mut self.mods, game);
+        crate::app::mod_block_cache::run(&mut self.mods, game, &mut priority_remesh);
         let player_chunk = game.player_chunk();
         enqueue_edits(game, &priority_remesh);
 
@@ -4642,11 +4822,38 @@ impl AppCore {
         connection.packet_tx.send(GamePacket::ClientTickEnd);
     }
 
+    /// Checks the mods that need a companion server once the connection has
+    /// joined. A server before the configuration phase announces its channels
+    /// in play, so it gets `COMPANION_WAIT_TICKS` to do so.
+    pub fn check_companions(&mut self, integrated: bool) {
+        if integrated || session_has_configuration() {
+            mod_host::refuse_for_server(&mut self.input, &mut self.mods, integrated);
+        } else {
+            self.companion_check = Some(COMPANION_WAIT_TICKS);
+        }
+    }
+
+    pub fn forget_companion_check(&mut self) {
+        self.companion_check = None;
+    }
+
+    pub fn tick_companion_check(&mut self) {
+        match self.companion_check {
+            Some(0) => {
+                self.companion_check = None;
+                mod_host::refuse_for_server(&mut self.input, &mut self.mods, false);
+            }
+            Some(ticks) => self.companion_check = Some(ticks - 1),
+            None => {}
+        }
+    }
+
     pub fn tick_physics(
         &mut self,
         renderer: &mut Renderer,
         connection: &ConnectionHandle,
         game: &mut GameState,
+        frame: &mut InputFrame,
     ) {
         // `handleLogin` adds the local player before any remote entity, so
         // `ClientLevel.tickEntities` ticks it first and pushes land in next
@@ -4659,41 +4866,21 @@ impl AppCore {
         Self::tick_steered_mount(renderer, game);
         if game.riding_vehicle_id.is_some() && game.steered_vehicle().is_none() {
             self.tick_remote_entities(game);
-            self.tick_local_player(renderer, connection, game);
+            self.tick_local_player(renderer, connection, game, frame);
         } else {
-            self.tick_local_player(renderer, connection, game);
+            self.tick_local_player(renderer, connection, game, frame);
             self.tick_remote_entities(game);
         }
         game.position_remote_riders();
-        if game.tick_rate.runs_normally() {
-            super::sniffer::tick(&mut self.audio, game, renderer.camera_render_position());
-            super::ender_dragon::tick(&self.audio, game);
-            super::illusioner::tick(&self.audio, game);
-            super::phantom::tick(&self.audio, game);
-            super::guardian::tick(&self.audio, game);
-            super::warden::tick(&self.audio, game);
-            super::breeze::tick(&mut self.audio, game, renderer.camera_render_position());
-            super::copper_golem::tick(&self.audio, game);
-            panda_eating_particles(game, renderer.camera_render_position());
-        }
-    }
-
-    /// `EvokerFangs.handleEntityEvent`'s event 4: the bite and its sound, a
-    /// local one at the fangs unless they're silent.
-    fn start_fangs_attack(&self, game: &mut GameState, id: i32) {
-        let Some(pos) = game.non_living_store.start_fangs_attack(id) else {
-            return;
-        };
-        if !game.silent_entities.contains(&id) {
-            self.audio.play_world_sound(
-                &crate::audio::SoundRef::event("entity.evoker_fangs.attack"),
-                crate::audio::CATEGORY_NEUTRAL,
-                pos,
-                1.0,
-                fastrand::f32() * 0.2 + 0.85,
-                fastrand::u64(..),
-            );
-        }
+        let anchor = game.gameplay_anchor(1.0);
+        super::sniffer::tick(&mut self.audio, game, anchor);
+        super::ender_dragon::tick(&self.audio, game);
+        super::illusioner::tick(&self.audio, game);
+        super::phantom::tick(&self.audio, game);
+        super::guardian::tick(&self.audio, game);
+        super::warden::tick(&self.audio, game);
+        super::copper_golem::tick(&self.audio, game);
+        panda_eating_particles(game, anchor);
     }
 
     /// The creaking's and warden's entity `event`, and the sound the creaking
@@ -4784,6 +4971,7 @@ impl AppCore {
         renderer: &mut Renderer,
         connection: &ConnectionHandle,
         game: &mut GameState,
+        frame: &mut InputFrame,
     ) {
         if game.death_screen_open {
             if game.death_confirm {
@@ -4890,7 +5078,8 @@ impl AppCore {
             game.player.auto_jump_time = 0;
             game.player.auto_jumping = false;
             Self::send_abilities_packet(connection, game);
-            Self::send_input_packet(&neutral, connection, game);
+            frame.set_movement(&neutral);
+            Self::send_input_packet(frame, connection, game);
             self.send_sprint_command(connection, game);
             self.send_position_packet(connection, game);
 
@@ -4976,6 +5165,8 @@ impl AppCore {
         let mut neutral = InputState::released();
         neutral.set_selected_slot(self.input.selected_slot());
         let input = if input_live { &self.input } else { &neutral };
+        frame.set_movement(input);
+        frame.filter(&mut self.mods);
 
         // Vanilla LocalPlayer.aiStep ride-jump charge. `was_jump_pressed`
         // still holds last tick's key here (movement::tick overwrites it
@@ -5027,13 +5218,10 @@ impl AppCore {
             game.player.jump_riding_scale = 0.0;
         }
 
-        let camera_look = renderer.camera_look_dir();
-        game.player.look_dir = if game.player.is_sleeping() {
+        if game.player.is_sleeping() {
             // `LivingEntity.tick` forces xRot to 0 while sleeping.
-            LookDirection::new(camera_look.y_rot_deg(), 0.0)
-        } else {
-            camera_look
-        };
+            game.player.look_dir = LookDirection::new(game.player.look_dir.y_rot_deg(), 0.0);
+        }
 
         // Vanilla `Minecraft.tick`: pick and keybinds run before the entity
         // tick, so interaction packets precede the movement packet.
@@ -5144,6 +5332,7 @@ impl AppCore {
                 is_spectator: &|e| game.tab_list.is_spectator(e),
                 water_evaporates: game.environment.water_evaporates,
             },
+            &mut self.mods,
             &mut effects,
         );
         for click in game.interaction.take_fuel_clicks() {
@@ -5209,14 +5398,30 @@ impl AppCore {
         game.player
             .tick_body_rotation(dx, dz, game.interaction.arm_swinging());
         game.player.drop_spam.tick();
+        let travel = Travel {
+            dx,
+            dy: game.player.position.y - game.player.prev_position.y,
+            dz,
+            passenger: game.riding_vehicle_id.is_some(),
+            swimming: game.player.swimming,
+            eyes_in_water: game.player.eyes_in_water,
+            in_water: game.player.in_water,
+            on_climbable: movement::on_climbable(
+                &game.player,
+                &game.chunk_store,
+                game.block_registry.block_state_table(),
+                game.block_registry.tags(),
+            ),
+            on_ground: game.player.on_ground,
+            sprinting: game.player.sprinting,
+        };
+        game.player
+            .tick_exhaustion(travel, game.interaction.take_exhaustion());
 
         // The rest of `LocalPlayer.rideTick`: seated, turned with a boat, and
         // its keys left for the boat's next tick (`AbstractBoat.setInput`).
         // TODO: `handsBusy`, which the steering keys set.
         game.position_local_rider();
-        if game.rider_yaw_turn != 0.0 {
-            renderer.set_camera_look_dir(game.player.look_dir);
-        }
         if let Some(boat) = game
             .steered_boat()
             .and_then(|id| game.entity_store.living.get_mut(&id))
@@ -5236,7 +5441,7 @@ impl AppCore {
         if std::mem::take(&mut game.player.start_fall_flying) {
             self.send_player_command(connection, game, PlayerCommand::StartFallFlying);
         }
-        Self::send_input_packet(input, connection, game);
+        Self::send_input_packet(frame, connection, game);
         if game.riding_vehicle_id.is_some() {
             self.send_passenger_packets(connection, game);
         } else {
@@ -5290,14 +5495,10 @@ impl AppCore {
         }
     }
 
-    fn send_input_packet(input: &InputState, connection: &ConnectionHandle, game: &mut GameState) {
+    fn send_input_packet(frame: &InputFrame, connection: &ConnectionHandle, game: &mut GameState) {
         let sender = &connection.packet_tx;
 
-        let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
-
-        let mut current =
-            player_input_state(input, analog_move, input.performing_action(Action::Sprint));
-        current.jump |= game.player.auto_jumping;
+        let current = frame.movement().with_jump(game.player.auto_jumping);
 
         if current != game.last_sent_input {
             sender.send(GamePacket::PlayerInput(serverbound_player_input(&current)));
@@ -5728,11 +5929,11 @@ mod tests {
     use super::{
         CHUNK_PACKET_BUDGET, CursorOp, DeathRoute, HeadProfile, MENU_REPEAT_DELAY,
         MENU_REPEAT_INTERVAL, RepeatStepper, accepted_player_chat_tag, cursor_step, death_route,
-        dismount_hint, player_input_state, resolve_corrected_look, resolve_head_profile,
-        resolve_player_position_correction, serverbound_player_input,
-        sync_living_attribute_mirrors, sync_player_attribute_mirrors, sync_respawn_attributes,
+        resolve_corrected_look, resolve_head_profile, resolve_player_position_correction,
+        serverbound_player_input, sync_living_attribute_mirrors, sync_player_attribute_mirrors,
+        sync_respawn_attributes,
     };
-    use crate::app::input::{InputState, KeyBindings, gamepad_movement_axes};
+    use crate::app::input::{InputState, gamepad_movement_axes, player_input_state};
     use crate::attribute::{
         AttributeKind, AttributeMap, AttributeModifier, AttributeModifierOperation,
         AttributeSnapshot,

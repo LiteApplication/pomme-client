@@ -29,22 +29,77 @@ pub(crate) struct ModelInputs {
     pub(crate) models: BTreeMap<ResourceId, ResourceContent>,
     pub(crate) items: BTreeMap<ResourceId, ResourceContent>,
     grass_colormap: Option<ResourceContent>,
+    /// The tint of the mods' blocks, by block name.
+    tints: BTreeMap<String, Tint>,
+}
+
+/// The file of a mod's pack that names the biome tint of its blocks.
+pub(crate) const BLOCK_TINTS_FILE: &str = "pomme/block_tints.json";
+
+fn mod_tint(name: &str) -> Option<Tint> {
+    Some(match name {
+        "grass" => Tint::Grass,
+        "foliage" => Tint::Foliage,
+        "dry_foliage" => Tint::DryFoliage,
+        "water" => Tint::Water,
+        _ => return None,
+    })
+}
+
+fn read_mod_tints(resources: &dyn ResourceManager) -> io::Result<BTreeMap<String, Tint>> {
+    let mut tints = BTreeMap::new();
+    let files = resources.list_resources("pomme", &|id| id.path() == BLOCK_TINTS_FILE)?;
+    for (_, resource) in files {
+        let Some(text) = read_model_json(resource.content()) else {
+            continue;
+        };
+        let Ok(named) = serde_json::from_str::<BTreeMap<String, String>>(&text) else {
+            continue;
+        };
+        tints.extend(
+            named
+                .into_iter()
+                .filter_map(|(block, tint)| Some((block, mod_tint(&tint)?))),
+        );
+    }
+    Ok(tints)
 }
 
 impl ModelInputs {
+    /// The resources of the namespaces `keep` accepts.
+    pub(crate) fn only_namespaces(&self, keep: impl Fn(&str) -> bool) -> Self {
+        let filtered = |map: &BTreeMap<ResourceId, ResourceContent>| {
+            map.iter()
+                .filter(|(id, _)| keep(id.namespace()))
+                .map(|(id, content)| (id.clone(), content.clone()))
+                .collect()
+        };
+        Self {
+            blockstates: self
+                .blockstates
+                .iter()
+                .filter(|(id, _)| keep(id.namespace()))
+                .map(|(id, stack)| (id.clone(), stack.clone()))
+                .collect(),
+            models: filtered(&self.models),
+            items: filtered(&self.items),
+            grass_colormap: self.grass_colormap.clone(),
+            tints: self.tints.clone(),
+        }
+    }
+
     pub(crate) fn prepare(resources: &dyn ResourceManager) -> io::Result<Self> {
-        // COMPAT: retain the existing shallow Minecraft blockstate scope;
-        // item definitions and models may use any namespace and folder.
-        let shallow_minecraft_json = |id: &ResourceId| {
-            id.namespace() == "minecraft"
-                && id.path().ends_with(".json")
+        // COMPAT: retain the existing shallow blockstate scope; item
+        // definitions and models may use any folder.
+        let shallow_json = |id: &ResourceId| {
+            id.path().ends_with(".json")
                 && id
                     .path()
                     .split_once('/')
                     .is_some_and(|(_, path)| !path.contains('/'))
         };
         let blockstates = resources
-            .list_resource_stacks("blockstates", &shallow_minecraft_json)?
+            .list_resource_stacks("blockstates", &shallow_json)?
             .into_iter()
             .map(|(id, stack)| (id, stack.into_iter().map(|r| r.content().clone()).collect()))
             .collect();
@@ -68,6 +123,7 @@ impl ModelInputs {
             models,
             items,
             grass_colormap,
+            tints: read_mod_tints(resources)?,
         })
     }
 }
@@ -671,11 +727,15 @@ pub struct MultipartEntry {
 pub fn load_all_block_textures(
     inputs: &ModelInputs,
     bundle: &JsonBundle,
+    select: impl Fn(&str) -> bool,
 ) -> HashMap<String, FaceTextures> {
     let mut results = HashMap::new();
     let mut model_cache = ModelLoader::new(Some(bundle));
 
     for_each_blockstate(bundle, |block_name, blockstate| {
+        if !select(block_name) {
+            return None;
+        }
         let model_ref = extract_default_model_ref(blockstate)?;
         let resolved = resolve_model(&model_ref.model, inputs, &mut model_cache);
         let face_textures = build_face_textures(block_name, &resolved.textures)?;
@@ -705,9 +765,11 @@ pub fn bake_all_models(
     let mut results: BakedModelMap = HashMap::new();
     let mut model_cache = ModelLoader::new(Some(bundle));
     let mut total = 0u32;
+    let mut without_elements: HashSet<String> = HashSet::new();
 
     for_each_blockstate(bundle, |block_name, blockstate| {
         total += 1;
+        let mut has_empty_model = false;
         LoadProgress::step(progress);
         let mut variants_map: HashMap<String, Arc<WeightedModels>> = HashMap::new();
         let mut multipart_entries = Vec::new();
@@ -725,6 +787,7 @@ pub fn bake_all_models(
                 return Some(Arc::clone(baked));
             }
             let resolved = resolve_model(&model_ref.model, inputs, &mut model_cache);
+            has_empty_model |= resolved.elements.is_empty();
             let mut baked = bake_resolved_model(
                 &resolved,
                 model_ref.x,
@@ -732,7 +795,11 @@ pub fn bake_all_models(
                 model_ref.uvlock,
                 Tint::None,
             )?;
-            apply_block_tints(&mut baked, block_name);
+            apply_block_tints(
+                &mut baked,
+                block_name,
+                inputs.tints.get(block_name).copied(),
+            );
             let baked = Arc::new(baked);
             shared.insert(key, Arc::clone(&baked));
             Some(baked)
@@ -768,6 +835,9 @@ pub fn bake_all_models(
             multipart_entries = entries;
         }
 
+        if has_empty_model {
+            without_elements.insert(block_name.to_string());
+        }
         if !variants_map.is_empty() || !multipart_entries.is_empty() {
             results
                 .entry(block_name.to_string())
@@ -783,6 +853,7 @@ pub fn bake_all_models(
     let mut missing_names: Vec<String> = Vec::new();
     for_each_blockstate(bundle, |block_name, _| {
         if !results.contains_key(block_name)
+            && !without_elements.contains(block_name)
             && !crate::world::block_entity::is_block_entity_block(block_name)
             && !crate::world::block_entity::is_invisible_block(block_name)
         {
@@ -2410,11 +2481,12 @@ fn face_textures_base(
     None
 }
 
-fn apply_block_tints(model: &mut BakedModel, block_name: &str) {
+/// A mod block's tint, when it names one, covers every tinted layer.
+fn apply_block_tints(model: &mut BakedModel, block_name: &str, declared: Option<Tint>) {
     for quad in &mut model.quads {
-        quad.tint = quad
-            .tint_index
-            .map_or(Tint::None, |index| determine_tint(block_name, index));
+        quad.tint = quad.tint_index.map_or(Tint::None, |index| {
+            declared.unwrap_or_else(|| determine_tint(block_name, index))
+        });
     }
 }
 
@@ -2470,6 +2542,13 @@ mod tests {
             .models()
             .position(|model| std::ptr::eq(model, picked))
             .unwrap()
+    }
+
+    #[test]
+    fn a_mod_blocks_declared_tint_names_a_biome_colour() {
+        assert_eq!(mod_tint("foliage"), Some(Tint::Foliage));
+        assert_eq!(mod_tint("dry_foliage"), Some(Tint::DryFoliage));
+        assert_eq!(mod_tint("redstone"), None);
     }
 
     #[test]
@@ -3084,8 +3163,11 @@ mod tests {
             is_full_cube: false,
         };
 
-        apply_block_tints(&mut model, "fern");
+        apply_block_tints(&mut model, "fern", None);
         assert_eq!(model.quads[0].tint, Tint::Grass);
+        assert_eq!(model.quads[1].tint, Tint::None);
+        apply_block_tints(&mut model, "mod:leafy", Some(Tint::Foliage));
+        assert_eq!(model.quads[0].tint, Tint::Foliage);
         assert_eq!(model.quads[1].tint, Tint::None);
     }
 

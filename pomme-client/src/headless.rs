@@ -145,6 +145,8 @@ pub fn run(
             view_distance: rd as u8,
             chat_options,
             skin_options,
+            mod_channels: Vec::new(),
+            frames: None,
         },
     );
     let mut game = GameState::new(

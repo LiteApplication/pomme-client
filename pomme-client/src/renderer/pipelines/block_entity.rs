@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use pomme_mods::{ENTITY_MODELS_DIR, EntityModelDef};
 use pomme_registry::builtin::BlockEntityKind;
 
 use crate::position::BlockPos;
@@ -16,6 +17,8 @@ use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::{block_entity_model, rhi, util};
 use crate::resources::{ResourceId, ResourceManager, resource_id};
 use crate::world::block_entity::DYE_COLOR_NAMES;
+
+const MOD_MODEL_FALLBACK_TEXTURE_SIZE: u32 = 64;
 
 pub struct BlockEntityRenderInfo {
     pub pos: BlockPos,
@@ -43,139 +46,16 @@ pub struct BlockEntityRenderInfo {
     pub pot: Option<PotRender>,
 }
 
-/// `ConduitRenderState`, with the camera the eye faces.
-pub struct ConduitRender {
-    pub is_active: bool,
-    /// `activeRotation`, in radians.
-    pub active_rotation: f32,
-    pub anim_time: f32,
-    pub tick_count: i32,
-    pub is_hunting: bool,
-    pub camera_orientation: glam::Mat3,
-}
-
-/// One draw of the conduit, its matrix block-local.
-struct ConduitPart {
-    model: ConduitModel,
-    texture: ConduitTexture,
-    matrix: glam::Mat4,
-}
-
-/// `ConduitRenderer.submit`'s draws, in order.
-fn conduit_parts(conduit: &ConduitRender) -> Vec<ConduitPart> {
-    use std::f32::consts::{FRAC_PI_2, PI};
-
-    use crate::physics::movement::mth_sin;
-
-    let part = |model, texture, matrix| ConduitPart {
-        model,
-        texture,
-        matrix,
-    };
-    let center = glam::Vec3::splat(0.5);
-    if !conduit.is_active {
-        let turn = glam::Mat4::from_rotation_y(conduit.active_rotation.to_radians());
-        return vec![part(
-            ConduitModel::Shell,
-            ConduitTexture::Shell,
-            glam::Mat4::from_translation(center) * turn,
-        )];
-    }
-    let mut bob = mth_sin(conduit.anim_time * 0.1) / 2.0 + 0.5;
-    bob = bob * bob + bob;
-    let float_center = glam::Vec3::new(0.5, 0.3 + bob * 0.2, 0.5);
-    let axis = glam::Vec3::new(0.5, 1.0, 0.5).normalize();
-    let (wind_texture, wind_turn) = match conduit.tick_count / 66 % 3 {
-        1 => (
-            ConduitTexture::VerticalWind,
-            glam::Mat4::from_rotation_x(FRAC_PI_2),
-        ),
-        2 => (ConduitTexture::Wind, glam::Mat4::from_rotation_z(FRAC_PI_2)),
-        _ => (ConduitTexture::Wind, glam::Mat4::IDENTITY),
-    };
-    let wind = |matrix| part(ConduitModel::Wind, wind_texture, matrix);
-    let eye_texture = if conduit.is_hunting {
-        ConduitTexture::OpenEye
-    } else {
-        ConduitTexture::ClosedEye
-    };
-    vec![
-        part(
-            ConduitModel::Cage,
-            ConduitTexture::Cage,
-            glam::Mat4::from_translation(float_center)
-                * glam::Mat4::from_axis_angle(axis, conduit.active_rotation),
-        ),
-        wind(glam::Mat4::from_translation(center) * wind_turn),
-        wind(
-            glam::Mat4::from_translation(center)
-                * glam::Mat4::from_scale(glam::Vec3::splat(0.875))
-                * glam::Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::XYZ, PI, 0.0, PI)),
-        ),
-        part(
-            ConduitModel::Eye,
-            eye_texture,
-            glam::Mat4::from_translation(float_center)
-                * glam::Mat4::from_scale(glam::Vec3::splat(0.5))
-                * glam::Mat4::from_quat(glam::Quat::from_mat3(&conduit.camera_orientation))
-                * glam::Mat4::from_rotation_z(PI)
-                * glam::Mat4::from_rotation_y(PI)
-                * glam::Mat4::from_scale(glam::Vec3::splat(4.0 / 3.0)),
-        ),
-    ]
-}
-
-/// `info`'s block corner, relative to `anchor`.
-fn block_matrix(info: &BlockEntityRenderInfo, anchor: glam::DVec3) -> glam::Mat4 {
-    glam::Mat4::from_translation((info.pos.corner() - anchor).as_vec3())
-}
-
-/// The crumbling overlay of the block entities that submit their own.
-// TODO: the other kinds.
-pub fn crumbling(
-    info: &BlockEntityRenderInfo,
-    anchor: glam::DVec3,
-) -> Vec<block_overlay::OverlayVertex> {
-    let origin = (info.pos.corner() - anchor).as_vec3().to_array();
-    let mut vertices = Vec::new();
-    if let Some(conduit) = &info.conduit {
-        // Only the shell and the cage are passed `breakProgress`.
-        let models = block_entity_model::bake_conduit_models();
-        for part in conduit_parts(conduit) {
-            if matches!(part.model, ConduitModel::Shell | ConduitModel::Cage) {
-                let model = &models[part.model as usize].vertices;
-                block_overlay::push_model_triangles(&mut vertices, model, part.matrix, origin);
-            }
-        }
-    } else if let (Some(_), Some((kind, placement))) = (info.skull_animation, info.placement) {
-        let model = block_entity_model::bake_skull_model(SkullKind::ALL[kind as usize]);
-        let transforms = model.compute_part_transforms(&part_anim(info, &model));
-        for (&(start, count), transform) in model.part_ranges.iter().zip(transforms) {
-            let part = &model.vertices[start as usize..(start + count) as usize];
-            block_overlay::push_model_triangles(&mut vertices, part, placement * transform, origin);
-        }
-    }
-    vertices
-}
-
-/// Indexes [`CONDUIT_TEXTURES`].
-#[derive(Clone, Copy)]
-enum ConduitTexture {
-    Shell,
-    Cage,
-    Wind,
-    VerticalWind,
-    ClosedEye,
-    OpenEye,
-}
-
-/// Indexes `bake_conduit_models`.
-#[derive(Clone, Copy)]
-enum ConduitModel {
-    Shell,
-    Cage,
-    Wind,
-    Eye,
+/// A block drawn by an animated model of a mod.
+pub struct ModModelRender {
+    pub pos: BlockPos,
+    /// The turn about the block's centre, clockwise from above, of a model
+    /// drawn facing north.
+    pub yaw: f32,
+    /// The model's `mod id:name`.
+    pub model: String,
+    pub light: LightLevels,
+    pub poses: Vec<block_entity_model::ModPartPose>,
 }
 
 /// A decorated pot's four sides.
@@ -200,12 +80,20 @@ pub struct BannerRender {
 #[derive(Clone, Copy)]
 pub struct BlockEntityList<'a> {
     pub items: &'a [BlockEntityRenderInfo],
+    /// The mods' animated models, the first `modded_camera_len` of them seen
+    /// by the camera.
+    pub modded: &'a [ModModelRender],
+    pub modded_camera_len: usize,
     pub camera_len: usize,
 }
 
 impl<'a> BlockEntityList<'a> {
     pub fn camera(self) -> &'a [BlockEntityRenderInfo] {
         &self.items[..self.camera_len]
+    }
+
+    pub fn camera_modded(self) -> &'a [ModModelRender] {
+        &self.modded[..self.modded_camera_len]
     }
 }
 
@@ -449,6 +337,10 @@ fn model_matrix(
         }
     }
 }
+
+/// The turn of a block-sized model is about this point of its block-local
+/// space.
+const BLOCK_CENTER: glam::Vec3 = glam::Vec3::new(0.5, 0.0, 0.5);
 
 /// One part's draw constants, the shared entity shader's push block: its
 /// matrix, `tint`, no overlay, and no UV scroll at the entity cutoff.
@@ -736,6 +628,8 @@ pub struct BlockEntityPipeline {
     head_skins: HashMap<String, TextureSlot>,
     /// The decorated pot's side textures by `asset_id`.
     pot_sides: HashMap<String, TextureSlot>,
+    /// The mods' entity models by `mod id:name`.
+    mod_models: HashMap<String, KindEntry>,
 }
 
 impl BlockEntityPipeline {
@@ -810,6 +704,23 @@ impl BlockEntityPipeline {
         };
         let banner_patterns = texture_set(BANNER_PATTERN_DIR);
         let pot_sides = texture_set(DECORATED_POT_DIR);
+        let mod_models = mod_model_definitions(resources)
+            .into_iter()
+            .map(|(name, model, texture)| {
+                let entry = build_entry(
+                    device,
+                    texture_layout,
+                    texture_sampler,
+                    resources,
+                    vec![model],
+                    &[&[texture]],
+                    MOD_MODEL_FALLBACK_TEXTURE_SIZE,
+                    &mut pending_uploads,
+                    &mut staging_to_free,
+                );
+                (name, entry)
+            })
+            .collect();
 
         let conduit_sprites = CONDUIT_TEXTURES.map(|id| {
             build_sprite_slots(
@@ -844,6 +755,7 @@ impl BlockEntityPipeline {
             banner_patterns,
             head_skins: HashMap::new(),
             pot_sides,
+            mod_models,
         }
     }
 
@@ -955,23 +867,54 @@ impl BlockEntityPipeline {
         self.draw_banner_patterns(pass, frame, anchor, items);
     }
 
-    /// `ConduitRenderer.submit`.
-    fn draw_conduit(
+    /// The mods' animated models, each part at its rest pose and the pose its
+    /// block's cached values give it.
+    pub fn draw_modded(
         &self,
         pass: &mut rhi::backend::RenderPassEncoder,
         frame: usize,
         anchor: glam::DVec3,
-        entry: &KindEntry,
-        info: &BlockEntityRenderInfo,
-        conduit: &ConduitRender,
+        items: &[ModModelRender],
     ) {
-        let block = block_matrix(info, anchor);
-        for part in conduit_parts(conduit) {
-            let (start, count) = entry.models[part.model as usize].part_ranges[0];
-            let sprite = &self.conduit_sprites[part.texture as usize];
-            self.bind_texture(pass, frame, sprite.shown().set);
-            push_part(pass, block * part.matrix, WHITE_TINT, info.light);
-            pass.draw(count, 1, start, 0);
+        if items.is_empty() {
+            return;
+        }
+        let pipeline = self
+            .pack_binding
+            .map_or(self.pipeline, |pack| pack.pipeline);
+        pass.set_pipeline(&pipeline);
+        for item in items {
+            let Some(entry) = self.mod_models.get(&item.model) else {
+                continue;
+            };
+            let model = &entry.models[0];
+            let mut anim = PartAnim::default();
+            for pose in &item.poses {
+                let Some(part) = model.parts.iter().position(|part| part.name == pose.part) else {
+                    continue;
+                };
+                anim.rotation
+                    .push((part, model.parts[part].default_rotation + pose.rotation));
+                anim.translation.push((part, pose.translation));
+            }
+            let block_min = (glam::DVec3::new(
+                f64::from(item.pos.x),
+                f64::from(item.pos.y),
+                f64::from(item.pos.z),
+            ) - anchor)
+                .as_vec3();
+            let model_mat = glam::Mat4::from_translation(block_min + BLOCK_CENTER)
+                * glam::Mat4::from_rotation_y((-item.yaw).to_radians())
+                * glam::Mat4::from_translation(-BLOCK_CENTER);
+            let transforms = model.compute_part_transforms(&anim);
+            pass.set_vertex_buffer(0, entry.vertex_buffer.handle());
+            self.bind_texture(pass, frame, entry.textures[0].set);
+            for (&(start, count), transform) in model.part_ranges.iter().zip(transforms) {
+                if count > 0 {
+                    push_part(pass, model_mat * transform, WHITE_TINT, item.light);
+                    pass.draw(count, 1, start, 0);
+                }
+            }
         }
     }
 
@@ -1120,6 +1063,49 @@ fn create_pipelines(
 ) -> [rhi::backend::RenderPipeline; 2] {
     [BlendMode::Opaque, BlendMode::Translucent]
         .map(|blend| create_pipeline(device, targets, layout, blend, ModelInput::PushConstant))
+}
+
+/// The mods' entity models by `mod id:name`, baked, with the texture each
+/// names. A file that does not read is left out.
+fn mod_model_definitions(
+    resources: &dyn ResourceManager,
+) -> Vec<(String, BakedEntityModel, ResourceId)> {
+    let prefix = format!("{ENTITY_MODELS_DIR}/");
+    let files =
+        match resources.list_resources(ENTITY_MODELS_DIR, &|id| id.path().ends_with(".json")) {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!("Failed to list the mods' entity models: {error}");
+                return Vec::new();
+            }
+        };
+    files
+        .into_iter()
+        .filter_map(|(id, resource)| {
+            let name = id.path().strip_prefix(&prefix)?.strip_suffix(".json")?;
+            let name = format!("{}:{name}", id.namespace());
+            let loaded = resource
+                .content()
+                .read_all()
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    EntityModelDef::parse(&String::from_utf8_lossy(&bytes))
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|def| {
+                    let texture = ResourceId::from_parts(id.namespace(), &def.texture)
+                        .map_err(|error| error.to_string())?;
+                    Ok((block_entity_model::bake_mod_model(&def), texture))
+                });
+            match loaded {
+                Ok((model, texture)) => Some((name, model, texture)),
+                Err(error) => {
+                    tracing::warn!("Entity model {name} was not loaded: {error}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Every texture under `dir`, by the `asset_id` that names it

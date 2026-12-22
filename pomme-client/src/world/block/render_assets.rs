@@ -87,7 +87,7 @@ impl FaceTextures {
 }
 
 /// A block state's model lookups, resolved once per state.
-struct StateRender {
+pub(crate) struct StateRender {
     model: Option<Arc<WeightedModels>>,
     opaque_full_cube: bool,
     occludes: bool,
@@ -220,22 +220,46 @@ pub fn item_definition(stack: &ItemStackData) -> Option<String> {
         .map(|model| model.id.to_short_string())
 }
 
+/// What the shared block caches may hold for a load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockCacheMode {
+    /// A custom resource pack is on: nothing is read from or written to the
+    /// caches.
+    Off,
+    /// Only the stock assets are on.
+    Vanilla,
+    /// Only the mods' packs are on: the stock assets come from the caches and
+    /// what the mods' namespaces add is read next to them.
+    VanillaWithMods,
+}
+
+const STOCK_NAMESPACE: &str = "minecraft";
+
 impl BlockRenderAssets {
     pub fn load(
         inputs: &model::ModelInputs,
         cache_dir: Option<&Path>,
-        use_vanilla_cache: bool,
+        mode: BlockCacheMode,
         progress: Option<&LoadProgress>,
     ) -> Self {
+        let cache_dir = cache_dir.filter(|_| mode != BlockCacheMode::Off);
+        let layered = mode == BlockCacheMode::VanillaWithMods;
+        let stock =
+            layered.then(|| inputs.only_namespaces(|namespace| namespace == STOCK_NAMESPACE));
+        let from_mods =
+            layered.then(|| inputs.only_namespaces(|namespace| namespace != STOCK_NAMESPACE));
+        let cached_inputs = stock.as_ref().unwrap_or(inputs);
+
         // Only vanilla textures are cached, so a cache shared between
         // profiles never carries one profile's resource packs into another.
-        let cache_path = cache_dir
-            .filter(|_| use_vanilla_cache)
-            .map(|dir| dir.join(BLOCK_CACHE_FILE));
+        let cache_path = cache_dir.map(|dir| dir.join(BLOCK_CACHE_FILE));
 
         // Parallel reads use selected contents even for custom packs. Never
         // read or write their data through the shared vanilla bundle cache.
-        let bundle = JsonBundle::load(inputs, cache_dir.filter(|_| use_vanilla_cache), progress);
+        let mut bundle = JsonBundle::load(cached_inputs, cache_dir, progress);
+        if let Some(from_mods) = &from_mods {
+            bundle.absorb(JsonBundle::read_uncached(from_mods, progress));
+        }
 
         let textures: Option<HashMap<String, FaceTextures>> =
             cache_path.as_deref().and_then(load_cache);
@@ -246,8 +270,9 @@ impl BlockRenderAssets {
             );
         }
 
-        let textures = textures.unwrap_or_else(|| {
-            let mut textures = model::load_all_block_textures(inputs, &bundle);
+        let own_blocks = |name: &str| !layered || !name.contains(':');
+        let mut textures = textures.unwrap_or_else(|| {
+            let mut textures = model::load_all_block_textures(cached_inputs, &bundle, own_blocks);
 
             textures
                 .entry("water".into())
@@ -262,6 +287,11 @@ impl BlockRenderAssets {
             tracing::info!("Block render assets: {} blocks (built)", textures.len());
             textures
         });
+        if let Some(from_mods) = &from_mods {
+            textures.extend(model::load_all_block_textures(from_mods, &bundle, |name| {
+                name.contains(':')
+            }));
+        }
 
         LoadProgress::begin_stage(progress, LoadStage::Blockstates, bundle.blockstates().len());
         let baked = model::bake_all_models(inputs, &bundle, progress);
@@ -426,43 +456,52 @@ impl BlockRenderAssets {
             .copied()
     }
 
+    /// The model lookups of one state's data, as the table slot or a
+    /// dynamic block's snapshot stores them.
+    pub(crate) fn build_state_render(
+        &self,
+        block_state_data: &super::BlockStateData,
+    ) -> StateRender {
+        let model = self
+            .resolve_model(block_state_data.id, &block_state_data.properties)
+            .cloned();
+        // TODO: the occlusion graph reads this for vanilla's
+        // `isSolidRender` (`canOcclude` and a full occlusion
+        // shape), but it still counts the model's quads and
+        // ignores `canOcclude`, so glass counts as solid there.
+        let first = model.as_deref().map(WeightedModels::first);
+        let opaque_full_cube = !block_state_data.is_air && first.is_some_and(|m| m.is_full_cube);
+        let occludes = block_state_data.occludes_neighbor_faces();
+        let all_quads_cull = first.is_some_and(|m| m.quads.iter().all(|q| q.cullface.is_some()));
+        StateRender {
+            model,
+            opaque_full_cube,
+            occludes,
+            hidden_when_enclosed: occludes
+                && all_quads_cull
+                && matches!(block_state_data.fluid.kind, super::FluidKind::Empty),
+        }
+    }
+
     fn state_render(
         &self,
         block_state_table: BlockStateTable,
         state: BlockState,
     ) -> Option<&StateRender> {
+        let index = u32::from(state) as usize;
+        if index >= block_state_table.state_count() {
+            return block_state_table.dynamic_render(state);
+        }
         let slot = block_state_table.table_slot();
         self.state_render[slot]
             .get_or_init(|| {
                 block_state_table
                     .table()
                     .iter()
-                    .map(|block_state_data| {
-                        let model = self
-                            .resolve_model(block_state_data.id, &block_state_data.properties)
-                            .cloned();
-                        // TODO: the occlusion graph reads this for vanilla's
-                        // `isSolidRender` (`canOcclude` and a full occlusion
-                        // shape), but it still counts the model's quads and
-                        // ignores `canOcclude`, so glass counts as solid there.
-                        let first = model.as_deref().map(WeightedModels::first);
-                        let opaque_full_cube =
-                            !block_state_data.is_air && first.is_some_and(|m| m.is_full_cube);
-                        let occludes = block_state_data.occludes_neighbor_faces();
-                        let all_quads_cull =
-                            first.is_some_and(|m| m.quads.iter().all(|q| q.cullface.is_some()));
-                        StateRender {
-                            model,
-                            opaque_full_cube,
-                            occludes,
-                            hidden_when_enclosed: occludes
-                                && all_quads_cull
-                                && matches!(block_state_data.fluid.kind, super::FluidKind::Empty),
-                        }
-                    })
+                    .map(|block_state_data| self.build_state_render(block_state_data))
                     .collect()
             })
-            .get(u32::from(state) as usize)
+            .get(index)
     }
 
     fn resolve_model(&self, block: &str, props: &super::PropMap) -> Option<&Arc<WeightedModels>> {

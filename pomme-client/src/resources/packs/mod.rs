@@ -21,8 +21,9 @@ pub(crate) use pack::{Pack, PackEnablementConfig, PackMetadata, PackPosition, Re
 pub(crate) use pack_url::pack_url;
 pub(crate) use repository::PackRepository;
 pub(crate) use sources::{
-    BuiltinRepositorySource, FolderRepositorySource, InstallationLocation, PhysicalPack,
-    RegisteredRepositorySource, RepositorySource, SymlinkPolicy, ThemeSpecification,
+    BuiltinRepositorySource, FolderRepositorySource, InstallationLocation, ModAssets,
+    ModRepositorySource, PhysicalPack, RegisteredRepositorySource, RepositorySource, SymlinkPolicy,
+    ThemeSpecification,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

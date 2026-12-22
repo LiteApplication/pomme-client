@@ -7,6 +7,7 @@ use pomme_item::components::{
     BlocksAttacks, ChargedProjectiles, Consumable, EquipmentSlot, Equippable, Food,
     ItemUseAnimation, KineticWeapon, MinimumAttackCharge, UseEffects,
 };
+use pomme_mods::{ActionResult, ModHost};
 pub use pomme_protocol::serverbound::InteractionHand;
 use pomme_protocol::serverbound::{BlockHit, GamePacket, PlayerAction as Action};
 use pomme_protocol::wire;
@@ -14,6 +15,7 @@ use pomme_registry::HolderSet;
 use pomme_registry::builtin::{BlockEntityKind, DataComponentKind, EntityKind, ItemKind};
 
 use crate::app::input::{self, InputState};
+use crate::app::mod_host::namespaced;
 use crate::attribute::{AttributeKind, AttributeMap};
 use crate::audio::{AudioEngine, CATEGORY_BLOCKS, CATEGORY_PLAYERS, SoundRef};
 use crate::entity::components::{LookDirection, Position};
@@ -25,6 +27,7 @@ use crate::physics::aabb::{self, Aabb, Axis, Face};
 use crate::physics::block_shape::{self, CollisionContext, LocalBox};
 use crate::player::brush;
 use crate::player::entity_interact::{self, Clicker, Taken, Target};
+use crate::player::exhaustion::{ATTACK_EXHAUSTION, BREAK_EXHAUSTION};
 use crate::player::inventory::item_resource_name;
 use crate::player::item_cooldowns::ItemCooldowns;
 use crate::player::item_sounds::{
@@ -42,6 +45,7 @@ use crate::world::block::{BlockStateData, BlockStateTable};
 use crate::world::block_entity::{ShelfDisplay, is_shelf};
 use crate::world::chunk::ChunkStore;
 
+mod mod_events;
 mod place_entity;
 use place_entity::{
     PlaceWorld, is_boat_item, is_item_frame_item, is_minecart_item, is_spawn_egg_item,
@@ -52,6 +56,17 @@ const MISS_COOLDOWN: u32 = 10;
 const USE_DELAY: u32 = 4;
 const SWING_DURATION: i32 = 6;
 const LODESTONE: &str = "lodestone";
+const SEGMENT_PROPERTIES: [&str; 5] = [
+    "candles",
+    "flower_amount",
+    "segment_amount",
+    "pickles",
+    "eggs",
+];
+const MAX_SEGMENTS: u32 = 4;
+const MAX_SNOW_LAYERS: u32 = 8;
+const MULTIFACE_PROPERTIES: [&str; 6] = ["north", "east", "south", "west", "up", "down"];
+const VINE_PROPERTIES: [&str; 5] = ["north", "east", "south", "west", "up"];
 const HOE_TILL_SOUND: &str = "item.hoe.till";
 /// Vanilla `Consumable`: no bite effects during the first ~22% of the use,
 /// then a burst every 4 ticks.
@@ -80,6 +95,8 @@ pub struct BlockHitResult {
     pub block_pos: BlockPos,
     pub face: Direction,
     pub hit_point: DVec3,
+    /// Vanilla `BlockHitResult.inside`: the ray started inside the shape.
+    pub inside: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,6 +293,8 @@ pub struct InteractionState {
     last_teleport_seq: u32,
     pending_predictions: HashMap<BlockPos, ServerVerifiedState>,
     fuel_clicks: Vec<FuelClick>,
+    /// The food exhaustion of the attacks and breaks since the last tick.
+    exhaustion: f32,
     is_destroying: bool,
     destroy_pos: BlockPos,
     /// Held stack captured when the break started, vanilla `destroyingItem`;
@@ -316,6 +335,7 @@ impl InteractionState {
             last_teleport_seq: 0,
             pending_predictions: HashMap::new(),
             fuel_clicks: Vec::new(),
+            exhaustion: 0.0,
             is_destroying: false,
             destroy_pos: BlockPos {
                 x: -1,
@@ -365,6 +385,12 @@ impl InteractionState {
         }
     }
 
+    /// The food exhaustion of what was attacked and broken since the last
+    /// call.
+    pub fn take_exhaustion(&mut self) -> f32 {
+        std::mem::take(&mut self.exhaustion)
+    }
+
     pub fn on_teleport(&mut self) {
         self.last_teleport_seq = self.seq;
     }
@@ -383,6 +409,7 @@ impl InteractionState {
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
     ) {
+        self.exhaustion += BREAK_EXHAUSTION;
         self.retain_known_server_state(pos, state, player_pos);
         chunks.set_block_state(
             pos.x,
@@ -625,6 +652,7 @@ impl InteractionState {
         eyes_in_water: bool,
         legacy_mining: LegacyMiningEnchantments,
         entity_use: EntityUse,
+        mods: &mut ModHost,
         effects: &mut BreakEffects,
     ) -> Vec<BlockPos> {
         let mut dirty_chunks = Vec::new();
@@ -642,29 +670,32 @@ impl InteractionState {
             return dirty_chunks;
         }
 
-        let use_item =
-            |this: &mut Self, effects: &mut BreakEffects, dirty_chunks: &mut Vec<BlockPos>| {
-                let success = this.start_use_item(
-                    block_registry,
-                    sender,
-                    audio,
-                    chunks,
-                    player_pos,
-                    player_aabb,
-                    eye_pos,
-                    look,
-                    hands,
-                    food,
-                    creative,
-                    input.performing_action(input::Action::Sneak),
-                    entity_use,
-                    effects,
-                    dirty_chunks,
-                );
-                if success {
-                    let _ = input.weak_rumble_for_instant();
-                }
-            };
+        let use_item = |this: &mut Self,
+                        mods: &mut ModHost,
+                        effects: &mut BreakEffects,
+                        dirty_chunks: &mut Vec<BlockPos>| {
+            let success = this.start_use_item(
+                block_registry,
+                mods,
+                sender,
+                audio,
+                chunks,
+                player_pos,
+                player_aabb,
+                eye_pos,
+                look,
+                hands,
+                food,
+                creative,
+                input.performing_action(input::Action::Sneak),
+                entity_use,
+                effects,
+                dirty_chunks,
+            );
+            if success {
+                let _ = input.weak_rumble_for_instant();
+            }
+        };
         // Vanilla `handleKeybinds`: while an item is in use, letting go of
         // use sends RELEASE_USE_ITEM (an early cancel; consumables finish on
         // the server's own timer) and the queued clicks are dropped.
@@ -677,6 +708,8 @@ impl InteractionState {
             for _ in 0..clicks.attack {
                 instant_attack |= self.start_attack(
                     block_registry,
+                    mods,
+                    entity_use,
                     chunks,
                     sender,
                     audio,
@@ -694,7 +727,7 @@ impl InteractionState {
                 );
             }
             for _ in 0..clicks.use_item {
-                use_item(self, effects, &mut dirty_chunks);
+                use_item(self, mods, effects, &mut dirty_chunks);
             }
             for _ in 0..clicks.pick {
                 self.pick_block_or_entity(sender, input.ctrl_held());
@@ -705,7 +738,7 @@ impl InteractionState {
             && self.use_delay == 0
             && self.using_item.is_none()
         {
-            use_item(self, effects, &mut dirty_chunks);
+            use_item(self, mods, effects, &mut dirty_chunks);
         }
 
         // Vanilla `continueAttack(!instantAttack && keyAttack.isDown())`.
@@ -717,6 +750,7 @@ impl InteractionState {
             if attack_down {
                 self.continue_attack(
                     block_registry,
+                    mods,
                     chunks,
                     sender,
                     audio,
@@ -818,6 +852,7 @@ impl InteractionState {
     /// on into a block waits the break cooldown.
     fn attack(&mut self, sender: &PacketSender, entity_id: i32, creative: bool) {
         sender.send_raw(wire::encode_attack(entity_id));
+        self.exhaustion += ATTACK_EXHAUSTION;
         self.attack_strength_ticker = 0;
         if creative {
             self.destroy_delay = DESTROY_COOLDOWN;
@@ -830,6 +865,8 @@ impl InteractionState {
     fn start_attack(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
+        entity_use: EntityUse,
         chunks: &ChunkStore,
         sender: &PacketSender,
         audio: &AudioEngine,
@@ -862,6 +899,14 @@ impl InteractionState {
         };
         let hit = match self.target {
             Some(HitResult::Entity(hit)) => {
+                if let Some(result) = mod_events::cancelled(mods, || {
+                    mod_events::attack_entity(entity_use, hit.entity_id)
+                }) {
+                    if result == ActionResult::Success {
+                        self.swing(sender);
+                    }
+                    return false;
+                }
                 self.attack(sender, hit.entity_id, creative);
                 self.swing(sender);
                 let _ = input.weak_rumble_for_instant();
@@ -880,8 +925,9 @@ impl InteractionState {
             }
         };
 
-        self.start_destroy_block(
+        if let Some(result) = self.start_destroy_block(
             block_registry,
+            mods,
             hit,
             chunks,
             sender,
@@ -896,7 +942,12 @@ impl InteractionState {
             legacy_mining,
             effects,
             dirty_chunks,
-        );
+        ) {
+            if result == ActionResult::Success {
+                self.swing(sender);
+            }
+            return false;
+        }
         self.swing(sender);
         is_air(hit.block_pos)
     }
@@ -905,6 +956,7 @@ impl InteractionState {
     fn continue_attack(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         chunks: &ChunkStore,
         sender: &PacketSender,
         audio: &AudioEngine,
@@ -936,8 +988,9 @@ impl InteractionState {
             return;
         }
 
-        self.continue_destroy_block(
+        if let Some(result) = self.continue_destroy_block(
             block_registry,
+            mods,
             hit,
             chunks,
             sender,
@@ -952,7 +1005,12 @@ impl InteractionState {
             legacy_mining,
             effects,
             dirty_chunks,
-        );
+        ) {
+            if result == ActionResult::Success {
+                self.swing(sender);
+            }
+            return;
+        }
         self.swing(sender);
     }
 
@@ -963,6 +1021,7 @@ impl InteractionState {
     fn start_use_item(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         chunks: &ChunkStore,
@@ -999,7 +1058,16 @@ impl InteractionState {
         // skips the block's own use.
         let suppress_block_use = sneaking && hands.iter().any(|h| h.stack.is_some());
         for (hand, held) in HANDS.into_iter().zip(hands) {
+            let vetoed = match self.target {
+                Some(HitResult::Entity(hit)) => mod_events::cancelled(mods, || {
+                    mod_events::use_entity(entity_use, hit.entity_id, hand)
+                }),
+                _ => None,
+            };
             let result = match self.target {
+                Some(HitResult::Entity(_)) if vetoed.is_some() => {
+                    vetoed.map_or(UseResult::Pass, mod_events::use_result)
+                }
                 // Vanilla `MultiPlayerGameMode.interact`: the packet goes
                 // out whatever the entity answers, and an entity that passes
                 // leaves the click to `useItem` (a shield raised at a zombie).
@@ -1055,6 +1123,7 @@ impl InteractionState {
                 }
                 Some(HitResult::Block(hit)) => self.use_item_on(
                     block_registry,
+                    mods,
                     sender,
                     audio,
                     &world,
@@ -1077,30 +1146,10 @@ impl InteractionState {
             // eating at the ground works.
             let result = match (result, held.stack) {
                 (UseResult::Fail, _) => return false,
-                (UseResult::Pass, Some(stack)) if !entity_use.spectator => {
-                    let bucket_world = BucketWorld {
-                        table: block_registry.block_state_table(),
-                        chunks,
-                        sneaking,
-                        creative,
-                        water_evaporates: entity_use.water_evaporates,
-                    };
-                    self.use_item(
-                        sender,
-                        audio,
-                        &world,
-                        player_pos,
-                        eye_pos,
-                        look,
-                        hand,
-                        stack,
-                        held,
-                        food,
-                        creative,
-                        bucket_world,
-                        effects,
-                    )
-                }
+                (UseResult::Pass, Some(stack)) if !entity_use.spectator => self.use_item(
+                    mods, sender, audio, &world, player_pos, eye_pos, look, hand, stack, held,
+                    food, creative, effects,
+                ),
                 (result, _) => result,
             };
             if let UseResult::Success { swing } = result {
@@ -1119,6 +1168,7 @@ impl InteractionState {
     fn use_item_on(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         world: &PlaceWorld,
@@ -1135,24 +1185,77 @@ impl InteractionState {
         look: LookDirection,
         dirty_chunks: &mut Vec<BlockPos>,
     ) -> UseResult {
+        if let Some(result) = mod_events::cancelled(mods, || {
+            mod_events::use_block(block_registry, world.chunks, hit, hand, held)
+        }) {
+            return mod_events::use_result(result);
+        }
         if !self.world_border.contains_block(hit.block_pos) {
             return UseResult::Fail;
         }
-        let chunks = world.chunks;
         self.seq += 1;
-        sender.send(GamePacket::UseItemOn {
+        let packet = GamePacket::UseItemOn {
             hand,
             hit: BlockHit {
                 pos: hit.block_pos.into(),
                 direction: hit.face.into(),
                 location: hit.hit_point,
-                // TODO: true when the ray started inside the shape, which
-                // scaffolding placement reads.
-                inside: false,
+                inside: hit.inside,
                 world_border: false,
             },
             sequence: self.seq as i32,
-        });
+        };
+        let placed = self.use_or_place(
+            block_registry,
+            mods,
+            audio,
+            world,
+            hit,
+            hand,
+            place_block,
+            held,
+            item_tags,
+            suppress_block_use,
+            blocking_intent,
+            player_pos,
+            player_aabb,
+            look,
+            dirty_chunks,
+        );
+        match placed {
+            Ok(result) => {
+                sender.send(packet);
+                result
+            }
+            Err(result) => {
+                self.seq -= 1;
+                result
+            }
+        }
+    }
+
+    /// What a block click does locally, `Err` when a mod cancelled the
+    /// placement and the click's packet is not sent.
+    #[allow(clippy::too_many_arguments)]
+    fn use_or_place(
+        &mut self,
+        block_registry: &BlockRegistry,
+        mods: &mut ModHost,
+        audio: &AudioEngine,
+        world: &PlaceWorld,
+        hit: BlockHitResult,
+        hand: InteractionHand,
+        place_block: Option<BlockState>,
+        held: Option<&ItemStackData>,
+        item_tags: &ItemTags,
+        suppress_block_use: bool,
+        blocking_intent: bool,
+        player_pos: DVec3,
+        player_aabb: Aabb,
+        look: LookDirection,
+        dirty_chunks: &mut Vec<BlockPos>,
+    ) -> Result<UseResult, UseResult> {
+        let chunks = world.chunks;
         let table = block_registry.block_state_table();
         let target = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         let data = block_registry.block_state_data(target);
@@ -1161,7 +1264,7 @@ impl InteractionState {
             if id == "lectern"
                 && let Some(result) = lectern_use(data, hand, held, item_tags)
             {
-                return result;
+                return Ok(result);
             }
             if is_shelf(id)
                 && chunks.block_entities.get(&hit.block_pos).map(|be| be.kind)
@@ -1172,7 +1275,7 @@ impl InteractionState {
             }
             let main_hand = hand == InteractionHand::MainHand;
             if main_hand && use_succeeds(id) {
-                return UseResult::Success { swing: true };
+                return Ok(UseResult::Success { swing: true });
             }
             if main_hand
                 && opens_by_hand(id)
@@ -1209,19 +1312,19 @@ impl InteractionState {
                     1.0,
                     fastrand::f32() * 0.1 + 0.9,
                 );
-                return UseResult::Success { swing: true };
+                return Ok(UseResult::Success { swing: true });
             }
             // Vanilla `AbstractBedBlock.useWithoutItem`: `SUCCESS_SERVER` on
             // the client, which ends the click unswung, so no item use or
             // off-hand packet follows the server's teleport into the bed.
             if main_hand && id.ends_with("_bed") {
-                return UseResult::Success { swing: false };
+                return Ok(UseResult::Success { swing: false });
             }
         }
         // Vanilla `performUseItemOn`: an item on cooldown passes before
         // `useOn`.
         if held.is_some_and(|stack| self.item_cooldowns.is_on_cooldown(stack)) {
-            return UseResult::Pass;
+            return Ok(UseResult::Pass);
         }
         if let Some(stack) = held
             && let Some(fire) = FireItem::of(stack.kind)
@@ -1248,30 +1351,26 @@ impl InteractionState {
                 dirty_chunks,
             )
         {
-            return result;
+            return Ok(result);
         }
         if place_block.is_none() {
-            let placed = held.is_some_and(|stack| {
-                predict_place_sound(
-                    block_registry.block_state_table(),
-                    audio,
-                    hit,
-                    stack,
-                    chunks,
-                    sneaking,
-                    player_aabb,
-                )
-            });
-            return if placed {
-                UseResult::Success { swing: true }
-            } else {
-                UseResult::Pass
-            };
+            return Ok(UseResult::Pass);
+        }
+        let pos = placement_pos(
+            hit,
+            held.is_some_and(|stack| replaces_clicked(data, stack, hit, suppress_block_use)),
+        );
+        if let Some(stack) = held
+            && let Some(result) =
+                mod_events::cancelled(mods, || mod_events::place_block(pos, hit, hand, stack))
+        {
+            return Err(mod_events::use_result(result));
         }
         self.predict_place(
             block_registry.block_state_table(),
             audio,
             hit,
+            pos,
             place_block,
             chunks,
             player_pos,
@@ -1279,7 +1378,7 @@ impl InteractionState {
             look,
             dirty_chunks,
         );
-        UseResult::Success { swing: true }
+        Ok(UseResult::Success { swing: true })
     }
 
     /// The clicks that fuelled a furnace minecart since the last call.
@@ -1416,6 +1515,7 @@ impl InteractionState {
     #[allow(clippy::too_many_arguments)]
     fn use_item(
         &mut self,
+        mods: &mut ModHost,
         sender: &PacketSender,
         audio: &AudioEngine,
         world: &PlaceWorld,
@@ -1430,6 +1530,9 @@ impl InteractionState {
         bucket_world: BucketWorld,
         effects: &mut BreakEffects,
     ) -> UseResult {
+        if let Some(result) = mod_events::cancelled(mods, || mod_events::use_item(hand, stack)) {
+            return mod_events::use_result(result);
+        }
         self.seq += 1;
         sender.send(GamePacket::UseItem {
             hand,
@@ -1856,6 +1959,7 @@ impl InteractionState {
         block_state_table: BlockStateTable,
         audio: &AudioEngine,
         hit: BlockHitResult,
+        pos: BlockPos,
         place_block: Option<BlockState>,
         chunks: &ChunkStore,
         player_pos: DVec3,
@@ -1866,7 +1970,6 @@ impl InteractionState {
         let Some(mut state) = place_block else {
             return;
         };
-        let pos = hit.block_pos.relative(hit.face);
         if let Some(wall) = wall_torch(block_state_table.block_state_data(state).id()) {
             let directions = nearest_looking_directions(look, hit.face);
             let Some(placed) =
@@ -1912,6 +2015,7 @@ impl InteractionState {
     fn start_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -1926,15 +2030,20 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> Option<ActionResult> {
+        if let Some(result) = mod_events::cancelled(mods, || {
+            mod_events::attack_block(block_registry, chunks, hit)
+        }) {
+            return Some(result);
+        }
         if !self.world_border.contains_block(hit.block_pos) {
-            return;
+            return None;
         }
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
 
         let block_state_data = block_registry.block_state_data(state);
         if block_state_data.is_air() {
-            return;
+            return None;
         }
 
         // Vanilla `Item.canDestroyBlock`.
@@ -1952,7 +2061,7 @@ impl InteractionState {
                 self.seq,
             );
             self.destroy_delay = DESTROY_COOLDOWN;
-            return;
+            return None;
         }
 
         let progress = destroy_progress(
@@ -2000,11 +2109,11 @@ impl InteractionState {
             if creative {
                 self.destroy_delay = DESTROY_COOLDOWN;
             }
-            return;
+            return None;
         }
 
         if self.is_destroying && self.same_destroy_target(hit.block_pos, held_stack) {
-            return;
+            return None;
         }
 
         if self.is_destroying {
@@ -2032,12 +2141,14 @@ impl InteractionState {
         self.destroying_item = held_stack.cloned();
         self.destroy_progress = 0.0;
         self.destroy_ticks = 0.0;
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
     fn continue_destroy_block(
         &mut self,
         block_registry: &BlockRegistry,
+        mods: &mut ModHost,
         hit: BlockHitResult,
         chunks: &ChunkStore,
         sender: &PacketSender,
@@ -2052,15 +2163,16 @@ impl InteractionState {
         legacy_mining: LegacyMiningEnchantments,
         effects: &mut BreakEffects,
         dirty_chunks: &mut Vec<BlockPos>,
-    ) {
+    ) -> Option<ActionResult> {
         if self.destroy_delay > 0 {
             self.destroy_delay -= 1;
-            return;
+            return None;
         }
 
         if !self.same_destroy_target(hit.block_pos, held_stack) {
-            self.start_destroy_block(
+            return self.start_destroy_block(
                 block_registry,
+                mods,
                 hit,
                 chunks,
                 sender,
@@ -2076,14 +2188,13 @@ impl InteractionState {
                 effects,
                 dirty_chunks,
             );
-            return;
         }
 
         let state = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
         let block_state_data = block_registry.block_state_data(state);
         if block_state_data.is_air() {
             self.is_destroying = false;
-            return;
+            return None;
         }
 
         self.destroy_progress += destroy_progress(
@@ -2132,6 +2243,7 @@ impl InteractionState {
             self.destroy_progress = 0.0;
             self.destroy_ticks = 0.0;
         }
+        None
     }
 
     /// Ports vanilla `MultiPlayerGameMode.ensureHasSentCarriedItem`: tell the
@@ -2849,17 +2961,22 @@ fn clip_blocks(
 ) -> Option<BlockHitResult> {
     let reach_end = origin + dir.as_dvec3() * max_dist as f64;
     crate::physics::collision::traverse_blocks(origin, reach_end, |block_pos| {
-        let state = chunks.get_block_state(block_pos.x, block_pos.y, block_pos.z);
+        let state =
+            chunks.get_shape_state(block_state_table, block_pos.x, block_pos.y, block_pos.z);
         let block_state_data = block_state_table.block_state_data(state);
         if block_state_data.is_air() {
             return None;
         }
-        let (boxes, shape_offset) = shape(block_state_data, block_pos);
-        let (hit_point, face) = clip_shape(origin, reach_end, shape_offset, boxes)?;
+        let outline = block_shape::outline_shape_holding_data(block_state_data, held_item);
+        let shape_offset =
+            block_state_data.outline_shape_position(block_pos.x, block_pos.y, block_pos.z);
+        let (hit_point, face, inside) =
+            clip_shape_inside(origin, reach_end, shape_offset, outline)?;
         Some(BlockHitResult {
             block_pos,
             face,
             hit_point,
+            inside,
         })
     })
 }
@@ -2964,6 +3081,16 @@ pub(crate) fn clip_shape(
     offset: DVec3,
     boxes: &[LocalBox],
 ) -> Option<(DVec3, Direction)> {
+    clip_shape_inside(from, to, offset, boxes).map(|(point, face, _)| (point, face))
+}
+
+/// `clip_shape` that also says whether the ray started inside the shape.
+fn clip_shape_inside(
+    from: DVec3,
+    to: DVec3,
+    offset: DVec3,
+    boxes: &[LocalBox],
+) -> Option<(DVec3, Direction, bool)> {
     let ray = to - from;
     if boxes.is_empty() || ray.length_squared() < 1.0e-7 {
         return None;
@@ -2974,11 +3101,11 @@ pub(crate) fn clip_shape(
         .iter()
         .any(|&b| Aabb::from_local(b, offset).contains(probe));
     if starts_inside {
-        return Some((probe, Direction::approximate_nearest(ray).opposite()));
+        return Some((probe, Direction::approximate_nearest(ray).opposite(), true));
     }
 
     let (t, face) = aabb::clip_boxes(boxes, offset, from, to)?;
-    Some((from + ray * t, face_direction(face)))
+    Some((from + ray * t, face_direction(face), false))
 }
 
 /// Vanilla `AABB.getDirection`: a ray entering a box's min face on an axis is
@@ -2991,6 +3118,69 @@ fn face_direction(face: Face) -> Direction {
         (Axis::Y, true) => Direction::Up,
         (Axis::Z, false) => Direction::North,
         (Axis::Z, true) => Direction::South,
+    }
+}
+
+/// Vanilla `Block.canBeReplaced(state, context)` for the clicked block,
+/// which is `BlockPlaceContext.replaceClicked`.
+// TODO: a block whose item is not named as it is, and the growing plant
+// bodies, which only narrow a replaceable state no body has.
+fn replaces_clicked(
+    clicked: &BlockStateData,
+    held: &ItemStackData,
+    hit: BlockHitResult,
+    secondary_use: bool,
+) -> bool {
+    let id = clicked.id();
+    let holds_clicked = namespaced(id) == held.kind.to_str();
+    let properties = clicked.properties();
+    let flag = |name| properties.get(name) == Some("true");
+    let number = |name| {
+        properties
+            .get(name)
+            .and_then(|value| value.parse::<u32>().ok())
+    };
+    let default = clicked.is_replaceable() && !holds_clicked;
+    if let Some(count) = SEGMENT_PROPERTIES.iter().find_map(|name| number(name)) {
+        return (!secondary_use && holds_clicked && count < MAX_SEGMENTS) || default;
+    }
+    match id {
+        "pitcher_crop" => false,
+        "scaffolding" => holds_clicked,
+        "glow_lichen" | "sculk_vein" | "resin_clump" => {
+            !holds_clicked || MULTIFACE_PROPERTIES.iter().any(|name| !flag(name))
+        }
+        "vine" => VINE_PROPERTIES.iter().filter(|name| flag(name)).count() < VINE_PROPERTIES.len(),
+        "snow" => match number("layers") {
+            Some(layers) if holds_clicked && layers < MAX_SNOW_LAYERS => hit.face == Direction::Up,
+            layers => layers == Some(1),
+        },
+        id if id.ends_with("_slab") => slab_replaced(properties.get("type"), holds_clicked, hit),
+        _ => default,
+    }
+}
+
+/// Vanilla `SlabBlock.canBeReplaced` for a click on the slab itself.
+fn slab_replaced(slab_type: Option<&str>, holds_clicked: bool, hit: BlockHitResult) -> bool {
+    if slab_type == Some("double") || !holds_clicked {
+        return false;
+    }
+    let above = hit.hit_point.y - f64::from(hit.block_pos.y) > 0.5;
+    let horizontal = !matches!(hit.face, Direction::Up | Direction::Down);
+    if slab_type == Some("bottom") {
+        hit.face == Direction::Up || above && horizontal
+    } else {
+        hit.face == Direction::Down || !above && horizontal
+    }
+}
+
+/// Vanilla `BlockPlaceContext.getClickedPos`: where a block placed on `hit`
+/// goes, the clicked block's own cell when that is replaced.
+fn placement_pos(hit: BlockHitResult, replaces_clicked: bool) -> BlockPos {
+    if replaces_clicked {
+        hit.block_pos
+    } else {
+        hit.block_pos.relative(hit.face)
     }
 }
 
@@ -3972,6 +4162,7 @@ mod tests {
             block_pos: BlockPos::new(1, 64, 1),
             face,
             hit_point: dvec3(1.5, 64.5625, 1.5),
+            inside: false,
         };
         let entities = EntityStore::new();
         let non_living = NonLivingStore::new();
@@ -3989,6 +4180,7 @@ mod tests {
         };
         let result = state.use_item_on(
             &block_registry,
+            &mut ModHost::default(),
             &PacketSender::new(tx),
             &AudioEngine::silent(),
             &world,
@@ -4165,6 +4357,7 @@ mod tests {
             block_pos: BlockPos::new(1, 64, 1),
             face: Direction::Up,
             hit_point: dvec3(1.5, 64.0625, 1.5),
+            inside: false,
         };
         let mut non_living = cart_over_the_target(64.1);
         let place = |non_living: &NonLivingStore| {
@@ -4599,6 +4792,7 @@ mod tests {
             block_pos: BlockPos::new(-1, 64, 3),
             face: Direction::North,
             hit_point: DVec3::ZERO,
+            inside: false,
         }));
         interaction.pick_block_or_entity(&sender, true);
         match rx.try_recv().expect("block pick packet") {
@@ -4648,6 +4842,83 @@ mod tests {
         assert_eq!(face, Direction::Up);
     }
 
+    #[test]
+    fn a_click_on_a_replaceable_block_places_into_its_cell() {
+        let registry = BlockRegistry::native();
+        let table = registry.block_state_table();
+        let stick = ItemStackData::new(ItemKind::Stick, 1);
+        let state_data =
+            |name| registry.block_state_data(table.state_with(name, &[]).expect("block state"));
+        let hit = BlockHitResult {
+            block_pos: BlockPos::new(1, 64, 1),
+            face: Direction::Up,
+            hit_point: dvec3(1.5, 65.0, 1.5),
+            inside: false,
+        };
+        let replaces = |name, props: &[(&str, &str)], stack: &ItemStackData, secondary| {
+            let state = table.state_with(name, props).expect("block state");
+            replaces_clicked(registry.block_state_data(state), stack, hit, secondary)
+        };
+        let item = |kind| ItemStackData::new(kind, 1);
+        assert!(replaces_clicked(
+            state_data("short_grass"),
+            &stick,
+            hit,
+            false
+        ));
+        assert!(!replaces_clicked(state_data("stone"), &stick, hit, false));
+        let candle = item(ItemKind::Candle);
+        assert!(replaces("candle", &[("candles", "3")], &candle, false));
+        assert!(!replaces("candle", &[("candles", "3")], &candle, true));
+        assert!(!replaces("candle", &[("candles", "4")], &candle, false));
+        assert!(!replaces("candle", &[("candles", "1")], &stick, false));
+        assert!(replaces(
+            "scaffolding",
+            &[],
+            &item(ItemKind::Scaffolding),
+            false
+        ));
+        assert!(!replaces("scaffolding", &[], &stick, false));
+        assert!(!replaces("pitcher_crop", &[], &stick, false));
+        let one_face = [
+            ("north", "true"),
+            ("east", "false"),
+            ("south", "false"),
+            ("west", "false"),
+            ("up", "false"),
+        ];
+        assert!(replaces("vine", &one_face, &stick, false));
+        assert!(!replaces(
+            "vine",
+            &[
+                ("north", "true"),
+                ("east", "true"),
+                ("south", "true"),
+                ("west", "true"),
+                ("up", "true")
+            ],
+            &stick,
+            false
+        ));
+        let layers = item(ItemKind::Snow);
+        assert!(replaces("snow", &[("layers", "3")], &layers, false));
+        assert!(!replaces("snow", &[("layers", "8")], &layers, false));
+        assert!(replaces("snow", &[("layers", "1")], &stick, false));
+        assert!(!replaces("snow", &[("layers", "2")], &stick, false));
+        let slab = item(ItemKind::StoneSlab);
+        assert!(replaces("stone_slab", &[("type", "bottom")], &slab, false));
+        assert!(!replaces("stone_slab", &[("type", "top")], &slab, false));
+        assert!(!replaces("stone_slab", &[("type", "double")], &slab, false));
+        assert!(!replaces(
+            "stone_slab",
+            &[("type", "bottom")],
+            &stick,
+            false
+        ));
+        assert_eq!(placement_pos(hit, true), BlockPos::new(1, 64, 1));
+        assert_eq!(placement_pos(hit, false), BlockPos::new(1, 65, 1));
+    }
+
     /// Vanilla `VoxelShape.clip` reports the inside case at the probe point,
     /// not at the ray's origin.
     #[test]
@@ -4657,10 +4928,14 @@ mod tests {
         let inside_the_slab = dvec3(0.5, 0.25, 0.5);
         let ray = dvec3(0.0, -4.0, 0.0);
 
-        let (hit_point, face) =
-            clip_shape(inside_the_slab, inside_the_slab + ray, block, &bottom_slab).unwrap();
+        let (hit_point, face, inside) =
+            clip_shape_inside(inside_the_slab, inside_the_slab + ray, block, &bottom_slab).unwrap();
         assert_eq!(hit_point, inside_the_slab + ray * INSIDE_PROBE_FRACTION);
         assert_eq!(face, Direction::Up);
+        assert!(inside);
+        let outside = dvec3(0.5, 2.0, 0.5);
+        let (.., entered) = clip_shape_inside(outside, outside + ray, block, &bottom_slab).unwrap();
+        assert!(!entered);
     }
 
     /// A ray starting on a face it travels into stops there (the probe is

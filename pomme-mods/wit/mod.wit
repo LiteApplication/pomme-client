@@ -1,0 +1,977 @@
+package pomme:mods@1.0.0;
+
+interface lifecycle {
+    register: func() -> result<_, string>;
+    unload: func();
+    tick-start: func();
+    tick-end: func();
+    join: func();
+    disconnect: func();
+    resources-reloaded: func();
+    config-changed: func();
+}
+
+interface log {
+    enum level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    log: func(level: level, message: string);
+}
+
+interface keybinds {
+    held: func(id: string) -> bool;
+    just-pressed: func(id: string) -> bool;
+    take-clicks: func(id: string) -> u32;
+}
+
+interface settings {
+    variant setting-value {
+        boolean(bool),
+        integer(s64),
+        decimal(f64),
+        choice(string),
+        text(string),
+    }
+
+    get: func(id: string) -> option<setting-value>;
+}
+
+interface events {
+    use cancel.{action-result};
+
+    record chat-message {
+        text: string,
+        sender: option<string>,
+    }
+
+    record block-change {
+        x: s32,
+        y: s32,
+        z: s32,
+        block: string,
+    }
+
+    record entity-spawn {
+        id: s32,
+        kind: string,
+        x: f64,
+        y: f64,
+        z: f64,
+    }
+
+    record player-health {
+        health: f32,
+        food: u32,
+        saturation: f32,
+    }
+
+    record player-experience {
+        progress: f32,
+        level: s32,
+    }
+
+    variant event {
+        chat-message(chat-message),
+        block-changes(list<block-change>),
+        entity-spawned(entity-spawn),
+        entities-removed(list<s32>),
+        player-health(player-health),
+        player-experience(player-experience),
+        game-mode-changed(u8),
+        dimension-changed(string),
+        screen-opened(string),
+        screen-closed(string),
+    }
+
+    record event-call {
+        event: event,
+        /// The mod before this one that cancelled the event, if one did.
+        cancelled-by: option<string>,
+    }
+
+    /// Tells the mod an event the client has not applied yet. For
+    /// `block-changes`, `entity-spawned` and `player-experience` any answer but
+    /// `pass` cancels it: the client never applies it, and the mods after the
+    /// one that cancelled are told who did (and their answer is dropped). The
+    /// other events are applied whatever the answer: chat is cancelled by the
+    /// `chat` hook, and the rest are either part of the death, respawn and
+    /// world swap flows or report what the player already did.
+    on-event: func(call: event-call) -> action-result;
+}
+
+interface view {
+    record render-view {
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        fov: f32,
+    }
+
+    build-view: func(view: render-view) -> render-view;
+}
+
+interface input {
+    record input-frame {
+        forward: bool,
+        backward: bool,
+        left: bool,
+        right: bool,
+        jump: bool,
+        sneak: bool,
+        sprint: bool,
+        look-yaw: f32,
+        look-pitch: f32,
+    }
+
+    filter-input: func(frame: input-frame) -> input-frame;
+}
+
+interface draw {
+    record rect {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        color: u32,
+    }
+
+    record sprite {
+        texture: string,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        tint: u32,
+    }
+
+    record text {
+        x: s32,
+        y: s32,
+        text: string,
+        color: u32,
+        shadow: bool,
+    }
+
+    variant op {
+        rect(rect),
+        sprite(sprite),
+        text(text),
+    }
+}
+
+interface item {
+    record food-effect {
+        id: string,
+        amplifier: s32,
+        duration: s32,
+        harmful: bool,
+    }
+
+    record food {
+        nutrition: s32,
+        saturation: f32,
+        can-always-eat: bool,
+        effects: list<food-effect>,
+    }
+
+    record item-stack {
+        id: string,
+        count: s32,
+        food: option<food>,
+    }
+}
+
+interface player {
+    use item.{item-stack};
+
+    record effect {
+        id: string,
+        amplifier: u32,
+        duration: s32,
+    }
+
+    record local-player {
+        health: f32,
+        max-health: f32,
+        absorption: f32,
+        food-level: u32,
+        saturation: f32,
+        /// The client's estimate of the food exhaustion, 0 to 40: the server
+        /// never sends it, so the client replays vanilla's rules (movement,
+        /// jumping, attacks, breaking blocks, damage, regeneration).
+        exhaustion-estimate: f32,
+        armor: u32,
+        game-mode: u8,
+        hardcore: bool,
+        x: f64,
+        y: f64,
+        z: f64,
+        selected-slot: u8,
+        main-hand: option<item-stack>,
+        off-hand: option<item-stack>,
+        effects: list<effect>,
+    }
+
+    get: func() -> option<local-player>;
+}
+
+interface hud {
+    use draw.{op};
+
+    enum layer {
+        hotbar,
+        armor-bar,
+        health-bar,
+        food-bar,
+        air-bar,
+        experience-bar,
+        crosshair,
+        boss-bars,
+        effects,
+        scoreboard,
+        vehicle-hearts,
+    }
+
+    enum placement {
+        before,
+        after,
+    }
+
+    /// `icon-offsets` is the vertical offset of each icon of the layer in gui
+    /// units, as the game drew it this frame: the heart row's jitter at low
+    /// health and its regeneration wave (negative is up). It is empty for a
+    /// layer without icons.
+    record layer-bounds {
+        layer: layer,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        icon-offsets: list<s32>,
+    }
+
+    /// `gui-hidden` is true while the player has hidden the gui (F1): the
+    /// game then draws only the elements that say `when-hidden`.
+    record frame {
+        width: s32,
+        height: s32,
+        ticks: u64,
+        gui-hidden: bool,
+        layers: list<layer-bounds>,
+    }
+
+    record clip {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+    }
+
+    record element {
+        layer: layer,
+        placement: placement,
+        order: s32,
+        clip: option<clip>,
+        when-hidden: bool,
+        ops: list<op>,
+    }
+
+    /// `hide-layers` are the vanilla layers the game does not draw this
+    /// frame, so a mod that draws its own in their place replaces them.
+    record drawn {
+        elements: list<element>,
+        hide-layers: list<layer>,
+    }
+
+    draw-hud: func(frame: frame) -> drawn;
+}
+
+interface text {
+    /// The width of `text` in gui units as the game's font draws it. A string
+    /// the game has not measured yet is estimated for the call and measured
+    /// before the frame is drawn, so the next call is exact.
+    width: func(text: string) -> s32;
+}
+
+interface player-control {
+    /// Each call answers whether the game took the request: the mod needs the
+    /// `local_player` hook and a call is limited in how many it may make.
+    /// Selects hotbar slot 0 to 8.
+    select-slot: func(slot: u8) -> bool;
+    /// Sends a chat message as the player.
+    say: func(text: string) -> bool;
+    /// Sends a command, without its slash, as the player.
+    command: func(command: string) -> bool;
+}
+
+interface hud-control {
+    /// Hides a vanilla layer (`hotbar`, `armor-bar`, `health-bar`, `food-bar`,
+    /// `air-bar`, `experience-bar`, `crosshair`, `boss-bars`, `effects`,
+    /// `scoreboard` or `vehicle-hearts`) until the mod shows it again, or
+    /// shows it. Callable from any hook, worker or lifecycle call of a mod
+    /// that declares `draw_hud`; answers whether the game took it. The layer
+    /// comes back at once when the mod stops (trap, unload, turned off).
+    set-layer-hidden: func(layer: string, hidden: bool) -> bool;
+    /// Whether this mod hides the layer now.
+    layer-hidden: func(layer: string) -> bool;
+}
+
+interface tooltip-control {
+    /// Adds a plain line to the item tooltip being built, during the
+    /// `item_tooltip` call of a mod that declares it; false past 32 lines.
+    add-text: func(text: string, color: option<u32>) -> bool;
+}
+
+interface tooltip {
+    use draw.{op};
+    use item.{item-stack};
+
+    record span {
+        text: string,
+        color: option<u32>,
+        bold: bool,
+        italic: bool,
+    }
+
+    record block {
+        width: s32,
+        height: s32,
+        ops: list<op>,
+    }
+
+    variant line {
+        text(list<span>),
+        block(block),
+    }
+
+    item-tooltip: func(stack: item-stack, advanced: bool) -> list<line>;
+}
+
+interface screens {
+    use draw.{op};
+
+    /// The screen is named `minecraft:pause`, the menu of a content mod
+    /// (`<mod id>:<name>`), `minecraft:container` for the vanilla ones, or
+    /// `<mod id>:<name>` of a screen its mod opened. The rectangle is the
+    /// panel every returned coordinate is relative to; for the pause menu and
+    /// a plain mod screen it is the whole gui area.
+    record slot-place {
+        index: u32,
+        x: s32,
+        y: s32,
+        inventory: bool,
+    }
+
+    record rect {
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+    }
+
+    /// What a vanilla container's screen holds, relative to the panel: its
+    /// menu (`minecraft:chest`, `minecraft:furnace`, `minecraft:merchant`, ...),
+    /// the title, every slot with the menu slot index it shows (`inventory` is
+    /// the player's own rows and hotbar), and the rectangle those fill.
+    record container-layout {
+        menu: string,
+        title: string,
+        /// Where the title is drawn, relative to the panel.
+        title-x: s32,
+        title-y: s32,
+        slots: list<slot-place>,
+        inventory: rect,
+    }
+
+    record screen-frame {
+        screen: string,
+        width: s32,
+        height: s32,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        mouse-x: s32,
+        mouse-y: s32,
+        ticks: u64,
+        /// Set for a vanilla container's screen.
+        container: option<container-layout>,
+    }
+
+    record button {
+        id: string,
+        x: s32,
+        y: s32,
+        w: s32,
+        h: s32,
+        label: string,
+        enabled: bool,
+    }
+
+    record screen-ui {
+        ops: list<op>,
+        buttons: list<button>,
+    }
+
+    draw-screen: func(frame: screen-frame) -> screen-ui;
+    clicked: func(screen: string, button: string);
+}
+
+interface screen-control {
+    enum screen-error {
+        not-yours,
+        unknown,
+        full,
+    }
+
+    open: func(screen: string) -> result<_, screen-error>;
+    close: func();
+}
+
+interface block-handler {
+    record neighbour {
+        block: string,
+        properties: list<tuple<string, string>>,
+    }
+
+    variant cache-value {
+        flag(bool),
+        number(u32),
+        choice(string),
+    }
+
+    record cache-query {
+        block: string,
+        x: s32,
+        y: s32,
+        z: s32,
+        properties: list<tuple<string, string>>,
+        neighbours: list<option<neighbour>>,
+        diagonals: list<option<neighbour>>,
+        block-entity: option<string>,
+    }
+
+    compute-cache: func(query: cache-query) -> result<list<cache-value>, string>;
+}
+
+interface capability {
+    enum error {
+        denied,
+        unavailable,
+        invalid,
+        limit,
+    }
+}
+
+interface network {
+    use capability.{error};
+
+    server-addresses: func() -> result<list<string>, error>;
+}
+
+interface audio-playback {
+    use capability.{error};
+
+    open: func(sample-rate: u32) -> result<u32, error>;
+    set-position: func(source: u32, x: f64, y: f64, z: f64) -> result<_, error>;
+    push: func(source: u32, samples: list<s16>) -> result<_, error>;
+    close: func(source: u32);
+}
+
+interface audio-capture {
+    use capability.{error};
+
+    record format {
+        sample-rate: u32,
+        channels: u32,
+    }
+
+    start: func() -> result<format, error>;
+    read: func(max-samples: u32) -> result<list<s16>, error>;
+    stop: func();
+}
+
+interface video-capture {
+    use capability.{error};
+
+    record format {
+        width: u32,
+        height: u32,
+        fps: u32,
+    }
+
+    record frame {
+        width: u32,
+        height: u32,
+        rgba: list<u8>,
+    }
+
+    start: func() -> result<format, error>;
+    read: func() -> result<option<frame>, error>;
+    stop: func();
+}
+
+interface files-pick {
+    use capability.{error};
+
+    enum kind {
+        file,
+        folder,
+    }
+
+    variant status {
+        idle,
+        waiting,
+        cancelled,
+        picked(string),
+    }
+
+    request: func(kind: kind) -> result<_, error>;
+    poll: func() -> status;
+}
+
+interface payload {
+    enum send-error {
+        not-connected,
+        not-declared,
+        too-large,
+        rate-limited,
+    }
+
+    send: func(channel: string, data: list<u8>) -> result<_, send-error>;
+    is-registered: func(channel: string) -> bool;
+}
+
+interface payload-handler {
+    on-payload: func(channel: string, data: list<u8>);
+}
+
+interface registry {
+    enum bind-error {
+        not-a-bridge,
+        full,
+    }
+
+    /// Tells the client where the server numbers the states of a block of a
+    /// content mod, with the properties and values the server's block has in
+    /// the order its states are numbered. The client refuses the binding
+    /// when they differ from the mod's block file.
+    bind-block: func(block: string, first-state: u32, properties: list<tuple<string, list<string>>>) -> result<_, bind-error>;
+
+    /// Tells the client the registry id the server gives the menu type of a
+    /// content mod, as its open-screen packet carries it. The menu is the
+    /// `<mod id>:<name>` of one of the mod's screen layouts.
+    bind-menu: func(menu: string, id: u32) -> result<_, bind-error>;
+
+    /// How many states each block the client knows has: the vanilla blocks of
+    /// the connection's version in registry order, then the blocks the
+    /// installed mods declare. A loader's registry sync lists blocks by raw id
+    /// without their states, so a bridge adds up these counts to find where a
+    /// block's states begin.
+    state-counts: func() -> list<tuple<string, u32>>;
+
+    /// The properties, with their values in the order the states are numbered,
+    /// that an installed mod's block file declares for `block`
+    /// (`<mod id>:<block id>`). A loader's registry sync does not carry them.
+    declared-layout: func(block: string) -> option<list<tuple<string, list<string>>>>;
+
+    /// The blocks, as name and first state, and the menus, as name and id,
+    /// this mod bound that the client took up on this connection. A reloaded
+    /// bridge reads them in `register` instead of waiting for the server to
+    /// announce them again.
+    bound-blocks: func() -> list<tuple<string, u32>>;
+
+    /// Tells the client how many block states the server numbers (the highest
+    /// state id plus one). The client numbers the cache variants of mod
+    /// blocks above it, so a server state is never taken for one.
+    declare-state-count: func(count: u32) -> result<_, bind-error>;
+
+    /// The state count this mod declared on this connection, if any.
+    bound-state-count: func() -> option<u32>;
+    bound-menus: func() -> list<tuple<string, u32>>;
+
+    /// Tells the client the registry id the server gives an item of a content
+    /// mod (`<mod id>:<item id>`, one of the mod's `items/*.json`). The client
+    /// refuses an id that is a vanilla item's or another mod item's, and
+    /// ignores an item no installed mod declares. A mod item is unavailable
+    /// until it is bound.
+    bind-item: func(item: string, id: u32) -> result<_, bind-error>;
+
+    /// The items, as name and id, this mod bound that the client took up on
+    /// this connection.
+    bound-items: func() -> list<tuple<string, u32>>;
+}
+
+interface state {
+    enum state-error {
+        absent,
+        no-access,
+        not-declared,
+        layout-mismatch,
+        conflict,
+        bad-data,
+    }
+
+    record snapshot {
+        revision: u64,
+        data: list<u8>,
+    }
+
+    read: func(owner: string, segment: string, layout: string) -> result<snapshot, state-error>;
+    write: func(owner: string, segment: string, layout: string, revision: u64, data: list<u8>) -> result<_, state-error>;
+}
+
+interface worker {
+    enum worker-error {
+        unknown-target,
+        too-large,
+        full,
+        stopped,
+    }
+
+    name: func() -> string;
+    post: func(target: string, data: list<u8>) -> result<_, worker-error>;
+}
+
+interface worker-handler {
+    on-message: func(sender: string, data: list<u8>);
+}
+
+interface cancel {
+    /// What a mod says of an action it may cancel, as Fabric's
+    /// `InteractionResult` does: anything but `pass` cancels the game's own
+    /// handling. `success` and `consume` count as handled, `success` swings
+    /// the arm, and `fail` cancels without a swing.
+    enum action-result {
+        pass,
+        success,
+        consume,
+        fail,
+    }
+}
+
+interface raw-input {
+    use cancel.{action-result};
+
+    record key-event {
+        /// The winit key code name, such as `KeyW`.
+        code: string,
+        pressed: bool,
+        repeat: bool,
+        /// Shift is 1, control 2, alt 4 and super 8.
+        modifiers: u8,
+    }
+
+    record mouse-button-event {
+        /// `left`, `right`, `middle`, `back`, `forward` or `other-<n>`.
+        button: string,
+        pressed: bool,
+    }
+
+    record cursor-event {
+        x: f64,
+        y: f64,
+    }
+
+    record look-delta {
+        dx: f64,
+        dy: f64,
+    }
+
+    record scroll-event {
+        dx: f64,
+        dy: f64,
+    }
+
+    record gamepad-button {
+        name: string,
+        pressed: bool,
+    }
+
+    record gamepad-axis {
+        name: string,
+        value: f32,
+    }
+
+    variant gamepad-kind {
+        connected(bool),
+        button(gamepad-button),
+        axis(gamepad-axis),
+    }
+
+    record gamepad-event {
+        pad: u32,
+        kind: gamepad-kind,
+    }
+
+    enum touch-phase {
+        started,
+        moved,
+        ended,
+        cancelled,
+    }
+
+    /// One finger on a touch screen, in window pixels, as the mouse cursor is.
+    record touch-event {
+        id: u64,
+        phase: touch-phase,
+        x: f64,
+        y: f64,
+    }
+
+    variant raw-event {
+        key(key-event),
+        text(string),
+        mouse-button(mouse-button-event),
+        cursor(cursor-event),
+        look-delta(look-delta),
+        scroll(scroll-event),
+        gamepad(gamepad-event),
+        focus(bool),
+        touch(touch-event),
+    }
+
+    /// `cancelled-by` is the id of the mod that already consumed the event;
+    /// the mod is then only told, and what it returns is ignored.
+    record raw-call {
+        event: raw-event,
+        cancelled-by: option<string>,
+    }
+
+    on-raw-input: func(call: raw-call) -> action-result;
+}
+
+interface interaction {
+    use cancel.{action-result};
+
+    enum hand {
+        main-hand,
+        off-hand,
+    }
+
+    record block-target {
+        x: s32,
+        y: s32,
+        z: s32,
+        /// `down`, `up`, `north`, `south`, `west` or `east`.
+        face: string,
+        block: string,
+        inside: bool,
+    }
+
+    record entity-target {
+        id: s32,
+        kind: string,
+    }
+
+    record use-block-event {
+        target: block-target,
+        hand: hand,
+        item: option<string>,
+    }
+
+    /// `x, y, z` is where the block would go.
+    record place-block-event {
+        x: s32,
+        y: s32,
+        z: s32,
+        face: string,
+        hand: hand,
+        item: string,
+    }
+
+    record use-item-event {
+        hand: hand,
+        item: option<string>,
+    }
+
+    record use-entity-event {
+        target: entity-target,
+        hand: hand,
+    }
+
+    variant interaction {
+        attack-block(block-target),
+        use-block(use-block-event),
+        place-block(place-block-event),
+        use-item(use-item-event),
+        attack-entity(entity-target),
+        use-entity(use-entity-event),
+    }
+
+    record interact-call {
+        interaction: interaction,
+        cancelled-by: option<string>,
+    }
+
+    on-interact: func(call: interact-call) -> action-result;
+}
+
+interface chat {
+    use cancel.{action-result};
+
+    enum chat-kind {
+        game,
+        chat,
+    }
+
+    enum send-kind {
+        message,
+        command,
+    }
+
+    record received {
+        text: string,
+        sender: option<string>,
+        kind: chat-kind,
+    }
+
+    /// A command is sent without its slash.
+    record sent {
+        text: string,
+        kind: send-kind,
+    }
+
+    /// `text` replaces the message when the result is `pass`.
+    record verdict {
+        %result: action-result,
+        text: option<string>,
+    }
+
+    record received-call {
+        message: received,
+        cancelled-by: option<string>,
+    }
+
+    record sent-call {
+        message: sent,
+        cancelled-by: option<string>,
+    }
+
+    record command-call {
+        name: string,
+        args: string,
+    }
+
+    on-received: func(call: received-call) -> verdict;
+    on-send: func(call: sent-call) -> verdict;
+    run-command: func(call: command-call) -> result<_, string>;
+}
+
+interface chat-control {
+    enum command-error {
+        invalid-name,
+        taken,
+        limit,
+        not-declared,
+    }
+
+    /// Adds the client command `/<name>`. Names are `[a-z0-9_-]{1,32}` and
+    /// belong to the first mod that registers them.
+    register-command: func(name: string, usage: string) -> result<_, command-error>;
+    /// Shows a line in the local chat only.
+    feedback: func(text: string);
+}
+
+interface frames {
+    /// What a mod makes of a packet frame: `pass` leaves it, `drop` removes
+    /// it and `replace` stands zero or more frames in its place.
+    variant frame-verdict {
+        pass,
+        drop,
+        replace(list<list<u8>>),
+    }
+
+    /// A game-phase packet as the server sent it, in the server's wire
+    /// version: the packet id as a varint, then its fields. Called on the
+    /// mod's `frames` instance, which runs on the connection's thread.
+    on-frame-in: func(frame: list<u8>) -> frame-verdict;
+
+    /// A game-phase packet as it goes to the server, in the server's wire
+    /// version.
+    on-frame-out: func(frame: list<u8>) -> frame-verdict;
+
+    /// A configuration-phase packet as the server sent it, in the server's
+    /// wire version (also the first configuration frames of a mid-session
+    /// reconfiguration). A server older than 1.20.2 has no configuration
+    /// phase, so these are never called for it.
+    on-config-frame-in: func(frame: list<u8>) -> frame-verdict;
+
+    /// A configuration-phase packet as it goes to the server, in the
+    /// server's wire version.
+    on-config-frame-out: func(frame: list<u8>) -> frame-verdict;
+}
+
+interface sound {
+    use cancel.{action-result};
+
+    record sound-event {
+        id: string,
+        category: string,
+        position: option<tuple<f64, f64, f64>>,
+        volume: f32,
+        pitch: f32,
+    }
+
+    record sound-call {
+        sound: sound-event,
+        cancelled-by: option<string>,
+    }
+
+    /// `sound` is the event as the mod wants it played: an empty `id` leaves
+    /// it, volume is kept within 0 to 10 and pitch within 0.5 to 2.
+    record sound-verdict {
+        %result: action-result,
+        sound: sound-event,
+    }
+
+    on-sound: func(call: sound-call) -> sound-verdict;
+}
+
+world mod-world {
+    import log;
+    import payload;
+    import registry;
+    import screen-control;
+    import state;
+    import worker;
+    import chat-control;
+    import keybinds;
+    import settings;
+    import player;
+    import player-control;
+    import hud-control;
+    import tooltip-control;
+    import text;
+    import network;
+    import audio-playback;
+    import audio-capture;
+    import video-capture;
+    import files-pick;
+    export lifecycle;
+    export events;
+    export view;
+    export input;
+    export hud;
+    export tooltip;
+    export screens;
+    export raw-input;
+    export interaction;
+    export chat;
+    export sound;
+    export frames;
+    export block-handler;
+    export payload-handler;
+    export worker-handler;
+}

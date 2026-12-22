@@ -6,18 +6,19 @@ use std::time::Instant;
 use glam::{DVec3, FloatExt as _, Mat4, dvec3};
 use pomme_item::components::EquipmentSlot;
 use pomme_item::{ItemStack, ItemStackData};
+use pomme_mods::{Hook, Lifecycle, PlayerAction};
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
 use uuid::Uuid;
 
-use crate::app::core::{AppCore, PlayerInputState, credits_key_mask};
-use crate::app::input;
-use crate::app::input::{Action, InputKey, KeyBindings};
+use crate::app::core::{AppCore, credits_key_mask};
+use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, PlayerInputState};
 use crate::app::level_load::LevelLoadTracker;
+use crate::app::mod_screens::{self, Beneath, ModScreen};
 use crate::app::phases::{Gfx, spawner};
-use crate::attribute::AttributeKind;
-use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, CATEGORY_WEATHER, SoundRef};
+use crate::app::{TICK_RATE, input, mod_chat, mod_host, mod_hud};
+use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
@@ -64,9 +65,11 @@ use crate::renderer::pipelines::menu_overlay::{MenuElement, TooltipLine};
 use crate::renderer::pipelines::post_effect::PostEffect;
 use crate::renderer::pipelines::shaderpack::PackWorld;
 use crate::renderer::pipelines::sign_text::{SignFace, SignRenderInfo};
-use crate::renderer::{Renderer, SkyState};
+use crate::renderer::{Renderer, SkyState, apply_look_delta, look_delta};
 use crate::resources::managers::ResourceManager;
-use crate::ui::chat::{ChatState, ChatUiAction, TooltipContext};
+use crate::ui::chat::{ChatState, ChatUiAction};
+use crate::ui::container::panel_at;
+use crate::ui::container_geometry::geometry;
 use crate::ui::death::{self, DeathAction};
 use crate::ui::debug_entries::{self, DebugColumns, DebugEntryInput};
 use crate::ui::pause::{self, PauseAction, PauseScreen};
@@ -121,7 +124,9 @@ impl MeshGate {
 pub enum ContainerScreen {
     CraftingTable,
     Furnace(crate::ui::furnace::FurnaceVariant),
-    Chest { rows: u8 },
+    Chest {
+        rows: u8,
+    },
     ShulkerBox,
     Anvil,
     Enchantment,
@@ -133,10 +138,64 @@ pub enum ContainerScreen {
     Stonecutter,
     CartographyTable,
     Merchant,
-    Lectern,
+    /// A container a mod's layout describes, held in `OpenContainer::mod_menu`.
+    Mod,
 }
 
 impl ContainerScreen {
+    /// The screen the server's menu `kind` opens, if there is one.
+    pub fn of(kind: pomme_registry::builtin::MenuKind) -> Option<Self> {
+        use pomme_registry::builtin::MenuKind;
+
+        use crate::ui::furnace::FurnaceVariant;
+        Some(match kind {
+            MenuKind::Crafting => Self::CraftingTable,
+            MenuKind::Furnace => Self::Furnace(FurnaceVariant::Furnace),
+            MenuKind::BlastFurnace => Self::Furnace(FurnaceVariant::BlastFurnace),
+            MenuKind::Smoker => Self::Furnace(FurnaceVariant::Smoker),
+            MenuKind::Generic9x1 => Self::Chest { rows: 1 },
+            MenuKind::Generic9x2 => Self::Chest { rows: 2 },
+            MenuKind::Generic9x3 => Self::Chest { rows: 3 },
+            MenuKind::Generic9x4 => Self::Chest { rows: 4 },
+            MenuKind::Generic9x5 => Self::Chest { rows: 5 },
+            MenuKind::Generic9x6 => Self::Chest { rows: 6 },
+            MenuKind::ShulkerBox => Self::ShulkerBox,
+            MenuKind::Anvil => Self::Anvil,
+            MenuKind::Enchantment => Self::Enchantment,
+            MenuKind::Hopper => Self::Hopper,
+            MenuKind::Generic3x3 => Self::Dispenser,
+            MenuKind::BrewingStand => Self::BrewingStand,
+            MenuKind::Crafter3x3 => Self::Crafter,
+            MenuKind::Smithing => Self::Smithing,
+            MenuKind::Stonecutter => Self::Stonecutter,
+            MenuKind::Merchant => Self::Merchant,
+            _ => return None,
+        })
+    }
+
+    /// The menu mods know this screen by; none for a mod's container.
+    pub fn menu_name(self) -> Option<&'static str> {
+        use crate::ui::furnace::FurnaceVariant;
+        Some(match self {
+            Self::CraftingTable => "minecraft:crafting",
+            Self::Furnace(FurnaceVariant::Furnace) => "minecraft:furnace",
+            Self::Furnace(FurnaceVariant::BlastFurnace) => "minecraft:blast_furnace",
+            Self::Furnace(FurnaceVariant::Smoker) => "minecraft:smoker",
+            Self::Chest { .. } => "minecraft:chest",
+            Self::ShulkerBox => "minecraft:shulker_box",
+            Self::Anvil => "minecraft:anvil",
+            Self::Enchantment => "minecraft:enchantment",
+            Self::Hopper => "minecraft:hopper",
+            Self::Dispenser => "minecraft:dispenser",
+            Self::BrewingStand => "minecraft:brewing_stand",
+            Self::Crafter => "minecraft:crafter",
+            Self::Smithing => "minecraft:smithing",
+            Self::Stonecutter => "minecraft:stonecutter",
+            Self::Merchant => "minecraft:merchant",
+            Self::Mod => return None,
+        })
+    }
+
     /// The click-prediction menu kind backing this screen, without the
     /// synced data some slots read (see [`OpenContainer::click_kind`]).
     pub fn click_kind(self) -> ContainerKind<'static> {
@@ -155,7 +214,8 @@ impl ContainerScreen {
             Self::Stonecutter => ContainerKind::Stonecutter(None),
             Self::CartographyTable => ContainerKind::CartographyTable,
             Self::Merchant => ContainerKind::Merchant,
-            Self::Lectern => ContainerKind::Lectern,
+            // The rules are the menu's own: see `OpenContainer::mod_menu`.
+            Self::Mod => ContainerKind::Mod(&[]),
         }
     }
 }
@@ -165,8 +225,10 @@ pub struct OpenContainer {
     pub id: i32,
     pub title: String,
     #[cfg(feature = "test-harness")]
-    pub menu: pomme_registry::builtin::MenuKind,
+    pub menu: String,
     pub screen: ContainerScreen,
+    /// The layout and slot rules; Some only for a mod's container.
+    pub mod_menu: Option<crate::ui::mod_screen::ModMenu>,
     /// Menu slots in container indices; `inv_slots()` are backed by the
     /// player inventory.
     pub slots: Vec<pomme_item::ItemStack>,
@@ -191,10 +253,16 @@ pub struct OpenContainer {
 }
 
 impl OpenContainer {
+    fn mod_kind(&self) -> Option<ContainerKind<'_>> {
+        self.mod_menu
+            .as_ref()
+            .map(crate::ui::mod_screen::ModMenu::kind)
+    }
+
     /// The container slots backed by the player inventory; container slot `i`
     /// in them maps to player inventory slot `i - start + 9`.
     fn inv_slots(&self) -> std::ops::Range<usize> {
-        let kind = self.screen.click_kind();
+        let kind = self.mod_kind().unwrap_or_else(|| self.screen.click_kind());
         kind.inv_start()..kind.inv_end()
     }
 
@@ -222,6 +290,7 @@ pub struct GameState {
     /// Set by [`Self::update_light`] when chunk-load light marked columns
     /// dirty; consumed by the visibility refresh as its new-loads signal.
     pub pending_load_rescan: bool,
+    pub(crate) mod_block_cache: crate::app::mod_block_cache::BlockCacheQueue,
     pub entity_store: EntityStore,
     /// Last server position for every spawned entity, including entity kinds
     /// Pomme does not otherwise render. Used by packet-driven entity-bound
@@ -289,6 +358,13 @@ pub struct GameState {
     pub cursor_item: pomme_item::ItemStack,
     /// The server-opened container screen (crafting table), if any.
     pub open_container: Option<OpenContainer>,
+    /// The menu names mods bound the server's menu ids to, for this
+    /// connection.
+    pub mod_menus: HashMap<u32, String>,
+    /// The plain screen a mod opened, if any.
+    pub mod_screen: Option<ModScreen>,
+    /// The screen the mods were last told is open.
+    pub reported_screen: Option<String>,
     /// Which container menu was open last frame (0 = survival inventory), to
     /// detect the close transition and send a container-close packet.
     pub container_was_open: Option<i32>,
@@ -319,6 +395,8 @@ pub struct GameState {
     pub chat: ChatState,
     pub server_dialog: Option<crate::ui::server_dialog::ServerDialogState>,
     pub pack_prompt: Option<crate::ui::pack_prompt::PackPrompt>,
+    /// A mod asking for a capability, shown once no pack prompt is up.
+    pub mod_consent: Option<crate::ui::mod_consent::ModConsentPrompt>,
     pub sign_editor: Option<crate::ui::sign_edit::SignEditState>,
     pub server_links: Vec<crate::ui::server_dialog::ServerLink>,
     pub dialog_registry: Arc<crate::ui::server_dialog::DialogRegistry>,
@@ -527,6 +605,22 @@ impl GameState {
         self.entity_store.living.get(&self.camera_entity?)
     }
 
+    /// Where the client is in the world for gameplay: the camera entity's
+    /// interpolated eye (vanilla `mainCamera().entity()`), else the local
+    /// player's, exactly like `Camera.setup`'s pivot before its view-only
+    /// offsets. Gameplay reads this so a view a mod moves stays render-only.
+    pub fn gameplay_anchor(&self, partial_tick: f32) -> glam::DVec3 {
+        if let Some(entity) = self.spectated() {
+            return *entity.eye_position(partial_tick);
+        }
+        let eye = riding_cart_eye(self, partial_tick).unwrap_or_else(|| {
+            self.player
+                .prev_eye_pos()
+                .lerp(self.player.eye_pos(), f64::from(partial_tick))
+        });
+        *eye
+    }
+
     /// Vanilla `Minecraft.setCameraEntity`; `None` is the local player.
     pub fn set_camera(&mut self, id: Option<i32>) {
         self.camera_entity = id;
@@ -570,12 +664,12 @@ impl GameState {
     }
 
     /// Vanilla `EnvironmentAttributeProbe.tick`'s biome sampling around the
-    /// camera, in quart cells.
-    fn sample_biomes(&mut self, camera: glam::DVec3) {
+    /// player, in quart cells.
+    fn sample_biomes(&mut self, anchor: glam::DVec3) {
         let plains = self.environment.plains;
         let chunks = &self.chunk_store;
         self.biome_weights =
-            crate::world::environment::BiomeWeights::sample(camera * 0.25, |x, y, z| {
+            crate::world::environment::BiomeWeights::sample(anchor * 0.25, |x, y, z| {
                 chunks.noise_biome(x, y, z).unwrap_or(plains)
             });
     }
@@ -620,6 +714,7 @@ impl GameState {
                 block_registry.block_state_table(),
             ),
             pending_load_rescan: false,
+            mod_block_cache: Default::default(),
             chunk_store,
             entity_store: EntityStore::new(),
             entity_positions: HashMap::new(),
@@ -684,6 +779,9 @@ impl GameState {
             inventory_state_id: 0,
             cursor_item: pomme_item::ItemStack::Empty,
             open_container: None,
+            mod_menus: HashMap::new(),
+            mod_screen: None,
+            reported_screen: None,
             container_was_open: None,
             inv_drag: None,
             inv_last_click: None,
@@ -703,6 +801,7 @@ impl GameState {
             },
             server_dialog: None,
             pack_prompt: None,
+            mod_consent: None,
             sign_editor: None,
             server_links: Vec::new(),
             dialog_registry: Arc::default(),
@@ -1182,6 +1281,7 @@ impl GameState {
     pub fn dialog_open(&self) -> bool {
         self.server_dialog.is_some()
             || self.pack_prompt.is_some()
+            || self.mod_consent.is_some()
             || self.chat.has_pending_modal_prompt()
     }
 
@@ -1260,6 +1360,32 @@ impl GameState {
             || self.creative_inventory_open
             || self.open_container.is_some()
             || self.sign_editor.is_some()
+            || self.mod_screen.is_some()
+    }
+
+    /// What a mod's plain screen would open over.
+    pub(crate) fn screen_beneath(&self) -> Beneath<'_> {
+        if let Some(screen) = &self.mod_screen {
+            Beneath::ModScreen(&screen.mod_id)
+        } else if self.dialog_open()
+            || self.dead
+            || self.full_screen_open()
+            || self.chat.is_open()
+            || self.sign_editor.is_some()
+            || self.inventory_open
+            || self.creative_inventory_open
+            || self.game_mode_switcher.is_some()
+        {
+            Beneath::Other
+        } else if self.open_container.is_some() {
+            Beneath::Container
+        } else if !self.paused {
+            Beneath::Nothing
+        } else if matches!(self.pause_screen, PauseScreen::Hidden) {
+            Beneath::Other
+        } else {
+            Beneath::Pause
+        }
     }
 
     /// The sign block at `pos`, if that's what is there.
@@ -2535,6 +2661,25 @@ pub(crate) fn build_server_screens(
         return;
     }
 
+    if let Some(prompt) = game.mod_consent.as_mut() {
+        elements.push(MenuElement::BlurBackground);
+        let cursor = core.input.cursor_pos();
+        if prompt.build(
+            elements,
+            sw,
+            sh,
+            gs,
+            cursor,
+            core.input.left_just_pressed(),
+            &|spans| gfx.renderer.menu_spans_width(spans, common::FONT_SIZE),
+        ) {
+            core.audio.play_ui_click();
+        }
+        core.input.clear_just_pressed_actions();
+        core.apply_cursor_grab(&gfx.window, Some(game));
+        return;
+    }
+
     let modal_open = game.chat.has_pending_modal_prompt();
     if let Some(dialog) = game.server_dialog.as_mut() {
         // The dialog types while it is the top screen; a confirm screen over
@@ -2619,6 +2764,15 @@ pub(crate) fn server_dialog_key(
 
     if let Some(prompt) = game.pack_prompt.as_mut() {
         // `ConfirmScreen.keyPressed` answers Escape with `accept(false)`.
+        if core.input.key_bindings.matches_key(Action::Close, code) {
+            prompt.answer = Some(false);
+            core.input.clear_action(input::Action::OpenMenu);
+        } else {
+            core.input.on_menu_key_event(event);
+        }
+        return;
+    }
+    if let Some(prompt) = game.mod_consent.as_mut() {
         if core.input.key_bindings.matches_key(Action::Close, code) {
             prompt.answer = Some(false);
             core.input.clear_action(input::Action::OpenMenu);
@@ -2958,15 +3112,23 @@ pub(crate) fn send_container_clicks(
         None => (0, game.inventory_state_id),
     };
 
+    let mod_rules = game
+        .open_container
+        .as_ref()
+        .and_then(|container| container.mod_menu.as_ref())
+        .map(|menu| menu.rules.clone());
     let mut drag_kind = QuickCraftKind::Left;
     let mut drag_slots: Vec<u16> = Vec::new();
     for op in &ops {
         crafter_slot_clicked(game, connection, audio, op);
         // After the toggle, so a re-enabled crafter slot takes the click.
-        let kind = game
-            .open_container
-            .as_ref()
-            .map_or(ContainerKind::Player, |c| c.click_kind(&game.recipe_book));
+        let kind = match &mod_rules {
+            Some(rules) => ContainerKind::Mod(rules),
+            None => game
+                .open_container
+                .as_ref()
+                .map_or(ContainerKind::Player, |c| c.click_kind(&game.recipe_book)),
+        };
         let drops = menu_click::drops_item(game.menu_slots(), &game.cursor_item, op);
         let before = game.menu_slots().to_vec();
         let carried = match op {
@@ -3248,6 +3410,52 @@ pub(crate) fn clamp_rider_yaw(yaw: f32, body: f32) -> f32 {
     yaw + delta.clamp(-105.0, 105.0) - delta
 }
 
+/// The local player's rotation after one frame's look: vanilla `Entity.turn`
+/// on the current rotation, then, riding a boat, `onPassengerTurned`. Both add
+/// their delta to the previous rotation too, so the model keeps interpolating
+/// from where it was.
+pub(crate) fn turned_player_look(
+    look: LookDirection,
+    prev: LookDirection,
+    delta: LookDelta,
+    boat_body_y_rot_deg: Option<f32>,
+) -> (LookDirection, LookDirection) {
+    let turned = apply_look_delta(look, delta);
+    let prev = LookDirection::new(
+        prev.y_rot_deg() + delta.y_rot_deg(),
+        prev.x_rot_deg() + delta.x_rot_deg(),
+    );
+    let Some(body) = boat_body_y_rot_deg else {
+        return (turned, prev);
+    };
+    let yaw = clamp_rider_yaw(turned.y_rot_deg(), body);
+    let rider_turn = yaw - turned.y_rot_deg();
+    (
+        LookDirection::new(yaw, turned.x_rot_deg()),
+        LookDirection::new(prev.y_rot_deg() + rider_turn, prev.x_rot_deg()),
+    )
+}
+
+/// Applies one frame's look to the local player, exactly as `Entity.turn`
+/// turns it and, riding a boat, its `onPassengerTurned` clamps it. The only
+/// place a frame's look reaches the player: a host filter takes or replaces
+/// the frame's look with `InputFrame::set_look` before this call, and the
+/// view then reads the player's resulting look from its own `RenderView`.
+fn apply_frame_look(game: &mut GameState, frame: &mut InputFrame) {
+    let boat_body_y_rot_deg = game
+        .riding_vehicle()
+        .filter(|v| crate::entity::is_boat(v.entity_type))
+        .map(|boat| boat.body_y_rot_deg);
+    let (look, prev) = turned_player_look(
+        game.player.look_dir,
+        game.player.prev_look_dir,
+        frame.take_look(),
+        boat_body_y_rot_deg,
+    );
+    game.player.look_dir = look;
+    game.player.prev_look_dir = prev;
+}
+
 /// Vanilla `Minecraft.hitResult`.
 // TODO: pick from a spectated entity; the target is cast from the player's
 // own body, so nothing counts as targeted while spectating one.
@@ -3425,6 +3633,7 @@ fn run_ticks(
     connection: &ConnectionHandle,
     game: &mut GameState,
     ticks: u32,
+    frame: &mut InputFrame,
 ) {
     // Vanilla `Minecraft.runTick` ticks textures once per frame that runs any
     // ticks, before them, unless the game is frozen.
@@ -3437,6 +3646,7 @@ fn run_ticks(
         gfx.renderer.tick_texture_animations();
     }
     for _ in 0..ticks {
+        core.mods.notify(Lifecycle::TickStart);
         game.tick_count = game.tick_count.wrapping_add(1);
         // `Minecraft.tick`: first, unless a singleplayer game is paused.
         if !(game.singleplayer && game.paused) {
@@ -3448,7 +3658,8 @@ fn run_ticks(
         // Vanilla `Minecraft.tick` order: `gameMode.tick` drives the connection
         // tick (and so the level load tracker) before the level's entities,
         // i.e. before the local player moves or sends anything.
-        AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+        let anchor = game.gameplay_anchor(1.0);
+        AppCore::tick_level_load(anchor, connection, game);
         // Vanilla Gui.tick falls back from dead health alone when no screen is
         // open, so death UI/auto-respawn must not depend on PlayerCombatKill.
         let has_screen = game.full_screen_open()
@@ -3465,8 +3676,7 @@ fn run_ticks(
             }
         }
         let local_player_was_removed = game.dead && game.player.death_animation_finished();
-        core.tick_physics(&mut gfx.renderer, connection, game);
-        let running = game.tick_rate.runs_normally();
+        core.tick_physics(&mut gfx.renderer, connection, game, frame);
         // `LocalPlayer.tick` returns before `super.tick()` until the client has
         // loaded, so the player's own baseTick state waits with it.
         if game.client_loaded && !local_player_was_removed {
@@ -3490,9 +3700,11 @@ fn run_ticks(
         }
         core.remove_entities(&mut gfx.renderer, game, &discarded);
         game.position_non_living_riders();
-        let camera_pos = gfx.renderer.camera_render_position();
-        // The particles entities add during `tickEntities`.
-        for particle in game.non_living_store.take_particles() {
+        // `ClientLevel.doAddParticle` and the explosion tracker measure from
+        // the player, not from a view a mod may move.
+        let camera_pos = game.gameplay_anchor(1.0);
+        // `PrimedTnt.tick`'s `SMOKE`, added during `tickEntities`.
+        for pos in game.non_living_store.take_smoke() {
             game.particle_store.add_server_particle(
                 particle.kind,
                 false,
@@ -3565,6 +3777,13 @@ fn run_ticks(
             play_trial_spawner_ambience(&core.audio, game);
             crate::app::core::tick_moving_pistons(game);
         }
+        game.particle_store
+            .tick(&game.chunk_store, game.block_registry.block_state_table());
+        game.block_entity_anim.tick();
+        game.chunk_store.block_entities.tick_client();
+        let spawner_anchor = game.gameplay_anchor(1.0);
+        tick_spawners(game, spawner_anchor);
+        crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
         core.audio.tick_in_game();
         crate::app::core::tick_elytra_winds(&core.audio, game);
@@ -3617,6 +3836,10 @@ fn run_ticks(
         {
             state.tick(&c.slots);
         }
+        core.mods.notify(Lifecycle::TickEnd);
+        core.tick_companion_check();
+        mod_host::send_payloads(&mut core.mods, &connection.packet_tx);
+        mod_host::apply_playback(&core.audio, &mut core.mods);
         AppCore::send_client_tick_end(connection);
     }
     gfx.renderer.tick_lightmap(lightmap_info(
@@ -3624,6 +3847,19 @@ fn run_ticks(
         core.menu.brightness,
         sky_partial_tick(core, game),
     ));
+}
+
+/// Runs what mods asked the local player to do, as the player's own input.
+fn apply_player_actions(core: &mut AppCore, connection: &ConnectionHandle, game: &mut GameState) {
+    for action in core.mods.take_player_actions() {
+        match action {
+            PlayerAction::SelectSlot(slot) => core.input.set_selected_slot(slot),
+            PlayerAction::Say(text) => core.send_chat_message(game, connection, text),
+            PlayerAction::Command(command) => {
+                core.send_chat_message(game, connection, format!("/{command}"));
+            }
+        }
+    }
 }
 
 pub fn update_game(
@@ -3639,6 +3875,15 @@ pub fn update_game(
     // duration.
     let frame_start = std::time::Instant::now();
     let prev_phases = game.last_update_phases;
+    game.sync_dynamic_blocks();
+    mod_host::sync_keys(&mut core.input, &mut core.mods);
+    mod_chat::show_feedback(&mut core.mods, &mut game.chat);
+    apply_player_actions(core, connection, game);
+    mod_chat::sync_commands(&core.mods, &mut game.chat);
+    let screen_requests = core.mods.take_screen_requests();
+    if mod_screens::apply_requests(game, screen_requests) {
+        core.apply_cursor_grab(&gfx.window, Some(game));
+    }
 
     // Position the audio listener at the player's head and push current
     // volumes before draining sound packets this frame.
@@ -3700,13 +3945,16 @@ pub fn update_game(
     // The ticks the loading screen handed over finish before any packet is
     // handled, as vanilla's join tick does.
     let carried = std::mem::take(&mut core.carried_ticks);
-    run_ticks(core, gfx, connection, game, carried);
+    let mut frame = InputFrame::default();
+    run_ticks(core, gfx, connection, game, carried, &mut frame);
 
     // Added before the drain, which takes every packet when a tick is owed.
     core.tick_accumulator += dt / game.tick_rate.client_tick_seconds();
     let disconnect_reason =
         core.drain_network_events(connection, None, &mut gfx.renderer, &gfx.window, game);
     crate::ui::menu::sync_resource_packs(core);
+    mod_host::update_mods(core);
+    mod_host::sync_mod_list(core);
     if let Some(reason) = disconnect_reason {
         return GameUpdateResult::Disconnected { reason };
     }
@@ -3718,30 +3966,40 @@ pub fn update_game(
 
     game.drain_and_upload_meshes(&mut gfx.renderer);
 
+    // Sky time ticks unconditionally so it keeps flowing in menus.
+    core.time_tick_accumulator = (core.time_tick_accumulator + dt).min(1.0);
+    while core.time_tick_accumulator >= TICK_RATE {
+        // `ClientLevel.tick` moves the border before the time.
+        game.world_border.tick();
+        game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
+        game.clocks.tick(game.sky_state.game_time);
+        game.sync_day_time();
+        let anchor = game.gameplay_anchor(1.0);
+        game.sample_biomes(anchor);
+        game.environment_probe.tick(game.resolve_environment());
+        core.time_tick_accumulator -= TICK_RATE;
+    }
+
     if game.input_live() && game.chunk_load_bench.is_none() {
-        gfx.renderer.update_camera(
+        // Vanilla `MouseHandler.handleAccumulatedMovement` turns the player
+        // once per frame, outside the ticks; the same look then feeds the
+        // view.
+        frame.set_look(look_delta(
             &mut core.input,
             dt,
             core.menu.sensitivity,
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
-        );
-        // `Entity.turn` tells the vehicle (`onPassengerTurned`): a boat holds
-        // its rider's yaw within reach of its own.
-        if let Some(boat) = game
-            .riding_vehicle()
-            .filter(|v| crate::entity::is_boat(v.entity_type))
-        {
-            let look = gfx.renderer.camera_look_dir();
-            let yaw = clamp_rider_yaw(look.y_rot_deg(), boat.body_y_rot_deg);
-            gfx.renderer
-                .set_camera_look_dir(LookDirection::new(yaw, look.x_rot_deg()));
-        }
+        ));
+        // Look is spent once per frame and before any tick, here: the one
+        // boundary a host filter takes or replaces the frame's look at.
+        frame.filter(&mut core.mods);
+        apply_frame_look(game, &mut frame);
     }
 
-    // Menus never pause the simulation; tick_physics substitutes neutral input.
+    // Menus never pause the simulation; the tick reads neutral input itself.
     let ticks = ticks_to_run(&mut core.tick_accumulator);
-    run_ticks(core, gfx, connection, game, ticks);
+    run_ticks(core, gfx, connection, game, ticks, &mut frame);
 
     // Once per frame after the frame's ticks, where vanilla `Minecraft.runTick`
     // calls `level.update()`.
@@ -3818,7 +4076,7 @@ pub fn update_game(
         &|s| gfx.renderer.menu_text_width(s, text_fs),
         game.command_tree.as_deref(),
     ) {
-        core.send_chat_message(connection, msg);
+        core.send_chat_message(game, connection, msg);
     }
     // Enter closes chat even when there was nothing to send.
     if chat_was_open && !game.chat.is_open() {
@@ -3874,41 +4132,35 @@ pub fn update_game(
         0.0
     };
     // Vanilla `Camera.setup` follows the camera entity: a spectated mob's
-    // eye and view rotation, else the local player's.
+    // eye and view rotation, else the local player's. The sleeping lift stays
+    // view-only, so the gameplay anchor skips it.
     let spectated = game.spectated();
-    let camera_entity_partial = game.camera_entity.map_or(partial_tick, |id| {
-        game.tick_rate
-            .partial_tick(partial_tick, !frozen_entities.contains(&id))
+    let mut camera_pivot = Position::from(game.gameplay_anchor(partial_tick));
+    if spectated.is_none() {
+        camera_pivot += glam::dvec3(0.0, first_person_lift, 0.0);
+    }
+    let mut view = gfx.renderer.camera_view();
+    view.position = camera_pivot;
+    view.look_dir = game.player.look_dir;
+    view.yaw_ease = game.rider_yaw_turn * (1.0 - partial_tick);
+    view.entity_look_dir = spectated.map(|e| e.view_look(partial_tick));
+    view.sleeping_look_dir = is_sleeping.then(|| {
+        LookDirection::new(
+            sleeping_direction
+                .map(BedDirection::camera_yaw_deg)
+                .unwrap_or(0.0),
+            0.0,
+        )
     });
-    let camera_pivot = match spectated {
-        Some(e) => e.eye_position(camera_entity_partial),
-        None => {
-            riding_cart_eye(game, partial_tick).unwrap_or_else(|| {
-                game.player
-                    .prev_eye_pos()
-                    .lerp(game.player.eye_pos(), partial_tick as f64)
-            }) + glam::dvec3(0.0, first_person_lift, 0.0)
-        }
-    };
-    gfx.renderer.sync_camera_pos(camera_pivot);
-    gfx.renderer
-        .set_camera_yaw_ease(game.rider_yaw_turn * (1.0 - partial_tick));
-    gfx.renderer
-        .set_entity_camera_look(spectated.map(|e| e.view_look(camera_entity_partial)));
-    gfx.renderer.set_sleeping_camera_look(is_sleeping.then(|| {
-        sleeping_direction
-            .map(BedDirection::camera_yaw_deg)
-            .unwrap_or(0.0)
-    }));
     // Per-frame FOV interpolation; set before the frustum/view-projection
     // reads.
-    gfx.renderer.set_render_partial_tick(partial_tick);
-    gfx.renderer.set_death_time(if game.dead {
+    view.partial_tick = partial_tick;
+    view.death_time = if game.dead {
         game.player.death_time as f32 + partial_tick
     } else {
         0.0
-    });
-    gfx.renderer.set_hurt(
+    };
+    view.hurt = (
         game.player.hurt_time,
         game.player.hurt_dir,
         core.menu.damage_tilt_strength,
@@ -3921,11 +4173,17 @@ pub fn update_game(
         .prev_walk_dist
         .lerp(game.player.walk_dist, partial_tick);
     let bob_amount = game.player.prev_bob.lerp(game.player.bob, partial_tick);
-    gfx.renderer.set_view_bob(
+    view.bob = (
         bob_walk,
         bob_amount,
         core.menu.view_bobbing && !game.deterministic,
     );
+    if core.mods.wants(Hook::BuildView) {
+        let mut modded = view.to_mod();
+        core.mods.build_view(&mut modded);
+        view.apply_mod(modded);
+    }
+    gfx.renderer.apply_view(&view);
     gfx.renderer.set_post_effect(game.drawn_spectator_effect());
     gfx.renderer.update_third_person_distance(
         game.block_registry.render_view(),
@@ -3952,6 +4210,16 @@ pub fn update_game(
     let gs = core.menu.gui_scale(sw, sh);
 
     let mut elements: Vec<MenuElement> = Vec::new();
+
+    if core.mods.wants(Hook::LocalPlayer) {
+        let view = mod_hud::player_view(
+            &game.player,
+            game.hardcore,
+            core.input.selected_slot(),
+            &game.player.effects,
+        );
+        core.mods.sync_player(Some(&view));
+    }
 
     // A player head resolves its profile when its item draws: on the HUD's
     // hotbar and offhand, and in the open screen's slots and cursor.
@@ -4230,7 +4498,7 @@ pub fn update_game(
                 &|t, s| gfx.renderer.menu_text_width(t, s),
             );
         }
-        hud::build_hud(
+        let layout = hud::build_hud(
             &mut elements,
             sw,
             sh,
@@ -4267,18 +4535,63 @@ pub fn update_game(
             &attack,
             &|t, s| gfx.renderer.menu_text_width(t, s),
         );
-        if core.input.touch().seen() && game.world_has_pointer() {
-            let layout = input::touch::TouchLayout {
-                width: sw,
-                height: sh,
+        if core.mods.wants(Hook::Hud) {
+            let frame = mod_hud::hud_frame(&layout, sw, sh, gs, game.tick_count, false);
+            let (mods, sprites, resources) = core.mod_draw();
+            let (attached, hidden) = mod_hud::draw_mods(
+                mods,
+                sprites,
+                resources,
+                &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+                &frame,
                 gs,
-            };
+            );
+            let new_sprites = sprites.take_pending();
+            if !new_sprites.is_empty() {
+                gfx.renderer.add_mod_sprites(resources, new_sprites);
+            }
+            mod_hud::splice_hud(&mut elements, &layout, attached, &hidden);
+        }
+        if core.input.touch().seen() && game.world_has_pointer() {
+            let layout = core.input.touch_layout(sw, sh, gs);
+            let labels: Vec<_> = core
+                .input
+                .touch_mod_actions()
+                .into_iter()
+                .map(|def| def.display.fallback.to_string())
+                .collect();
             crate::ui::touch_controls::build_touch_controls(
                 &mut elements,
                 &layout,
                 core.input.touch(),
+                &labels,
             );
         }
+    }
+
+    if !benchmark_running && game.hide_gui && core.mods.wants(Hook::Hud) {
+        let frame = mod_hud::hud_frame(
+            &hud::HudLayout::default(),
+            sw,
+            sh,
+            gs,
+            game.tick_count,
+            true,
+        );
+        let (mods, sprites, resources) = core.mod_draw();
+        let (attached, _) = mod_hud::draw_mods(
+            mods,
+            sprites,
+            resources,
+            &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+            &frame,
+            gs,
+        );
+        let new_sprites = sprites.take_pending();
+        if !new_sprites.is_empty() {
+            gfx.renderer.add_mod_sprites(resources, new_sprites);
+        }
+        elements.extend(mod_hud::flatten_hud(attached));
     }
 
     // Vanilla Hud.extractSleepOverlay sits outside the isHidden gate: above
@@ -4677,6 +4990,22 @@ pub fn update_game(
     } else if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) && !dialog_open {
         let cursor = core.input.cursor_pos();
         let clicked = core.input.left_just_pressed();
+        let widgets = if matches!(game.pause_screen, PauseScreen::Main) {
+            let spec = mod_screens::WidgetSpec {
+                screen: mod_screens::PAUSE_SCREEN,
+                screen_size: (sw, sh),
+                origin: (0.0, 0.0),
+                size: (sw, sh),
+                scale: gs,
+                cursor,
+                pressed: clicked,
+                ticks: game.tick_count,
+                container: None,
+            };
+            mod_screens::widgets(core, &mut gfx.renderer, &spec)
+        } else {
+            mod_screens::ModWidgets::default()
+        };
         // Vanilla `PauseScreen.extractBackground`: blurred while the menu
         // shows; F3+Esc's hidden pause draws nothing.
         elements.push(MenuElement::BlurBackground);
@@ -4685,12 +5014,29 @@ pub fn update_game(
             sw,
             sh,
             cursor,
-            clicked,
+            clicked && !widgets.consumed,
             gs,
             game.pause_screen,
             game.server_render_distance,
             game.singleplayer,
         );
+        elements.extend(widgets.elements);
+        core.input.clear_just_pressed_actions();
+    } else if let Some(screen) = game.mod_screen.as_ref().filter(|_| !dialog_open) {
+        let spec = mod_screens::WidgetSpec {
+            screen: &screen.screen,
+            screen_size: (sw, sh),
+            origin: (0.0, 0.0),
+            size: (sw, sh),
+            scale: gs,
+            cursor: core.input.cursor_pos(),
+            pressed: core.input.left_just_pressed(),
+            ticks: game.tick_count,
+            container: None,
+        };
+        elements.push(MenuElement::BlurBackground);
+        common::push_menu_background(&mut elements, sw, sh);
+        elements.extend(mod_screens::widgets(core, &mut gfx.renderer, &spec).elements);
         core.input.clear_just_pressed_actions();
     }
 
@@ -4754,6 +5100,57 @@ pub fn update_game(
                 &|t, s| gfx.renderer.menu_text_width(t, s),
             )
         });
+        let mod_layout = game
+            .open_container
+            .as_ref()
+            .and_then(|container| container.mod_menu.as_ref())
+            .map(|menu| (menu.name.clone(), menu.layout.clone()));
+        let mut mod_screen_frame = mod_layout.map(|(name, layout)| {
+            let panel = crate::ui::mod_screen::panel(sw, sh, gs, &layout);
+            let spec = mod_screens::WidgetSpec {
+                screen: &name,
+                screen_size: (sw, sh),
+                origin: (panel.ox, panel.oy),
+                size: (panel.w, panel.h),
+                scale: panel.scale,
+                cursor,
+                pressed: raw_left,
+                ticks: game.tick_count,
+                container: None,
+            };
+            let widgets = mod_screens::widgets(core, &mut gfx.renderer, &spec);
+            let background = mod_screens::background(core, &mut gfx.renderer, &layout);
+            (panel, background, widgets)
+        });
+        let main_x_offset = recipe_frame.map_or(0.0, |frame| frame.main_x_offset);
+        let hide_main_for_book = recipe_frame.is_some_and(|frame| frame.visible && frame.narrow);
+        let vanilla_widgets = game
+            .open_container
+            .as_ref()
+            .filter(|_| !hide_main_for_book)
+            .and_then(|container| {
+                let menu = container.screen.menu_name()?;
+                let geometry = geometry(container.screen.click_kind())?;
+                let [width, height] = geometry.size.map(|side| side as f32);
+                let panel = panel_at(sw, sh, gs, width, height, main_x_offset);
+                let spec = mod_screens::WidgetSpec {
+                    screen: mod_screens::CONTAINER_SCREEN,
+                    screen_size: (sw, sh),
+                    origin: (panel.ox, panel.oy),
+                    size: (panel.w, panel.h),
+                    scale: panel.scale,
+                    cursor,
+                    pressed: raw_left,
+                    ticks: game.tick_count,
+                    container: Some(mod_screens::container_layout(
+                        menu,
+                        &container.title,
+                        &geometry,
+                        &|text, size| gfx.renderer.menu_text_width(text, size),
+                    )),
+                };
+                Some(mod_screens::widgets(core, &mut gfx.renderer, &spec))
+            });
         let book_blocks_pointer = recipe_context
             .as_ref()
             .zip(recipe_frame.as_ref())
@@ -4768,7 +5165,13 @@ pub fn update_game(
                         gs,
                         cursor,
                     )
-            });
+            })
+            || mod_screen_frame
+                .as_ref()
+                .is_some_and(|(_, _, widgets)| widgets.consumed)
+            || vanilla_widgets
+                .as_ref()
+                .is_some_and(|widgets| widgets.consumed);
         // Key shortcuts stay quiet while a text field (anvil rename or recipe
         // search) types.
         let keys_live = !game.wants_text_input();
@@ -4810,12 +5213,10 @@ pub fn update_game(
         {
             connection.packet_tx.send(GamePacket::RenameItem { name });
         }
-        let main_x_offset = recipe_frame.map_or(0.0, |frame| frame.main_x_offset);
         let (mut effects, effect_tooltip) = game.screen_effects(sw, sh, gs, cursor, &|spans, s| {
             gfx.renderer.menu_spans_width(spans, s)
         });
         let recipe_book_visible = recipe_frame.is_some_and(|frame| frame.visible);
-        let hide_main_for_book = recipe_frame.is_some_and(|frame| frame.visible && frame.narrow);
         let mut deferred_recipe_cursor = pomme_item::ItemStack::Empty;
         let (clicked_outside, ops, hovered, pointer) = if hide_main_for_book {
             // `AbstractRecipeBookScreen`: a narrow screen with the book open
@@ -5114,38 +5515,30 @@ pub fn update_game(
                     }
                     frame.container
                 }
-                ContainerScreen::Lectern => {
-                    use winit::keyboard::KeyCode as Key;
-                    let modal_open = game.chat.has_pending_modal_prompt();
-                    let mut frame = crate::ui::lectern::build_lectern(
+                ContainerScreen::Mod => {
+                    let (menu, (panel, background, widgets)) = container
+                        .mod_menu
+                        .as_ref()
+                        .zip(mod_screen_frame.take())
+                        .expect("a mod container has its layout");
+                    let view = crate::ui::mod_screen::ModContainerView {
+                        screen: (sw, sh),
+                        cursor: core.input.cursor_pos(),
+                        menu,
+                        background,
+                        title: &container.title,
+                        slots: &container.slots,
+                        cursor_item: &game.cursor_item,
+                    };
+                    crate::ui::mod_screen::build_mod_container(
                         &mut elements,
-                        sw,
-                        sh,
-                        gs,
-                        core.input.cursor_pos(),
-                        &crate::ui::lectern::LecternInput {
-                            left_pressed: input.left_pressed && !modal_open,
-                            right_pressed: input.right_pressed && !modal_open,
-                            left_arrow: core.input.key_just_pressed(Key::ArrowLeft) && !modal_open,
-                            right_arrow: core.input.key_just_pressed(Key::ArrowRight)
-                                && !modal_open,
-                        },
-                        &container.slots[0],
-                        container.data[0],
-                        crate::player::may_build(game.player.game_mode),
-                        user_properties::text_filtering_enabled(),
-                        &|spans, s| gfx.renderer.menu_spans_width(spans, s),
-                    );
-                    if frame.click_sound {
-                        core.audio.play_ui_sound("ui.button.click", 1.0, 1.0);
-                    }
-                    // `BookViewScreen.handleClickEvent`: a command closes the
-                    // container before it runs.
-                    if let Some(ClickEvent::RunCommand(_)) = &frame.click_event {
-                        frame.container.clicked_outside = true;
-                    }
-                    book_click = frame.click_event;
-                    frame.container
+                        &panel,
+                        &view,
+                        &input,
+                        widgets.elements,
+                        &mut game.inv_drag,
+                        &mut game.inv_last_click,
+                    )
                 }
                 ContainerScreen::Enchantment => {
                     let result = crate::ui::enchantment::build_enchantment(
@@ -5207,6 +5600,10 @@ pub fn update_game(
             player_preview = Some(result.player_preview);
             (result.clicked_outside, result.ops, result.hovered, false)
         };
+
+        if let Some(widgets) = vanilla_widgets {
+            crate::ui::container::extend_under_cursor_stack(&mut elements, widgets.elements);
+        }
 
         if let Some((spec, _)) = recipe_context.as_ref()
             && ops
@@ -6318,9 +6715,19 @@ pub fn update_game(
             camera_len,
         )
     };
-    for owner in head_owners {
-        core.request_head(owner);
-    }
+    let (mod_model_renders, camera_mod_models) = if benchmark_running {
+        (Vec::new(), 0)
+    } else {
+        crate::app::mod_block_models::renders(
+            &game.chunk_store,
+            game.block_registry.block_state_table(),
+            eye,
+            (game.sky_state.game_time as f64 + f64::from(partial_tick))
+                * f64::from(crate::app::TICK_RATE),
+            block_entity_shown,
+            |p| block_lighter::light_coords(&world_light, [p.x, p.y, p.z]),
+        )
+    };
     if !benchmark_running {
         for (pos, be) in game.chunk_store.block_entities.near(eye, 256.0) {
             let Some(view_distance) = super::end_portal::view_distance(be.kind) else {
@@ -6542,6 +6949,22 @@ pub fn update_game(
             .set_terrain_format(game.mesh_dispatcher.format());
         game.rebuild_meshes();
     }
+    if core.mods.wants(Hook::ItemTooltip) {
+        let advanced = core.menu.advanced_item_tooltips;
+        let (mods, sprites, resources) = core.mod_draw();
+        mod_hud::add_item_tooltips(
+            &mut elements,
+            advanced,
+            &|text| gfx.renderer.menu_text_width(text, common::FONT_SIZE),
+            mods,
+            sprites,
+            resources,
+        );
+        let new_sprites = sprites.take_pending();
+        if !new_sprites.is_empty() {
+            gfx.renderer.add_mod_sprites(resources, new_sprites);
+        }
+    }
     gfx.renderer.set_skin_parts(game.player.skin_parts);
     gfx.renderer.sync_map_atlas(&elements, &game.maps);
     if let Err(e) = gfx.renderer.render_world(
@@ -6577,6 +7000,8 @@ pub fn update_game(
         crate::renderer::BlockEntityList {
             items: &block_entity_renders,
             camera_len: camera_block_entities,
+            modded: &mod_model_renders,
+            modded_camera_len: camera_mod_models,
         },
         &particle_quads,
         &nameplate_renders,
@@ -6627,6 +7052,7 @@ pub fn update_game(
             .send(GamePacket::ContainerClose { container_id: prev });
     }
     game.container_was_open = open_menu;
+    mod_screens::report_screen_changes(&mut core.mods, game);
     if let Some((_, slot, _)) = stop_hovering {
         send_bundle_selection(&connection.packet_tx, slot, crate::ui::bundle::NO_SELECTION);
     }
@@ -6711,6 +7137,7 @@ pub fn update_game(
     }
     if game.options_from_game {
         crate::ui::menu::apply_resource_pack_options(core, &mut gfx.renderer, Some(game));
+        mod_host::apply_mod_requests(core);
         core.apply_font_options(&mut gfx.renderer);
         if !core.menu.is_options_screen() {
             game.options_from_game = false;
@@ -9049,11 +9476,12 @@ mod tests {
     use pomme_registry::builtin::{EntityKind, ItemKind};
 
     use super::{
-        MeshGate, detached_distance, has_red_overlay, jumpable_vehicle_cooldown, scroll_wheel,
-        section_bit, section_bits, tick_block_light_flicker, ticks_to_run, vehicle_chain,
+        MeshGate, clamp_rider_yaw, detached_distance, has_red_overlay, scroll_wheel, section_bit,
+        section_bits, tick_block_light_flicker, ticks_to_run, turned_player_look, vehicle_chain,
     };
-    use crate::entity::LivingEntity;
-    use crate::entity::components::{LookDirection, Position};
+    use crate::app::TICK_RATE;
+    use crate::app::input::LookDelta;
+    use crate::entity::components::LookDirection;
 
     /// The chain climbs from a rider to its root vehicle, and a loop stops
     /// after as many steps as there are riders.
@@ -9160,6 +9588,62 @@ mod tests {
                 hidden: 24
             }
         );
+    }
+
+    /// `AbstractBoat.clampRotation` holds a rider within 105° of the boat's
+    /// body, wrapping the delta so a crossing at ±180° takes the short way.
+    #[test]
+    fn rider_yaw_stays_within_105_degrees_of_the_boat_body() {
+        assert_eq!(clamp_rider_yaw(0.0, 0.0), 0.0);
+        assert!((clamp_rider_yaw(104.0, 0.0) - 104.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(106.0, 0.0) - 105.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(-106.0, 0.0) + 105.0).abs() < 1e-6);
+        // 350° from a body at 0° is -10°, so nothing is clamped.
+        assert!((clamp_rider_yaw(350.0, 0.0) - 350.0).abs() < 1e-6);
+        // 250° from a body at 0° is -110°, so it eases back to -105°.
+        assert!((clamp_rider_yaw(250.0, 0.0) - 255.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(20.0, 100.0) - 20.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(220.0, 100.0) - 205.0).abs() < 1e-6);
+    }
+
+    /// Vanilla `Entity.turn` adds its deltas to the previous rotation too, so
+    /// the model interpolates from where it was instead of snapping.
+    #[test]
+    fn turning_adds_the_look_to_the_previous_rotation() {
+        let look = LookDirection::new(10.0, 5.0);
+        let prev = LookDirection::new(5.0, 5.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(30.0, -2.0), None);
+        assert_eq!(now, LookDirection::new(40.0, 3.0));
+        assert_eq!(prev, LookDirection::new(35.0, 3.0));
+
+        // Pitch clamps on both, as `Entity.turn` clamps `xRotO` too.
+        let (now, prev) = turned_player_look(
+            LookDirection::new(0.0, 80.0),
+            LookDirection::new(0.0, 80.0),
+            LookDelta::new(0.0, 30.0),
+            None,
+        );
+        assert_eq!(now.x_rot_deg(), 90.0);
+        assert_eq!(prev.x_rot_deg(), 90.0);
+    }
+
+    /// A turn is what the boat clamps, and the rider's previous yaw takes the
+    /// same clamped delta (`AbstractBoat.onPassengerTurned`'s `yRotO +=
+    /// yDelta`).
+    #[test]
+    fn a_boat_clamps_the_turn_and_its_previous_look_too() {
+        let look = LookDirection::new(0.0, 10.0);
+        let prev = LookDirection::new(0.0, 10.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(100.0, 0.0), Some(0.0));
+        assert_eq!(now.y_rot_deg(), 100.0);
+        assert_eq!(prev.y_rot_deg(), 100.0);
+
+        let look = LookDirection::new(0.0, 10.0);
+        let prev = LookDirection::new(0.0, 10.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(150.0, 0.0), Some(0.0));
+        assert_eq!(now.y_rot_deg(), 105.0);
+        assert_eq!(prev.y_rot_deg(), 105.0);
+        assert_eq!(now.x_rot_deg(), 10.0);
     }
 
     #[test]

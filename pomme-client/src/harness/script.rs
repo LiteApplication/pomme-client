@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pomme_dirs::MOD_DATA_DIR;
 use serde::{Deserialize, Serialize};
 
 use super::exec::{self, Outcome};
@@ -54,6 +55,10 @@ struct ScriptFile {
     /// in.
     #[serde(default, rename = "save")]
     _save: Option<String>,
+    /// The `fixtures/mods` folders the script loads; `tools/ingame-test`
+    /// copies them in.
+    #[serde(default, rename = "mods")]
+    _mods: Option<Vec<String>>,
 }
 
 /// One `[[step]]` table: exactly one action, plus an optional timeout.
@@ -69,6 +74,7 @@ struct StepFile {
     modifiers: Option<protocol::Modifiers>,
     mouse_down: Option<Mouse>,
     mouse_up: Option<Mouse>,
+    touch: Option<protocol::Touch>,
     press: Option<protocol::Press>,
     key_down: Option<protocol::Key>,
     key_up: Option<protocol::Key>,
@@ -78,6 +84,9 @@ struct StepFile {
     deterministic: Option<bool>,
     hold_packets: Option<bool>,
     chunk_arenas: Option<protocol::ChunkArenas>,
+    mod_block: Option<protocol::ModBlock>,
+    mod_menu: Option<protocol::ModMenu>,
+    mod_item: Option<protocol::ModItem>,
     hover: Option<protocol::Hover>,
     cursor: Option<[f32; 2]>,
     cursor_to_button: Option<String>,
@@ -116,6 +125,7 @@ enum Expect {
     Player(PlayerExpect),
     Hud(HudExpect),
     Sound(SoundExpect),
+    SoundAbsent(SoundAbsentExpect),
     Block(BlockExpect),
     Biome(BiomeExpect),
     Terrain(TerrainExpect),
@@ -127,7 +137,9 @@ enum Expect {
     List(ListExpect),
     Advancement(AdvancementExpect),
     Chat(ChatExpect),
+    ChatAbsent(ChatAbsentExpect),
     Recipes(RecipesExpect),
+    ModFile(ModFileExpect),
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -195,6 +207,13 @@ struct PlayerExpect {
 #[serde(deny_unknown_fields)]
 struct SoundExpect {
     sound: String,
+}
+
+/// A sound event that is not among the ones played recently.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SoundAbsentExpect {
+    sound_absent: String,
 }
 
 /// The HUD text; each field is checked when given.
@@ -365,6 +384,28 @@ struct ChatExpect {
     chat: String,
 }
 
+/// A file in a mod's data folder, read as text, that holds `contains`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModFileExpect {
+    mod_file: ModFileFields,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModFileFields {
+    #[serde(rename = "mod")]
+    mod_id: String,
+    file: String,
+    contains: String,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAbsentExpect {
+    chat_absent: String,
+}
+
 /// The recipe book; each field is checked when given.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -406,7 +447,7 @@ impl Step {
             Step::Run(command) => exec::runs_anywhere(command),
             Step::Wait(_)
             | Step::Screenshot { .. }
-            | Step::Expect(Expect::Screen(_) | Expect::Button(_), _) => true,
+            | Step::Expect(Expect::Screen(_) | Expect::Button(_) | Expect::ModFile(_), _) => true,
             _ => false,
         }
     }
@@ -443,6 +484,9 @@ impl StepFile {
         if let Some(button) = self.mouse_up {
             steps.push(Step::Run(Command::MouseUp { button }));
         }
+        if let Some(touch) = self.touch {
+            steps.push(Step::Run(Command::Touch(touch)));
+        }
         if let Some(press) = self.press {
             steps.push(Step::Run(Command::Press(press)));
         }
@@ -466,6 +510,15 @@ impl StepFile {
         }
         if let Some(hold) = self.hold_packets {
             steps.push(Step::Run(Command::HoldPackets { hold }));
+        }
+        if let Some(block) = self.mod_block {
+            steps.push(Step::Run(Command::ModBlock(block)));
+        }
+        if let Some(menu) = self.mod_menu {
+            steps.push(Step::Run(Command::ModMenu(menu)));
+        }
+        if let Some(item) = self.mod_item {
+            steps.push(Step::Run(Command::ModItem(item)));
         }
         if let Some(arenas) = self.chunk_arenas {
             steps.push(Step::Run(Command::ChunkArenas(arenas)));
@@ -904,6 +957,18 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             || format!("{} on {seen}, address {field:?}", exec::phase_name(phase)),
         );
     }
+    if let Expect::ModFile(ModFileExpect { mod_file }) = expect {
+        let path = core
+            .data_dirs
+            .game_dir
+            .join(MOD_DATA_DIR)
+            .join(&mod_file.mod_id)
+            .join(&mod_file.file);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        return ensure(text.contains(mod_file.contains.as_str()), || {
+            format!("{} holds {text:?}", path.display())
+        });
+    }
     if let Expect::Button(ButtonExpect { button }) = expect {
         return ensure(super::buttons::find(button).is_some(), || {
             format!("no button {button:?} on screen")
@@ -913,7 +978,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
         return Err(format!("not in game ({})", exec::phase_name(phase)));
     };
     match expect {
-        Expect::Screen(_) | Expect::Button(_) => {
+        Expect::Screen(_) | Expect::Button(_) | Expect::ModFile(_) => {
             unreachable!("checked before the in-game gate")
         }
         Expect::Slot(SlotExpect {
@@ -1043,6 +1108,12 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
                 format!("{sound} not played; recent: {recent:?}")
             })
         }
+        Expect::SoundAbsent(SoundAbsentExpect { sound_absent }) => {
+            let recent = core.audio.recent_sounds();
+            ensure(!recent.contains(sound_absent), || {
+                format!("{sound_absent} was played; recent: {recent:?}")
+            })
+        }
         Expect::Hud(HudExpect { hud: want }) => {
             let seen = protocol::hud(game);
             let shown = |text: &Option<String>| text.as_deref().unwrap_or("").to_owned();
@@ -1139,7 +1210,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             search,
         }) => {
             let seen = protocol::inventory(game);
-            let open = seen.menu_type.unwrap_or(&seen.menu);
+            let open = seen.menu_type.as_deref().unwrap_or(&seen.menu);
             let creative = seen.creative.as_ref();
             ensure(
                 open == menu
@@ -1174,6 +1245,13 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
                 .message_texts()
                 .any(|line| line.contains(chat.as_str())),
             || format!("no chat line containing {chat:?}"),
+        ),
+        Expect::ChatAbsent(ChatAbsentExpect { chat_absent }) => ensure(
+            !game
+                .chat
+                .message_texts()
+                .any(|line| line.contains(chat_absent.as_str())),
+            || format!("a chat line contains {chat_absent:?}"),
         ),
         Expect::Recipes(RecipesExpect { recipes: want }) => {
             let known = game.recipe_book.known_in_vanilla_order().len();
@@ -1288,10 +1366,24 @@ wait_ms = 1"
             [[step]]
             screenshot = "chat"
             keep_chat = true
+            [[step]]
+            expect = { chat_absent = "forbidden" }
+            [[step]]
+            expect = { sound_absent = "block.note_block.harp" }
             "#,
         )
         .unwrap();
-        assert_eq!(steps.len(), 25);
+        assert_eq!(steps.len(), 27);
+        assert!(matches!(
+            &steps[25],
+            Step::Expect(Expect::ChatAbsent(ChatAbsentExpect { chat_absent }), _)
+                if chat_absent == "forbidden"
+        ));
+        assert!(matches!(
+            &steps[26],
+            Step::Expect(Expect::SoundAbsent(SoundAbsentExpect { sound_absent }), _)
+                if sound_absent == "block.note_block.harp"
+        ));
         assert_eq!(steps[23], Step::Run(Command::Focus { focused: false }));
         assert!(steps.contains(&Step::Screenshot {
             name: "inventory".into(),
@@ -1409,6 +1501,27 @@ wait_ms = 1"
                 .unwrap()
                 .deterministic
         );
+    }
+
+    #[test]
+    fn a_touch_and_a_mod_file_check_parse_and_run_outside_a_world() {
+        let steps = parse(
+            "[[step]]
+touch = { id = 3, phase = \"started\", at = [10.0, 20.5] }
+[[step]]
+expect = { mod_file = { mod = \"observer\", file = \"seen.txt\", contains = \"Touch\" } }",
+        )
+        .unwrap()
+        .steps;
+        assert_eq!(
+            steps[0],
+            Step::Run(Command::Touch(protocol::Touch {
+                id: 3,
+                phase: protocol::TouchPhase::Started,
+                at: [10.0, 20.5],
+            }))
+        );
+        assert!(steps.iter().all(Step::runs_anywhere));
     }
 
     #[test]

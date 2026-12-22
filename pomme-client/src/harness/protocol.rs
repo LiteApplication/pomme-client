@@ -85,6 +85,9 @@ pub enum Command {
     MouseUp {
         button: Mouse,
     },
+    /// A finger on the touch screen, which the mods with the `raw_input` hook
+    /// are told of.
+    Touch(Touch),
     ChatLog,
     /// A PNG of the next presented frame, written to `path`. Chat is cleared
     /// first, as F3+D clears it, unless `keep_chat` is set.
@@ -106,6 +109,81 @@ pub enum Command {
     /// Shrinks or caps the chunk arenas, so a small render distance fills
     /// them.
     ChunkArenas(ChunkArenas),
+    /// Binds a mod block to states past the vanilla ones, as a server
+    /// binding would, and sets it at `at` on the client only.
+    ModBlock(ModBlock),
+    /// Binds a mod's menu to the server's menu id `id` and has the server
+    /// open it with `slots` filled, through the real open-screen path.
+    ModMenu(ModMenu),
+    /// Binds a mod item to a server id past the vanilla ones and puts `count`
+    /// of it in a slot of the player inventory, on the client only.
+    ModItem(ModItem),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Finger `id` at `at`, in window pixels.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Touch {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub at: [f64; 2],
+}
+
+/// A mod container opened as a server would, with the items of its own slots.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModMenu {
+    pub menu: String,
+    pub id: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub slots: Vec<ModMenuSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModMenuSlot {
+    pub slot: usize,
+    pub item: String,
+    #[serde(default = "one")]
+    pub count: i32,
+}
+
+fn one() -> i32 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModItem {
+    pub name: String,
+    /// The vanilla `Inventory` slot: 0 to 8 the hotbar, 9 to 35 the rows.
+    pub slot: u32,
+    #[serde(default = "one")]
+    pub count: i32,
+}
+
+/// A mod block set on the client at `at`, with the given property values.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModBlock {
+    pub name: String,
+    pub at: [i32; 3],
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, String>,
+    /// Cached values to give the block as if its mod had computed them.
+    #[serde(default)]
+    pub cache: std::collections::BTreeMap<String, String>,
 }
 
 /// Chunk arenas of `vertices` each, at most `max` of them.
@@ -309,7 +387,7 @@ pub struct InventoryInfo {
     /// `inventory`, `creative`, a container id, `pause`, or `none`.
     pub menu: String,
     /// The open container's vanilla menu type, e.g. `generic_9x3`.
-    pub menu_type: Option<&'static str>,
+    pub menu_type: Option<String>,
     pub title: Option<String>,
     pub slots: Vec<SlotInfo>,
     pub cursor: Option<StackInfo>,
@@ -332,6 +410,10 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
         match game.open_menu_id() {
             Some(0) => "inventory".into(),
             Some(id) => id.to_string(),
+            None if game.mod_screen.is_some() => game
+                .mod_screen
+                .as_ref()
+                .map_or_else(String::new, |s| s.screen.clone()),
             None if game.paused && !matches!(game.pause_screen, PauseScreen::Hidden) => {
                 "pause".into()
             }
@@ -343,7 +425,7 @@ pub fn inventory(game: &GameState) -> InventoryInfo {
     let container = game.open_container.as_ref();
     InventoryInfo {
         menu,
-        menu_type: container.map(|c| c.menu.to_str().trim_start_matches("minecraft:")),
+        menu_type: container.map(|c| c.menu.clone()),
         title: container.map(|c| c.title.clone()),
         slots: game
             .menu_slots()

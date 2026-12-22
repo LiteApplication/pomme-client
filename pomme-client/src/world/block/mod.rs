@@ -13,6 +13,7 @@
 pub(crate) mod block_registry;
 mod block_state_table;
 mod condition;
+pub mod dynamic_blocks;
 mod flow;
 pub mod item_model;
 pub mod json_bundle;
@@ -24,7 +25,7 @@ pub mod sound;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub use block_registry::{Block, BlockData};
+pub use block_registry::{Block, BlockData, BlockDefinitions};
 pub(crate) use block_state_table::BlockStateTable;
 pub(crate) use flow::fluid_flow;
 use glam::{DVec3, dvec3};
@@ -259,7 +260,6 @@ pub(crate) struct BlockStateData {
     blocks_motion: Option<bool>,
     #[allow(dead_code)]
     legacy_solid: Option<bool>,
-    #[allow(dead_code)]
     replaceable: Option<bool>,
     /// Direction ordinal bits for `isFaceSturdy(..., SupportType.FULL)`.
     // TODO: CENTER/RIGID support types and the interaction shape aren't dumped.
@@ -301,6 +301,11 @@ impl BlockStateData {
 
     pub(crate) fn properties(&self) -> &PropMap {
         &self.properties
+    }
+
+    /// Vanilla `BlockStateBase.canBeReplaced()`.
+    pub(crate) fn is_replaceable(&self) -> bool {
+        self.replaceable.unwrap_or(false)
     }
 
     pub(crate) fn is_air(&self) -> bool {
@@ -764,6 +769,8 @@ static FIRST_STATES: [OnceLock<HashMap<&'static str, BlockState>>; BLOCK_DATA.le
 #[derive(Clone, Debug, Default)]
 pub struct BlockTags {
     tags: HashMap<String, HashSet<&'static str>>,
+    /// The tags the mods' block files give their own blocks.
+    local: HashMap<&'static str, HashSet<&'static str>>,
 }
 
 impl BlockTags {
@@ -778,6 +785,25 @@ impl BlockTags {
         self.tags
             .get(tag)
             .is_some_and(|blocks| blocks.contains(block))
+            || self
+                .local
+                .get(tag)
+                .is_some_and(|blocks| blocks.contains(block))
+    }
+
+    /// These tags with the mods' own block tags replaced by `local`.
+    pub(crate) fn with_local(
+        &self,
+        local: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
+        let mut tags = Self {
+            tags: self.tags.clone(),
+            local: HashMap::new(),
+        };
+        for (tag, block) in local {
+            tags.local.entry(tag).or_default().insert(block);
+        }
+        tags
     }
 }
 
@@ -1093,6 +1119,26 @@ fn state_fluid(name: &'static str, props: &PropMap) -> Fluid {
     }
 }
 
+/// The index in `siblings` of the state with `data`'s properties but `key` set
+/// to `value`.
+fn find_sibling(
+    siblings: &[BlockStateData],
+    data: &BlockStateData,
+    key: &str,
+    value: &str,
+) -> Option<usize> {
+    let wanted = |k: &str, v: &str| {
+        if k == key {
+            v == value
+        } else {
+            data.properties.get(k) == Some(v)
+        }
+    };
+    siblings
+        .iter()
+        .position(|s| s.properties.entries().all(|(k, v)| wanted(k, v)))
+}
+
 /// Built-in block registry order: the generated state table is grouped by
 /// block in registry order, so collapsing adjacent states yields the registry
 /// id -> resource-name mapping UpdateTags uses.
@@ -1121,7 +1167,10 @@ fn resolve_block_tags(
         }
         tags.insert(name, blocks);
     }
-    BlockTags { tags }
+    BlockTags {
+        tags,
+        local: HashMap::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1287,6 +1336,10 @@ pub(crate) fn shape_occludes_data(
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use super::block_registry::BlockRegistry;
     use super::*;
 
     #[test]
@@ -1295,6 +1348,21 @@ mod tests {
         assert_eq!(position_seed(0, -61, 0), 2_402_721);
         assert_eq!(position_seed(100_000, 64, -31_337), 87_928_236_203_573);
         assert_eq!(position_seed(-7, 5, 12), 132_190_812_565_532);
+    }
+
+    #[test]
+    fn vanilla_state_counts_add_up_to_the_table_in_registry_order() {
+        let table = BlockStateTable::native();
+        let counts = table.vanilla_state_counts();
+        assert_eq!(counts[0], ("minecraft:air".to_owned(), 1));
+        assert_eq!(counts[1], ("minecraft:stone".to_owned(), 1));
+        let total: u32 = counts.iter().map(|(_, count)| count).sum();
+        assert_eq!(total as usize, table.state_count());
+        let chest = counts
+            .iter()
+            .find(|(name, _)| name == "minecraft:chest")
+            .unwrap();
+        assert_eq!(chest.1, 24);
     }
 
     #[test]
@@ -2241,5 +2309,112 @@ mod tests {
             // 26.3's added blocks shift these ids.
             assert_ne!(native_state, older_state, "{name}");
         }
+    }
+
+    fn registry_with_machine(protocol: i32) -> (Rc<BlockDefinitions>, BlockRegistry, u32) {
+        let definitions = Rc::new(BlockDefinitions::new());
+        let first = BlockStateTable::for_protocol(protocol).state_count() as u32;
+        let data = dynamic_blocks::DynamicBlockData {
+            block: BlockData {
+                destroy_time: 2.5,
+                requires_correct_tool_for_drops: true,
+            },
+            light_emission: 7,
+            ..Default::default()
+        };
+        definitions
+            .add_block("mod:machine", &[("lit", &["false", "true"])], data)
+            .unwrap();
+        let registry = BlockRegistry::new(
+            Rc::clone(&definitions),
+            Arc::new(render_assets::BlockRenderAssets::default()),
+            protocol,
+        );
+        (definitions, registry, first)
+    }
+
+    #[test]
+    fn dynamic_blocks_resolve_once_bound_on_every_version() {
+        for version in pomme_protocol::version::VERSIONS {
+            let protocol = version.protocol;
+            let (definitions, mut registry, first) = registry_with_machine(protocol);
+            let state = BlockState::try_from(first).unwrap();
+            assert_eq!(registry.block_state_data(state).id(), "unknown");
+            assert!(registry.block_state_table().try_state(first).is_none());
+
+            definitions.bind_block("mod:machine", first).unwrap();
+            assert!(registry.sync_dynamic_blocks());
+            assert!(!registry.sync_dynamic_blocks());
+            let table = registry.block_state_table();
+            assert_eq!(
+                table.try_state(first + 1),
+                BlockState::try_from(first + 1).ok()
+            );
+            assert!(table.try_state(first + 2).is_none());
+            assert_eq!(registry.block_state_data(state).id(), "mod:machine");
+            assert_eq!(registry.block_state_data(state).light.emission, 7);
+            assert_eq!(registry.block(state).block_data().destroy_time, 2.5);
+            assert_eq!(
+                table.state_with("mod:machine", &[("lit", "true")]),
+                BlockState::try_from(first + 1).ok()
+            );
+        }
+    }
+
+    #[test]
+    fn a_reloaded_dynamic_block_keeps_its_bound_states_and_shows_its_new_data() {
+        let protocol = pomme_protocol::version::NATIVE.protocol;
+        let (definitions, mut registry, first) = registry_with_machine(protocol);
+        definitions.bind_block("mod:machine", first).unwrap();
+        registry.sync_dynamic_blocks();
+        let state = BlockState::try_from(first).unwrap();
+        assert_eq!(registry.block_state_data(state).light.emission, 7);
+
+        let brighter = dynamic_blocks::DynamicBlockData {
+            light_emission: 12,
+            ..Default::default()
+        };
+        let reload = definitions.reload_blocks(
+            &["mod:machine"],
+            &[dynamic_blocks::BlockDefinition {
+                name: "mod:machine",
+                properties: &[("lit", &["false", "true"])],
+                data: brighter,
+            }],
+        );
+        assert_eq!(reload.reloaded, ["mod:machine"]);
+        assert!(registry.sync_dynamic_blocks());
+        assert_eq!(registry.block_state_data(state).light.emission, 12);
+        assert_eq!(registry.block_state_data(state).id(), "mod:machine");
+    }
+
+    #[test]
+    fn dynamic_blocks_leave_vanilla_states_untouched() {
+        let protocol = pomme_protocol::version::NATIVE.protocol;
+        let (definitions, mut registry, first) = registry_with_machine(protocol);
+        let plain = BlockStateTable::for_protocol(protocol);
+        definitions.bind_block("mod:machine", first).unwrap();
+        registry.sync_dynamic_blocks();
+        let table = registry.block_state_table();
+        assert_eq!(table.state_count(), plain.state_count());
+        for id in [0, 1, 5550, first - 1] {
+            let state = BlockState::try_from(id).unwrap();
+            assert!(std::ptr::eq(
+                table.block_state_data(state),
+                plain.block_state_data(state)
+            ));
+        }
+        assert_eq!(table.first_state_of("chest"), plain.first_state_of("chest"));
+    }
+
+    #[test]
+    fn dynamic_blocks_survive_a_protocol_switch() {
+        let native = pomme_protocol::version::NATIVE.protocol;
+        let (definitions, mut registry, _) = registry_with_machine(native);
+        let first = BlockStateTable::for_protocol(776).state_count() as u32;
+        definitions.bind_block("mod:machine", first).unwrap();
+        registry.select_protocol(776);
+        let state = BlockState::try_from(first).unwrap();
+        assert_eq!(registry.block_state_data(state).id(), "mod:machine");
     }
 }
