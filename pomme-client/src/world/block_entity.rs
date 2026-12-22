@@ -326,6 +326,7 @@ pub fn rendered_kind(name: &str) -> Option<BlockEntityKind> {
         s if s.ends_with("_banner") => Some(BlockEntityKind::Banner),
         s if SkullKind::from_block(s).is_some() => Some(BlockEntityKind::Skull),
         "decorated_pot" => Some(BlockEntityKind::DecoratedPot),
+        s if SkullKind::from_block(s).is_some() => Some(BlockEntityKind::Skull),
         "lectern" => Some(BlockEntityKind::Lectern),
         "end_portal" => Some(BlockEntityKind::EndPortal),
         "end_gateway" => Some(BlockEntityKind::EndGateway),

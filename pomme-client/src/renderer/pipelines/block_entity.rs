@@ -481,10 +481,11 @@ fn base_part_count(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> us
 /// The parts' pose: a chest's or shulker box's lid, a banner's flag, or a
 /// skull's jaw or ears.
 fn part_anim(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> PartAnim {
-    match (&info.banner, info.kind) {
-        (Some(banner), _) => flag_anim(model, banner.phase),
-        (None, BlockEntityKind::Lectern) => block_entity_model::lectern_book_pose(),
-        (None, kind) => lid_anim(kind, info.lid_open),
+    match (&info.banner, info.skull_animation, info.kind) {
+        (Some(banner), _, _) => flag_anim(model, banner.phase),
+        (None, Some(animation), _) => block_entity_model::skull_pose(model, animation),
+        (None, None, BlockEntityKind::Lectern) => block_entity_model::lectern_book_pose(),
+        (None, None, kind) => lid_anim(kind, info.lid_open),
     }
 }
 

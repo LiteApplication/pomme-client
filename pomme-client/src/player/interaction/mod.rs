@@ -1284,8 +1284,12 @@ impl InteractionState {
             return success;
         }
         if stack.kind == ItemKind::EnderEye && target_id == "end_portal_frame" {
-            let frame = chunks.get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
-            if table.block_state_data(frame).properties().get("eye") == Some("false") {
+            let frame = world.chunks.get_block_state(
+                hit.block_pos.x,
+                hit.block_pos.y,
+                hit.block_pos.z,
+            );
+            if world.table.block_state_data(frame).properties().get("eye") == Some("false") {
                 return success;
             }
         }

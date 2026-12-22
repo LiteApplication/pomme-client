@@ -137,6 +137,23 @@ pub fn bake_banner_models() -> [BakedEntityModel; 2] {
     [model(true), model(false)]
 }
 
+/// `ConduitRenderer`'s shell, cage, wind and eye layers.
+pub fn bake_conduit_models() -> [BakedEntityModel; 4] {
+    let part = |name, origin, size, deformation, tex: (u32, u32)| {
+        let mut cube = cube(origin, size, (0, 0));
+        cube.deformation = deformation;
+        let mut model = bake_literal(&[(name, Vec3::ZERO, 0.0, cube)], tex, FACE_ALL);
+        model.parts[0].cubes = vec![cube];
+        model
+    };
+    [
+        part("shell", [-3.0; 3], [6.0; 3], 0.0, (32, 16)),
+        part("shell", [-4.0; 3], [8.0; 3], 0.0, (32, 16)),
+        part("wind", [-8.0; 3], [16.0; 3], 0.0, (64, 32)),
+        part("eye", [-4.0, -4.0, 0.0], [8.0, 8.0, 0.0], 0.01, (16, 16)),
+    ]
+}
+
 /// `BookModel.createBodyLayer` on the 64x32 `enchanting_table_book` texture:
 /// the lids, seam, two page stacks and two flipping pages, in [`book_y_rots`]'s
 /// order.

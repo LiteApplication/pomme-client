@@ -32,7 +32,6 @@ use crate::entity::{
 };
 use crate::net::connection::ConnectionHandle;
 use crate::net::user_properties;
-use crate::particle::ServerParticleKind;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, play_block_sound, send_use_swing,
 };
@@ -6142,6 +6141,9 @@ pub fn update_game(
                             .map(|sign| (sign.model_index(), sign.body_transformation()))
                             .or_else(|| {
                                 banner.map(|banner| (banner.model_index(), banner.transformation()))
+                            })
+                            .or_else(|| {
+                                skull.map(|skull| (skull.kind.index(), skull.transformation()))
                             })
                             .or_else(|| {
                                 lectern_book
