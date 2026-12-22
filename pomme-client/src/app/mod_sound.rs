@@ -7,7 +7,8 @@ use crate::audio::{AudioEngine, DeferredSound, SoundCategory};
 use crate::entity::components::Position;
 
 /// Asks the mods about every sound held since the last frame and plays or
-/// drops it. Sounds wait at most one frame for the answer.
+/// drops it. It runs after the frame's ticks and again at its end, so a sound
+/// from the screens is ruled before the frame is over.
 pub fn rule(mods: &mut ModHost, audio: &mut AudioEngine) {
     audio.set_defer_sounds(mods.wants(Hook::Sound));
     for sound in audio.take_deferred() {

@@ -129,6 +129,7 @@ pub fn show_feedback(mods: &mut ModHost, chat: &mut ChatState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::mod_examples;
 
     #[test]
     fn with_no_mods_every_line_goes_out_as_typed() {
@@ -139,6 +140,45 @@ mod tests {
                 Outgoing::Send(line.to_owned())
             );
         }
+    }
+
+    fn game_message(text: &str) -> NetworkEvent {
+        NetworkEvent::ChatMessage {
+            component: Box::new(Component::text(text.to_owned())),
+            secure_component: None,
+            missing_profile_component: None,
+            signature: None,
+            sender_uuid: None,
+            signed_body: None,
+            source: ChatMessageSource::SystemServer,
+            tag: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "builds the guard example for wasm32-wasip2"]
+    fn a_loaded_mod_blocks_a_forbidden_line_and_rewrites_a_received_message() {
+        let (_dir, mut mods) = mod_examples::loaded("guard", &[]);
+        assert_eq!(
+            outgoing(&mut mods, "this is forbidden".to_owned()),
+            Outgoing::Taken(None)
+        );
+        assert_eq!(
+            outgoing(&mut mods, "this is fine".to_owned()),
+            Outgoing::Send("this is fine".to_owned())
+        );
+        let mut shout = game_message("[shout] hello there");
+        assert!(filter_received(&mut mods, &mut shout));
+        let NetworkEvent::ChatMessage { component, .. } = &shout else {
+            panic!("a chat message");
+        };
+        assert_eq!(component.plain_text(), "[SHOUT] HELLO THERE");
+        let mut quiet = game_message("quiet");
+        assert!(filter_received(&mut mods, &mut quiet));
+        let NetworkEvent::ChatMessage { component, .. } = &quiet else {
+            panic!("a chat message");
+        };
+        assert_eq!(component.plain_text(), "quiet");
     }
 
     #[test]

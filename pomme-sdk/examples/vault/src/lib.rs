@@ -23,6 +23,10 @@ const OPEN_HELP: &str = "help";
 const CLOSE: &str = "close";
 const LABEL_COLOR: u32 = 0xFF40_4040;
 const WHITE: u32 = 0xFFFF_FFFF;
+const VANILLA: &str = "vanilla";
+const CHEST: &str = "minecraft:chest";
+const FURNACE: &str = "minecraft:furnace";
+const FURNACE_FUEL_SLOT: u32 = 1;
 const LOG: &str = "seen.txt";
 
 fn note(line: &str) {
@@ -60,7 +64,18 @@ fn bind_lines(data: &[u8]) {
 fn register() {
     ClientPlayNetworking::register_global_receiver(ids::CHANNEL_SYNC, bind_lines);
     ScreenEvents::draw().register(|frame, ui| {
-        if frame.is(VAULT) {
+        if let Some(container) = &frame.container {
+            match container.menu.as_str() {
+                CHEST => ui.button(VANILLA, frame.w - 54, 3, 46, 12, "Note"),
+                FURNACE => {
+                    if let Some(fuel) = container.slots.iter().find(|slot| slot.index == FURNACE_FUEL_SLOT) {
+                        ui.draw_text("fuel", fuel.x + 20, fuel.y + 4, LABEL_COLOR, false);
+                    }
+                    ui.button(VANILLA, frame.w - 54, 3, 46, 12, "Note");
+                }
+                _ => {}
+            }
+        } else if frame.is(VAULT) {
             ui.draw_text("Sort and take", 48, 6, LABEL_COLOR, false);
             ui.button(SORT, frame.w - 54, 3, 46, 12, "Sort");
         } else if frame.is(PAUSE_SCREEN) {
@@ -89,6 +104,7 @@ fn register() {
             }
         }
         CLOSE => screens::close(),
+        VANILLA => note("vanilla clicked"),
         _ => {}
     });
     ClientScreenEvents::opened().register(|screen| note(&format!("opened {screen}")));

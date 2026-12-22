@@ -66,6 +66,10 @@ pub enum ScreenError {
     TooManySlots,
     #[error("a max_stack of {0} is not from 1 to {MAX_STACK_LIMIT}")]
     InvalidMaxStack(u8),
+    #[error("a layout has more than {MAX_GROUPS} slot groups")]
+    TooManyGroups,
+    #[error("the quick_move target {0:?} is neither a slot group of the layout nor \"inventory\"")]
+    InvalidQuickMove(String),
     #[error("the menu {0:?} is declared twice")]
     DuplicateMenu(String),
     #[error("a package has more than {MAX_SCREENS} screens")]
@@ -100,6 +104,8 @@ pub struct SlotGroup {
     pub rows: u32,
     pub take_only: bool,
     pub max_stack: Option<u8>,
+    pub quick_move: Option<u32>,
+    pub from_inventory: bool,
 }
 
 /// What a container slot allows beyond the menu's own rules.
@@ -107,7 +113,20 @@ pub struct SlotGroup {
 pub struct SlotRule {
     pub take_only: bool,
     pub max_stack: Option<u8>,
+    /// The index of the slot group this slot belongs to.
+    pub group: u8,
+    /// Where a shift click sends this slot's stack: bit `n` is slot group `n`
+    /// and `INVENTORY_TARGET` the player's inventory, tried in that order. None
+    /// is the inventory.
+    pub quick_move: Option<u32>,
+    /// Whether a shift click on a player's stack may fill this slot.
+    pub from_inventory: bool,
 }
+
+/// The bit of a quick move target mask that names the player's inventory.
+pub const INVENTORY_TARGET: u32 = 31;
+/// The most slot groups a layout may have, so a target mask names each one.
+const MAX_GROUPS: usize = 31;
 
 /// Where the player's inventory sits: the 27 main slots as 3 rows of 9 at
 /// `(x, y)`, then the hotbar `HOTBAR_OFFSET` units below.
@@ -154,10 +173,14 @@ impl ScreenLayout {
     pub fn slot_rules(&self) -> Vec<SlotRule> {
         self.slots
             .iter()
-            .flat_map(|group| {
+            .enumerate()
+            .flat_map(|(index, group)| {
                 let rule = SlotRule {
                     take_only: group.take_only,
                     max_stack: group.max_stack,
+                    group: index as u8,
+                    quick_move: group.quick_move,
+                    from_inventory: group.from_inventory,
                 };
                 std::iter::repeat_n(rule, (group.columns * group.rows) as usize)
             })
@@ -184,8 +207,12 @@ impl ScreenLayout {
         let background = raw
             .background
             .map_or(Ok(ScreenBackground::Vanilla), RawBackground::check)?;
+        if raw.slots.len() > MAX_GROUPS {
+            return Err(ScreenError::TooManyGroups);
+        }
+        let groups = raw.slots.len();
         let mut total = 0usize;
-        let mut slots = Vec::with_capacity(raw.slots.len());
+        let mut slots = Vec::with_capacity(groups);
         for group in raw.slots {
             let side = 1..=MAX_GROUP_SIDE;
             if !side.contains(&group.columns) || !side.contains(&group.rows) {
@@ -211,6 +238,15 @@ impl ScreenLayout {
                 rows: group.rows,
                 take_only: group.take_only,
                 max_stack: group.max_stack,
+                quick_move: group
+                    .quick_move
+                    .map(|targets| {
+                        targets.iter().try_fold(0u32, |mask, target| {
+                            Ok::<_, ScreenError>(mask | target.bit(groups)?)
+                        })
+                    })
+                    .transpose()?,
+                from_inventory: group.from_inventory,
             });
         }
         let inventory = InventoryGrid {
@@ -313,6 +349,33 @@ struct RawGroup {
     take_only: bool,
     #[serde(default)]
     max_stack: Option<u8>,
+    #[serde(default)]
+    quick_move: Option<Vec<RawTarget>>,
+    #[serde(default = "default_from_inventory")]
+    from_inventory: bool,
+}
+
+/// A slot group by index, or `"inventory"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTarget {
+    Group(u32),
+    Named(String),
+}
+
+impl RawTarget {
+    fn bit(&self, groups: usize) -> Result<u32, ScreenError> {
+        match self {
+            Self::Group(index) if (*index as usize) < groups => Ok(1 << index),
+            Self::Named(name) if name == "inventory" => Ok(1 << INVENTORY_TARGET),
+            Self::Group(index) => Err(ScreenError::InvalidQuickMove(index.to_string())),
+            Self::Named(name) => Err(ScreenError::InvalidQuickMove(name.clone())),
+        }
+    }
+}
+
+fn default_from_inventory() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -492,7 +555,10 @@ mod tests {
             rules[27],
             SlotRule {
                 take_only: true,
-                max_stack: Some(16)
+                max_stack: Some(16),
+                group: 1,
+                quick_move: None,
+                from_inventory: true,
             }
         );
         assert_eq!(
@@ -503,6 +569,33 @@ mod tests {
                 texture_size: DEFAULT_TEXTURE_SIZE,
             })
         );
+    }
+
+    #[test]
+    fn a_group_names_where_its_shift_click_goes_and_whether_the_inventory_fills_it() {
+        let layout = parse(
+            r#"{ "menu": "crate", "slots": [
+                { "x": 0, "y": 0, "quick_move": [1, "inventory"] },
+                { "x": 0, "y": 18, "from_inventory": false, "quick_move": [] }
+            ], "inventory": { "x": 8, "y": 84 } }"#,
+        )
+        .unwrap();
+        let rules = layout.slot_rules();
+        assert_eq!(rules[0].quick_move, Some(1 << 1 | 1 << INVENTORY_TARGET));
+        assert!(rules[0].from_inventory);
+        assert_eq!(rules[1].quick_move, Some(0));
+        assert!(!rules[1].from_inventory);
+        assert_eq!((rules[0].group, rules[1].group), (0, 1));
+        assert_eq!(parse(CRATE).unwrap().slot_rules()[0].quick_move, None);
+        for target in ["2", r#""hotbar""#] {
+            let json = with_inventory(&format!(
+                r#""menu": "box", "slots": [{{ "x": 0, "y": 0, "quick_move": [{target}] }}]"#
+            ));
+            assert!(matches!(
+                parse(&json).unwrap_err(),
+                ScreenError::InvalidQuickMove(_)
+            ));
+        }
     }
 
     #[test]

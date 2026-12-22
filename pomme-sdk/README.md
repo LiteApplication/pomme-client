@@ -339,7 +339,9 @@ hotbar follow, as in a chest menu. `size` defaults to `[176, 166]`, `title` to `
 a `color` (`#RRGGBB` or `#AARRGGBB`) or a `texture` of `namespace:path` with a `uv`
 region `[u, v, width, height]` and its `texture_size` (256 by 256 unless given). A slot
 group may be `take_only` (nothing can be placed, like a result slot) and clamp its stacks
-with `max_stack` (1 to 99). Unknown fields, a menu of another namespace, a layout
+with `max_stack` (1 to 99). A group's `quick_move` lists where a shift click on its
+slots sends the stack, in order: group indices and `"inventory"` (the default); `from_inventory:
+false` keeps a shift click on the player's stack out of the group (at most 31 groups). Unknown fields, a menu of another namespace, a layout
 without `inventory` and more than 256 container slots are refused, and the Mods screen
 lists the file with the reason; the mod's other screens keep working. A bridge tells the
 client which menu type the server numbered for the menu with
@@ -362,7 +364,12 @@ ScreenEvents::button_clicked().register(|screen, button| {
 
 `frame.screen` names the screen: `minecraft:pause`, `minecraft:container` for the
 game's own menus, the menu of a mod (`vault:vault`), or a screen the mod opened with
-`screens::open`. A plain screen of a mod is the dimmed game with what the mod draws, so
+`screens::open`. On the game's own container screens `frame.container` is set: its
+`menu` (`minecraft:chest`, `shulker_box`, `hopper`, `dispenser`, `crafting`, `furnace`,
+`blast_furnace`, `smoker`, `anvil`, `enchantment`, `brewing_stand`, `crafter`, `smithing`,
+`stonecutter`, `merchant`), the `title`, every slot (`index` of the menu, `x`, `y`, and
+`inventory` for the player's own) and the `inventory` rectangle, all relative to the
+panel, so a widget can sit beside a slot of any kind. A plain screen of a mod is the dimmed game with what the mod draws, so
 the mod draws all of it; only its owner may open it (`ScreenError::NotYours`
 otherwise) and `screens::close()` closes it. Coordinates are relative to the panel
 `(frame.x, frame.y)` of `frame.w` by `frame.h`, which is the whole gui area for the pause

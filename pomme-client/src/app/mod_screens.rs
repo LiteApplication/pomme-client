@@ -2,7 +2,10 @@
 //! and over a mod's container, the plain screens a mod opens, and the screen
 //! open and close events.
 
-use pomme_mods::{Hook, ModHost, ScreenBackground, ScreenFrame, ScreenLayout, ScreenRequest};
+use pomme_mods::{
+    ContainerLayout, Hook, ModHost, Rect, ScreenBackground, ScreenFrame, ScreenLayout,
+    ScreenRequest, SlotPlace,
+};
 
 use crate::app::core::AppCore;
 use crate::app::mod_hud::convert_op;
@@ -10,6 +13,7 @@ use crate::app::phases::in_game::GameState;
 use crate::renderer::Renderer;
 use crate::renderer::pipelines::menu_overlay::MenuElement;
 use crate::ui::common::{self, FONT_SIZE};
+use crate::ui::container_geometry::ContainerGeometry;
 use crate::ui::mod_screen::{ModMenu, PanelBackground};
 use crate::ui::pause::PauseScreen;
 use crate::ui::text::argb32;
@@ -25,6 +29,26 @@ pub struct ModScreen {
     pub screen: String,
 }
 
+/// What the mods are told of a vanilla container's screen.
+pub fn container_layout(menu: &str, title: &str, geometry: &ContainerGeometry) -> ContainerLayout {
+    let [x, y, w, h] = geometry.inventory;
+    ContainerLayout {
+        menu: menu.to_owned(),
+        title: title.to_owned(),
+        slots: geometry
+            .slots
+            .iter()
+            .map(|slot| SlotPlace {
+                index: u32::from(slot.index),
+                x: slot.x,
+                y: slot.y,
+                inventory: slot.inventory,
+            })
+            .collect(),
+        inventory: Rect { x, y, w, h },
+    }
+}
+
 /// Where a screen's widgets go and what the pointer does this frame, in
 /// screen pixels. `scale` is the gui scale the mods' coordinates are in and
 /// `origin` the panel corner they are relative to.
@@ -37,6 +61,7 @@ pub struct WidgetSpec<'a> {
     pub cursor: (f32, f32),
     pub pressed: bool,
     pub ticks: u64,
+    pub container: Option<ContainerLayout>,
 }
 
 /// The widgets the mods drew on a screen, and whether one of their buttons
@@ -79,6 +104,7 @@ fn frame(spec: &WidgetSpec) -> ScreenFrame {
         mouse_x: ((spec.cursor.0 - spec.origin.0) / scale).floor() as i32,
         mouse_y: ((spec.cursor.1 - spec.origin.1) / scale).floor() as i32,
         ticks: spec.ticks,
+        container: spec.container.clone(),
     }
 }
 
@@ -341,6 +367,7 @@ mod tests {
             cursor: (150.0, 80.0),
             pressed: false,
             ticks: 9,
+            container: None,
         };
         let seen = frame(&spec);
         assert_eq!((seen.width, seen.height), (320, 240));

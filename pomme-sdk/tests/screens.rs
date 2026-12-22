@@ -43,6 +43,7 @@ fn frame(screen: &str, panel: [i32; 4]) -> ScreenFrame {
         mouse_x: 0,
         mouse_y: 0,
         ticks: 0,
+        container: None,
     }
 }
 
@@ -135,13 +136,19 @@ fn the_layout_of_the_mods_container_is_read_from_its_package() {
     assert!(rules[..18].iter().all(|rule| *rule
         == SlotRule {
             take_only: false,
-            max_stack: None
+            max_stack: None,
+            group: 0,
+            quick_move: None,
+            from_inventory: true,
         }));
     assert_eq!(
         rules[18],
         SlotRule {
             take_only: true,
-            max_stack: Some(16)
+            max_stack: Some(16),
+            group: 1,
+            quick_move: None,
+            from_inventory: true,
         }
     );
     assert_eq!(layout.background, ScreenBackground::Color(0xFFC6_C6C6));
