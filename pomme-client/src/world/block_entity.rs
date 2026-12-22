@@ -13,6 +13,8 @@ use crate::net::item_codec::SessionNames;
 use crate::net::registry_holder::RegistryHolder;
 use crate::physics::movement::mth_sin;
 use crate::position::{BlockPos, ChunkPos};
+use crate::renderer::block_entity_model::SkullKind;
+use crate::ui::common::HeadProfile;
 use crate::world::block::model::Direction;
 use crate::world::block::{BlockStateData, PropMap};
 use crate::world::conduit::ConduitState;
@@ -41,6 +43,10 @@ pub struct StoredBlockEntity {
     pub pot_wobble: Option<PotWobble>,
     /// A vault's display item and its spin.
     pub vault: Option<VaultDisplay>,
+    /// A shelf's items.
+    pub shelf: Option<ShelfDisplay>,
+    /// A campfire's cooking items.
+    pub campfire: Option<CampfireItems>,
     /// A suspicious block's buried item and the face it's brushed from.
     pub brushable: Option<BrushableDisplay>,
 }
@@ -66,6 +72,10 @@ impl StoredBlockEntity {
             (kind == BlockEntityKind::TrialSpawner).then(|| TrialSpawner::from_nbt(&nbt));
         let vault =
             (kind == BlockEntityKind::Vault).then(|| VaultDisplay::from_nbt(&nbt, registries));
+        let shelf =
+            (kind == BlockEntityKind::Shelf).then(|| ShelfDisplay::from_nbt(&nbt, registries));
+        let campfire = matches!(kind, BlockEntityKind::Campfire)
+            .then(|| CampfireItems::from_nbt(&nbt, registries));
         let brushable = (kind == BlockEntityKind::BrushableBlock)
             .then(|| BrushableDisplay::from_nbt(&nbt, registries));
         Self {
@@ -80,6 +90,8 @@ impl StoredBlockEntity {
             trial_spawner,
             pot_wobble: None,
             vault,
+            shelf,
+            campfire,
             brushable,
         }
     }
@@ -1731,6 +1743,95 @@ mod tests {
         assert!(display.item.is_some());
         assert_eq!(display.spin(0.0), 10.0);
         assert_eq!(display.spin(1.0), 20.0);
+    }
+
+    /// A shelf keeps each stack in its slot and reads where its items sit.
+    #[test]
+    fn shelf_loads_its_slotted_items() {
+        let stack = |slot: i8, id: &str, count: i32| {
+            let mut item = NbtCompound::default();
+            item.insert("Slot", NbtTag::Byte(slot));
+            item.insert("id", NbtTag::String(id.into()));
+            item.insert("count", NbtTag::Int(count));
+            item
+        };
+        let mut nbt = NbtCompound::default();
+        nbt.insert(
+            "Items",
+            NbtTag::List(NbtList::Compound(vec![
+                stack(2, "minecraft:diamond", 1),
+                stack(0, "minecraft:apple", 4),
+                stack(3, "minecraft:stick", 1),
+            ])),
+        );
+        nbt.insert("align_items_to_bottom", NbtTag::Byte(1));
+
+        let shelf = StoredBlockEntity::new(BlockEntityKind::Shelf, nbt)
+            .shelf
+            .unwrap();
+        let kinds = shelf
+            .items
+            .map(|item| item.map(|item| (item.kind, item.count)));
+        assert_eq!(
+            kinds,
+            [
+                Some((ItemKind::Apple, 4)),
+                None,
+                Some((ItemKind::Diamond, 1))
+            ]
+        );
+        assert!(shelf.align_to_bottom);
+        assert!(
+            !ShelfDisplay::from_nbt(&NbtCompound::default(), &RegistryHolder::default())
+                .align_to_bottom
+        );
+    }
+
+    /// `ShelfRenderer.submit` turns by the negated `facing.toYRot()`.
+    #[test]
+    fn shelf_turns_against_its_facing() {
+        let facing = |name, facing| {
+            shelf_y_rot(
+                name,
+                &crate::world::block::PropMap::from_pairs(vec![("facing", facing)]),
+            )
+        };
+        assert_eq!(facing("oak_shelf", "south"), Some(0.0));
+        assert_eq!(facing("oak_shelf", "west"), Some(-90.0));
+        assert_eq!(facing("warped_shelf", "north"), Some(-180.0));
+        assert_eq!(facing("oak_shelf", "east"), Some(-270.0));
+        assert_eq!(facing("stone", "east"), None);
+    }
+
+    /// A campfire holds each item in its `Slot` and drops one outside its four.
+    #[test]
+    fn campfire_loads_each_item_in_its_slot() {
+        use simdnbt::owned::NbtList;
+
+        let entry = |slot: i8, id: &str| {
+            let mut item = NbtCompound::default();
+            item.insert("Slot", NbtTag::Byte(slot));
+            item.insert("id", NbtTag::String(id.into()));
+            item.insert("count", NbtTag::Int(1));
+            item
+        };
+        let mut nbt = NbtCompound::default();
+        nbt.insert(
+            "Items",
+            NbtTag::List(NbtList::Compound(vec![
+                entry(0, "minecraft:beef"),
+                entry(2, "minecraft:potato"),
+                entry(4, "minecraft:cod"),
+            ])),
+        );
+        let campfire = StoredBlockEntity::new(BlockEntityKind::Campfire, nbt)
+            .campfire
+            .unwrap();
+        let kinds = campfire.0.map(|slot| slot.map(|stack| stack.kind));
+        assert_eq!(
+            kinds,
+            [Some(ItemKind::Beef), None, Some(ItemKind::Potato), None]
+        );
     }
 
     /// A suspicious block shows its item once dusted, working out of the face

@@ -260,6 +260,9 @@ struct ConsumeEffects {
 
 pub struct InteractionState {
     pub target: Option<HitResult>,
+    /// The block interaction range the last pick used, which a bucket's own
+    /// ray reaches as far as.
+    block_reach: f64,
     /// `ProjectileUtil.getHitResultOnViewVector` at block reach, which a brush
     /// aims by; picked only while one is held.
     view_target: Option<HitResult>,
@@ -301,6 +304,7 @@ impl InteractionState {
     pub fn new() -> Self {
         Self {
             target: None,
+            block_reach: 0.0,
             view_target: None,
             world_border: Default::default(),
             block_range: 0.0,

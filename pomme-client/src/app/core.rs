@@ -21,7 +21,7 @@ use crate::app::{POSITION_SEND_INTERVAL, POSITION_THRESHOLD_SQ};
 use crate::attribute::{AttributeInstance, AttributeKind, AttributeMap};
 use crate::audio::minecart::{MinecartSound, RidingMinecartSound};
 use crate::audio::{CATEGORY_PLAYERS, SoundRef};
-use crate::chat_component::ComponentText;
+use crate::chat_component::{Argument, Component, ComponentText, Content};
 use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
@@ -34,7 +34,7 @@ use crate::net::{DimensionInfo, NetworkEvent};
 use crate::particle::{ServerParticleKind, next_gaussian};
 use crate::physics::collision::CollisionWorld;
 use crate::physics::movement;
-use crate::player::interaction::BrushingWorld;
+use crate::player::interaction::{BrushingWorld, play_block_sound};
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::player::{LocalPlayer, brush};
@@ -580,6 +580,31 @@ fn block_break_effect(
         &game.chunk_store,
         &game.biome_climate,
     );
+}
+
+/// Vanilla `LevelEventHandler` case 1503: the fill sound and sixteen smoke
+/// puffs over the eye.
+fn end_portal_frame_fill_effect(
+    audio: &crate::audio::AudioEngine,
+    game: &mut GameState,
+    pos: crate::position::BlockPos,
+    camera_pos: glam::DVec3,
+) {
+    crate::player::interaction::play_end_portal_frame_fill(audio, pos);
+    for _ in 0..16 {
+        let at = glam::dvec3(
+            pos.x as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
+            pos.y as f64 + 0.8125,
+            pos.z as f64 + (5.0 + fastrand::f64() * 6.0) / 16.0,
+        );
+        game.particle_store.add_server_particle(
+            ServerParticleKind::Smoke,
+            false,
+            at,
+            glam::DVec3::ZERO,
+            camera_pos,
+        );
+    }
 }
 
 /// `LevelEventHandler` case 3008, a suspicious block brushed clean.
@@ -3968,6 +3993,14 @@ impl AppCore {
                         && let Some(state) = game.block_registry.block_state_table().try_state(data)
                     {
                         block_break_effect(&self.audio, game, pos, state);
+                    }
+                    if event_type == 1503 {
+                        end_portal_frame_fill_effect(
+                            &self.audio,
+                            game,
+                            pos,
+                            renderer.camera_render_position(),
+                        );
                     }
                     if event_type == BRUSHING_COMPLETED_EVENT
                         && let Some(state) = game.block_registry.block_state_table().try_state(data)
