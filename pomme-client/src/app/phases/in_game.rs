@@ -17,8 +17,9 @@ use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, Pl
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::mod_screens::{self, Beneath, ModScreen};
 use crate::app::phases::{Gfx, spawner};
-use crate::app::{TICK_RATE, input, mod_chat, mod_host, mod_hud};
-use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
+use crate::app::{input, mod_chat, mod_host, mod_hud};
+use crate::attribute::AttributeKind;
+use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, CATEGORY_WEATHER, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
@@ -67,7 +68,7 @@ use crate::renderer::pipelines::shaderpack::PackWorld;
 use crate::renderer::pipelines::sign_text::{SignFace, SignRenderInfo};
 use crate::renderer::{Renderer, SkyState, apply_look_delta, look_delta};
 use crate::resources::managers::ResourceManager;
-use crate::ui::chat::{ChatState, ChatUiAction};
+use crate::ui::chat::{ChatState, ChatUiAction, TooltipContext};
 use crate::ui::container::panel_at;
 use crate::ui::container_geometry::geometry;
 use crate::ui::death::{self, DeathAction};
@@ -82,8 +83,8 @@ use crate::world::block_entity::{decorated_pot_patterns, decorated_pot_transform
 use crate::world::block_entity_anim::BlockEntityAnimStore;
 use crate::world::chunk::ChunkStore;
 use crate::world::map_data::MapStore;
-use crate::world::tick_rate::TickRateManager;
 use crate::world::spawner::TrialSpawnerState;
+use crate::world::tick_rate::TickRateManager;
 
 /// The F3 "Mesh gate" line: among in-frustum columns, the sections drawn and
 /// those skipped as occluded (the per-section occlusion win). Kept as each
@@ -138,6 +139,7 @@ pub enum ContainerScreen {
     Stonecutter,
     CartographyTable,
     Merchant,
+    Lectern,
     /// A container a mod's layout describes, held in `OpenContainer::mod_menu`.
     Mod,
 }
@@ -168,7 +170,9 @@ impl ContainerScreen {
             MenuKind::Crafter3x3 => Self::Crafter,
             MenuKind::Smithing => Self::Smithing,
             MenuKind::Stonecutter => Self::Stonecutter,
+            MenuKind::CartographyTable => Self::CartographyTable,
             MenuKind::Merchant => Self::Merchant,
+            MenuKind::Lectern => Self::Lectern,
             _ => return None,
         })
     }
@@ -191,7 +195,9 @@ impl ContainerScreen {
             Self::Crafter => "minecraft:crafter",
             Self::Smithing => "minecraft:smithing",
             Self::Stonecutter => "minecraft:stonecutter",
+            Self::CartographyTable => "minecraft:cartography_table",
             Self::Merchant => "minecraft:merchant",
+            Self::Lectern => "minecraft:lectern",
             Self::Mod => return None,
         })
     }
@@ -214,6 +220,7 @@ impl ContainerScreen {
             Self::Stonecutter => ContainerKind::Stonecutter(None),
             Self::CartographyTable => ContainerKind::CartographyTable,
             Self::Merchant => ContainerKind::Merchant,
+            Self::Lectern => ContainerKind::Lectern,
             // The rules are the menu's own: see `OpenContainer::mod_menu`.
             Self::Mod => ContainerKind::Mod(&[]),
         }
@@ -3677,6 +3684,7 @@ fn run_ticks(
         }
         let local_player_was_removed = game.dead && game.player.death_animation_finished();
         core.tick_physics(&mut gfx.renderer, connection, game, frame);
+        let running = game.tick_rate.runs_normally();
         // `LocalPlayer.tick` returns before `super.tick()` until the client has
         // loaded, so the player's own baseTick state waits with it.
         if game.client_loaded && !local_player_was_removed {
@@ -3703,8 +3711,8 @@ fn run_ticks(
         // `ClientLevel.doAddParticle` and the explosion tracker measure from
         // the player, not from a view a mod may move.
         let camera_pos = game.gameplay_anchor(1.0);
-        // `PrimedTnt.tick`'s `SMOKE`, added during `tickEntities`.
-        for pos in game.non_living_store.take_smoke() {
+        // The particles entities add during `tickEntities`.
+        for particle in game.non_living_store.take_particles() {
             game.particle_store.add_server_particle(
                 particle.kind,
                 false,
@@ -3732,8 +3740,8 @@ fn run_ticks(
         if game.non_living_store.take_sky_flash() {
             game.sky_flash_time = SKY_FLASH_TIME;
         }
-        // `ClientLevel.tick`: the border and the time while the game runs, then the
-        // explosion tracker, after the entities.
+        // `ClientLevel.tick`: the border and the time while the game runs, then
+        // the explosion tracker, after the entities.
         if !(game.singleplayer && game.paused) {
             if running {
                 game.world_border.tick();
@@ -3763,8 +3771,10 @@ fn run_ticks(
             game.item_entity_store.tick_pickups();
             game.block_entity_anim.tick();
             game.chunk_store.block_entities.tick_client();
-            tick_spawners(game, gfx.renderer.camera_render_position());
-            tick_campfires(game, gfx.renderer.camera_render_position());
+            let spawner_anchor = game.gameplay_anchor(1.0);
+            tick_spawners(game, spawner_anchor);
+            let campfire_anchor = game.gameplay_anchor(1.0);
+            tick_campfires(game, campfire_anchor);
             crate::world::conduit::tick_conduits(
                 &mut game.chunk_store,
                 game.block_registry.block_state_table(),
@@ -3777,13 +3787,6 @@ fn run_ticks(
             play_trial_spawner_ambience(&core.audio, game);
             crate::app::core::tick_moving_pistons(game);
         }
-        game.particle_store
-            .tick(&game.chunk_store, game.block_registry.block_state_table());
-        game.block_entity_anim.tick();
-        game.chunk_store.block_entities.tick_client();
-        let spawner_anchor = game.gameplay_anchor(1.0);
-        tick_spawners(game, spawner_anchor);
-        crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
         core.audio.tick_in_game();
         crate::app::core::tick_elytra_winds(&core.audio, game);
@@ -3966,20 +3969,6 @@ pub fn update_game(
 
     game.drain_and_upload_meshes(&mut gfx.renderer);
 
-    // Sky time ticks unconditionally so it keeps flowing in menus.
-    core.time_tick_accumulator = (core.time_tick_accumulator + dt).min(1.0);
-    while core.time_tick_accumulator >= TICK_RATE {
-        // `ClientLevel.tick` moves the border before the time.
-        game.world_border.tick();
-        game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
-        game.clocks.tick(game.sky_state.game_time);
-        game.sync_day_time();
-        let anchor = game.gameplay_anchor(1.0);
-        game.sample_biomes(anchor);
-        game.environment_probe.tick(game.resolve_environment());
-        core.time_tick_accumulator -= TICK_RATE;
-    }
-
     if game.input_live() && game.chunk_load_bench.is_none() {
         // Vanilla `MouseHandler.handleAccumulatedMovement` turns the player
         // once per frame, outside the ticks; the same look then feeds the
@@ -4135,7 +4124,11 @@ pub fn update_game(
     // eye and view rotation, else the local player's. The sleeping lift stays
     // view-only, so the gameplay anchor skips it.
     let spectated = game.spectated();
-    let mut camera_pivot = Position::from(game.gameplay_anchor(partial_tick));
+    let camera_entity_partial = game.camera_entity.map_or(partial_tick, |id| {
+        game.tick_rate
+            .partial_tick(partial_tick, !frozen_entities.contains(&id))
+    });
+    let mut camera_pivot = Position::from(game.gameplay_anchor(camera_entity_partial));
     if spectated.is_none() {
         camera_pivot += glam::dvec3(0.0, first_person_lift, 0.0);
     }
@@ -4143,7 +4136,7 @@ pub fn update_game(
     view.position = camera_pivot;
     view.look_dir = game.player.look_dir;
     view.yaw_ease = game.rider_yaw_turn * (1.0 - partial_tick);
-    view.entity_look_dir = spectated.map(|e| e.view_look(partial_tick));
+    view.entity_look_dir = spectated.map(|e| e.view_look(camera_entity_partial));
     view.sleeping_look_dir = is_sleeping.then(|| {
         LookDirection::new(
             sleeping_direction
@@ -5515,6 +5508,39 @@ pub fn update_game(
                     }
                     frame.container
                 }
+                ContainerScreen::Lectern => {
+                    use winit::keyboard::KeyCode as Key;
+                    let modal_open = game.chat.has_pending_modal_prompt();
+                    let mut frame = crate::ui::lectern::build_lectern(
+                        &mut elements,
+                        sw,
+                        sh,
+                        gs,
+                        core.input.cursor_pos(),
+                        &crate::ui::lectern::LecternInput {
+                            left_pressed: input.left_pressed && !modal_open,
+                            right_pressed: input.right_pressed && !modal_open,
+                            left_arrow: core.input.key_just_pressed(Key::ArrowLeft) && !modal_open,
+                            right_arrow: core.input.key_just_pressed(Key::ArrowRight)
+                                && !modal_open,
+                        },
+                        &container.slots[0],
+                        container.data[0],
+                        crate::player::may_build(game.player.game_mode),
+                        user_properties::text_filtering_enabled(),
+                        &|spans, s| gfx.renderer.menu_spans_width(spans, s),
+                    );
+                    if frame.click_sound {
+                        core.audio.play_ui_sound("ui.button.click", 1.0, 1.0);
+                    }
+                    // `BookViewScreen.handleClickEvent`: a command closes the
+                    // container before it runs.
+                    if let Some(ClickEvent::RunCommand(_)) = &frame.click_event {
+                        frame.container.clicked_outside = true;
+                    }
+                    book_click = frame.click_event;
+                    frame.container
+                }
                 ContainerScreen::Mod => {
                     let (menu, (panel, background, widgets)) = container
                         .mod_menu
@@ -6715,6 +6741,9 @@ pub fn update_game(
             camera_len,
         )
     };
+    for owner in head_owners {
+        core.request_head(owner);
+    }
     let (mod_model_renders, camera_mod_models) = if benchmark_running {
         (Vec::new(), 0)
     } else {
@@ -8433,7 +8462,8 @@ fn entity_extras(
             ..Default::default()
         },
         EntityKind::Wither => wither_extras(e, alpha),
-        // `GhastRenderer.getTextureLocation` and `VexRenderer.getTextureLocation`.
+        // `GhastRenderer.getTextureLocation` and
+        // `VexRenderer.getTextureLocation`.
         EntityKind::Ghast | EntityKind::Vex => EntityExtras {
             variant_index: e.is_charging as u32,
             ..Default::default()
@@ -9476,12 +9506,13 @@ mod tests {
     use pomme_registry::builtin::{EntityKind, ItemKind};
 
     use super::{
-        MeshGate, clamp_rider_yaw, detached_distance, has_red_overlay, scroll_wheel, section_bit,
-        section_bits, tick_block_light_flicker, ticks_to_run, turned_player_look, vehicle_chain,
+        MeshGate, clamp_rider_yaw, detached_distance, has_red_overlay, jumpable_vehicle_cooldown,
+        scroll_wheel, section_bit, section_bits, tick_block_light_flicker, ticks_to_run,
+        turned_player_look, vehicle_chain,
     };
-    use crate::app::TICK_RATE;
     use crate::app::input::LookDelta;
-    use crate::entity::components::LookDirection;
+    use crate::entity::LivingEntity;
+    use crate::entity::components::{LookDirection, Position};
 
     /// The chain climbs from a rider to its root vehicle, and a loop stops
     /// after as many steps as there are riders.

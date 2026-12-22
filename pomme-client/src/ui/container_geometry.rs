@@ -37,6 +37,7 @@ const SMITHING_SLOTS: [(i32, i32); 4] = [(8, 48), (26, 48), (44, 48), (98, 48)];
 const STONECUTTER_SLOTS: [(i32, i32); 2] = [(20, 33), (143, 33)];
 const MERCHANT_SLOTS: [(i32, i32); 3] = [(136, 37), (162, 37), (220, 37)];
 const ENCHANTMENT_SLOTS: [(i32, i32); 2] = [(15, 47), (35, 47)];
+const CARTOGRAPHY_SLOTS: [(i32, i32); 3] = [(15, 15), (15, 52), (145, 39)];
 const CRAFTING_RESULT: (i32, i32) = (124, 35);
 const CRAFTING_GRID: (i32, i32) = (30, 17);
 const CRAFTER_GRID: (i32, i32) = (26, 17);
@@ -148,7 +149,7 @@ fn inventory(first: u16, origin: (i32, i32)) -> (Vec<PlacedSlot>, [i32; 4]) {
 /// for a mod's container, whose layout the mod gave.
 pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
     let title = match kind {
-        ContainerKind::Player | ContainerKind::Mod(_) => return None,
+        ContainerKind::Player | ContainerKind::Lectern | ContainerKind::Mod(_) => return None,
         ContainerKind::CraftingTable => {
             TitlePlace::At(CRAFTING_TABLE_TITLE.0, CRAFTING_TABLE_TITLE.1)
         }
@@ -163,10 +164,17 @@ pub fn geometry(kind: ContainerKind) -> Option<ContainerGeometry> {
         ContainerKind::Chest { .. }
         | ContainerKind::ShulkerBox
         | ContainerKind::Enchantment
+        | ContainerKind::CartographyTable
         | ContainerKind::Hopper => TitlePlace::At(DEFAULT_TITLE.0, DEFAULT_TITLE.1),
     };
     let (width, height, contents, inventory_origin) = match kind {
-        ContainerKind::Player | ContainerKind::Mod(_) => return None,
+        ContainerKind::Player | ContainerKind::Lectern | ContainerKind::Mod(_) => return None,
+        ContainerKind::CartographyTable => (
+            PANEL_WIDTH,
+            STANDARD_HEIGHT,
+            listed(0, &CARTOGRAPHY_SLOTS),
+            STANDARD_INVENTORY,
+        ),
         ContainerKind::CraftingTable => {
             let mut slots = listed(0, &[CRAFTING_RESULT]);
             slots.extend(grid(1, CRAFTING_GRID, 3, 9));

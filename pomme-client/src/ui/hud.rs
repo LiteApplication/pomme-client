@@ -2070,6 +2070,16 @@ fn facing(y_rot_deg: f32) -> (&'static str, &'static str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_fire_overlay_sits_in_the_lower_half_of_the_view() {
+        let [right, left] = fire_overlay_quads(1280.0, 720.0, 70f32.to_radians());
+        let min_y = |quad: &[[f32; 2]; 4]| quad.iter().map(|c| c[1]).fold(f32::MAX, f32::min);
+        let center_x = |quad: &[[f32; 2]; 4]| quad.iter().map(|c| c[0]).sum::<f32>() / 4.0;
+        assert!(min_y(&right) > 0.0 && min_y(&left) > 0.0);
+        assert!(center_x(&right) > 640.0 && center_x(&left) < 640.0);
+        assert!(((center_x(&right) - 640.0) + (center_x(&left) - 640.0)).abs() < 1.0);
+    }
+
     fn draw_hearts(
         hardcore: bool,
         health: f32,

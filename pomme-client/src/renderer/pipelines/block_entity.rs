@@ -46,6 +46,141 @@ pub struct BlockEntityRenderInfo {
     pub pot: Option<PotRender>,
 }
 
+/// `ConduitRenderState`, with the camera the eye faces.
+pub struct ConduitRender {
+    pub is_active: bool,
+    /// `activeRotation`, in radians.
+    pub active_rotation: f32,
+    pub anim_time: f32,
+    pub tick_count: i32,
+    pub is_hunting: bool,
+    pub camera_orientation: glam::Mat3,
+}
+
+/// One draw of the conduit, its matrix block-local.
+struct ConduitPart {
+    model: ConduitModel,
+    texture: ConduitTexture,
+    matrix: glam::Mat4,
+}
+
+/// `ConduitRenderer.submit`'s draws, in order.
+fn conduit_parts(conduit: &ConduitRender) -> Vec<ConduitPart> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    use crate::physics::movement::mth_sin;
+
+    let part = |model, texture, matrix| ConduitPart {
+        model,
+        texture,
+        matrix,
+    };
+    let center = glam::Vec3::splat(0.5);
+    if !conduit.is_active {
+        let turn = glam::Mat4::from_rotation_y(conduit.active_rotation.to_radians());
+        return vec![part(
+            ConduitModel::Shell,
+            ConduitTexture::Shell,
+            glam::Mat4::from_translation(center) * turn,
+        )];
+    }
+    let mut bob = mth_sin(conduit.anim_time * 0.1) / 2.0 + 0.5;
+    bob = bob * bob + bob;
+    let float_center = glam::Vec3::new(0.5, 0.3 + bob * 0.2, 0.5);
+    let axis = glam::Vec3::new(0.5, 1.0, 0.5).normalize();
+    let (wind_texture, wind_turn) = match conduit.tick_count / 66 % 3 {
+        1 => (
+            ConduitTexture::VerticalWind,
+            glam::Mat4::from_rotation_x(FRAC_PI_2),
+        ),
+        2 => (ConduitTexture::Wind, glam::Mat4::from_rotation_z(FRAC_PI_2)),
+        _ => (ConduitTexture::Wind, glam::Mat4::IDENTITY),
+    };
+    let wind = |matrix| part(ConduitModel::Wind, wind_texture, matrix);
+    let eye_texture = if conduit.is_hunting {
+        ConduitTexture::OpenEye
+    } else {
+        ConduitTexture::ClosedEye
+    };
+    vec![
+        part(
+            ConduitModel::Cage,
+            ConduitTexture::Cage,
+            glam::Mat4::from_translation(float_center)
+                * glam::Mat4::from_axis_angle(axis, conduit.active_rotation),
+        ),
+        wind(glam::Mat4::from_translation(center) * wind_turn),
+        wind(
+            glam::Mat4::from_translation(center)
+                * glam::Mat4::from_scale(glam::Vec3::splat(0.875))
+                * glam::Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::XYZ, PI, 0.0, PI)),
+        ),
+        part(
+            ConduitModel::Eye,
+            eye_texture,
+            glam::Mat4::from_translation(float_center)
+                * glam::Mat4::from_scale(glam::Vec3::splat(0.5))
+                * glam::Mat4::from_quat(glam::Quat::from_mat3(&conduit.camera_orientation))
+                * glam::Mat4::from_rotation_z(PI)
+                * glam::Mat4::from_rotation_y(PI)
+                * glam::Mat4::from_scale(glam::Vec3::splat(4.0 / 3.0)),
+        ),
+    ]
+}
+
+/// `info`'s block corner, relative to `anchor`.
+fn block_matrix(info: &BlockEntityRenderInfo, anchor: glam::DVec3) -> glam::Mat4 {
+    glam::Mat4::from_translation((info.pos.corner() - anchor).as_vec3())
+}
+
+/// The crumbling overlay of the block entities that submit their own.
+// TODO: the other kinds.
+pub fn crumbling(
+    info: &BlockEntityRenderInfo,
+    anchor: glam::DVec3,
+) -> Vec<block_overlay::OverlayVertex> {
+    let origin = (info.pos.corner() - anchor).as_vec3().to_array();
+    let mut vertices = Vec::new();
+    if let Some(conduit) = &info.conduit {
+        // Only the shell and the cage are passed `breakProgress`.
+        let models = block_entity_model::bake_conduit_models();
+        for part in conduit_parts(conduit) {
+            if matches!(part.model, ConduitModel::Shell | ConduitModel::Cage) {
+                let model = &models[part.model as usize].vertices;
+                block_overlay::push_model_triangles(&mut vertices, model, part.matrix, origin);
+            }
+        }
+    } else if let (Some(_), Some((kind, placement))) = (info.skull_animation, info.placement) {
+        let model = block_entity_model::bake_skull_model(SkullKind::ALL[kind as usize]);
+        let transforms = model.compute_part_transforms(&part_anim(info, &model));
+        for (&(start, count), transform) in model.part_ranges.iter().zip(transforms) {
+            let part = &model.vertices[start as usize..(start + count) as usize];
+            block_overlay::push_model_triangles(&mut vertices, part, placement * transform, origin);
+        }
+    }
+    vertices
+}
+
+/// Indexes [`CONDUIT_TEXTURES`].
+#[derive(Clone, Copy)]
+enum ConduitTexture {
+    Shell,
+    Cage,
+    Wind,
+    VerticalWind,
+    ClosedEye,
+    OpenEye,
+}
+
+/// Indexes `bake_conduit_models`.
+#[derive(Clone, Copy)]
+enum ConduitModel {
+    Shell,
+    Cage,
+    Wind,
+    Eye,
+}
+
 /// A block drawn by an animated model of a mod.
 pub struct ModModelRender {
     pub pos: BlockPos,
@@ -865,6 +1000,26 @@ impl BlockEntityPipeline {
         }
         self.draw_pot_sides(pass, frame, anchor, items);
         self.draw_banner_patterns(pass, frame, anchor, items);
+    }
+
+    /// `ConduitRenderer.submit`.
+    fn draw_conduit(
+        &self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        anchor: glam::DVec3,
+        entry: &KindEntry,
+        info: &BlockEntityRenderInfo,
+        conduit: &ConduitRender,
+    ) {
+        let block = block_matrix(info, anchor);
+        for part in conduit_parts(conduit) {
+            let (start, count) = entry.models[part.model as usize].part_ranges[0];
+            let sprite = &self.conduit_sprites[part.texture as usize];
+            self.bind_texture(pass, frame, sprite.shown().set);
+            push_part(pass, block * part.matrix, WHITE_TINT, info.light);
+            pass.draw(count, 1, start, 0);
+        }
     }
 
     /// The mods' animated models, each part at its rest pose and the pose its

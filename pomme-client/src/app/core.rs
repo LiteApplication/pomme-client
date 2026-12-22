@@ -40,14 +40,15 @@ use crate::dirs::DataDirs;
 use crate::discord::DiscordPresence;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::entity::minecart::is_minecart;
-use crate::entity::{living_entity_aabb, ravager};
 use crate::entity::ridden::Rider;
-use crate::entity::{camel, horse, is_camel, is_equine};
+use crate::entity::{camel, horse, is_camel, is_equine, living_entity_aabb, ravager};
 use crate::net::connection::ConnectionHandle;
 use crate::net::{DimensionInfo, MenuId, NetworkEvent};
+use crate::particle::{ServerParticleKind, next_gaussian};
+use crate::physics::collision::CollisionWorld;
 use crate::physics::movement;
-use crate::player::LocalPlayer;
 use crate::player::exhaustion::Travel;
+use crate::player::interaction::{BrushingWorld, play_block_sound};
 use crate::player::skin::{self, SkinData};
 use crate::player::tab_list::{PlayerChatValidation, TabList};
 use crate::player::{LocalPlayer, brush};
@@ -362,8 +363,8 @@ pub(crate) fn tick_moving_pistons(game: &mut GameState) {
     let tick = level.game.tick_count;
     crate::world::piston::tick(&mut level, |level, pos, piston, new_progress| {
         let game = &mut *level.game;
-        // TODO: vanilla's client also moves the items, projectiles and other entities
-        // in the way.
+        // TODO: vanilla's client also moves the items, projectiles and other
+        // entities in the way.
         let world = crate::physics::collision::CollisionWorld::with_block_entities(
             &game.chunk_store,
             game.block_registry.block_state_table(),
@@ -4126,12 +4127,12 @@ impl AppCore {
                     pos,
                     data,
                 } => {
-                    // Vanilla `LevelEventHandler` case 2001 (block break) and 1009
-                    // (fire extinguished). The server excludes the breaking player from the
-                    // broadcast; the local break's effects come from
-                    // `predict_destroy`. TODO: the other level events.
-                    // 1010/1011 (jukebox start/stop) only notify nearby
-                    // entities so far. TODO: the song itself and the
+                    // Vanilla `LevelEventHandler` case 2001 (block break) and
+                    // 1009 (fire extinguished). The server excludes the
+                    // breaking player from the broadcast; the local break's
+                    // effects come from `predict_destroy`. TODO: the other
+                    // level events. 1010/1011 (jukebox start/stop) only notify
+                    // nearby entities so far. TODO: the song itself and the
                     // now-playing HUD line.
                     if event_type == 1010 || event_type == 1011 {
                         game.entity_store
@@ -4872,15 +4873,36 @@ impl AppCore {
             self.tick_remote_entities(game);
         }
         game.position_remote_riders();
-        let anchor = game.gameplay_anchor(1.0);
-        super::sniffer::tick(&mut self.audio, game, anchor);
-        super::ender_dragon::tick(&self.audio, game);
-        super::illusioner::tick(&self.audio, game);
-        super::phantom::tick(&self.audio, game);
-        super::guardian::tick(&self.audio, game);
-        super::warden::tick(&self.audio, game);
-        super::copper_golem::tick(&self.audio, game);
-        panda_eating_particles(game, anchor);
+        if game.tick_rate.runs_normally() {
+            let anchor = game.gameplay_anchor(1.0);
+            super::sniffer::tick(&mut self.audio, game, anchor);
+            super::ender_dragon::tick(&self.audio, game);
+            super::illusioner::tick(&self.audio, game);
+            super::phantom::tick(&self.audio, game);
+            super::guardian::tick(&self.audio, game);
+            super::warden::tick(&self.audio, game);
+            super::breeze::tick(&mut self.audio, game, anchor);
+            super::copper_golem::tick(&self.audio, game);
+            panda_eating_particles(game, anchor);
+        }
+    }
+
+    /// `EvokerFangs.handleEntityEvent`'s event 4: the bite and its sound, a
+    /// local one at the fangs unless they're silent.
+    fn start_fangs_attack(&self, game: &mut GameState, id: i32) {
+        let Some(pos) = game.non_living_store.start_fangs_attack(id) else {
+            return;
+        };
+        if !game.silent_entities.contains(&id) {
+            self.audio.play_world_sound(
+                &crate::audio::SoundRef::event("entity.evoker_fangs.attack"),
+                crate::audio::CATEGORY_NEUTRAL,
+                pos,
+                1.0,
+                fastrand::f32() * 0.2 + 0.85,
+                fastrand::u64(..),
+            );
+        }
     }
 
     /// The creaking's and warden's entity `event`, and the sound the creaking
@@ -5929,11 +5951,11 @@ mod tests {
     use super::{
         CHUNK_PACKET_BUDGET, CursorOp, DeathRoute, HeadProfile, MENU_REPEAT_DELAY,
         MENU_REPEAT_INTERVAL, RepeatStepper, accepted_player_chat_tag, cursor_step, death_route,
-        resolve_corrected_look, resolve_head_profile, resolve_player_position_correction,
-        serverbound_player_input, sync_living_attribute_mirrors, sync_player_attribute_mirrors,
-        sync_respawn_attributes,
+        dismount_hint, resolve_corrected_look, resolve_head_profile,
+        resolve_player_position_correction, serverbound_player_input,
+        sync_living_attribute_mirrors, sync_player_attribute_mirrors, sync_respawn_attributes,
     };
-    use crate::app::input::{InputState, gamepad_movement_axes, player_input_state};
+    use crate::app::input::{InputState, KeyBindings, gamepad_movement_axes, player_input_state};
     use crate::attribute::{
         AttributeKind, AttributeMap, AttributeModifier, AttributeModifierOperation,
         AttributeSnapshot,

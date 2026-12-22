@@ -1146,10 +1146,31 @@ impl InteractionState {
             // eating at the ground works.
             let result = match (result, held.stack) {
                 (UseResult::Fail, _) => return false,
-                (UseResult::Pass, Some(stack)) if !entity_use.spectator => self.use_item(
-                    mods, sender, audio, &world, player_pos, eye_pos, look, hand, stack, held,
-                    food, creative, effects,
-                ),
+                (UseResult::Pass, Some(stack)) if !entity_use.spectator => {
+                    let bucket_world = BucketWorld {
+                        table: block_registry.block_state_table(),
+                        chunks,
+                        sneaking,
+                        creative,
+                        water_evaporates: entity_use.water_evaporates,
+                    };
+                    self.use_item(
+                        mods,
+                        sender,
+                        audio,
+                        &world,
+                        player_pos,
+                        eye_pos,
+                        look,
+                        hand,
+                        stack,
+                        held,
+                        food,
+                        creative,
+                        bucket_world,
+                        effects,
+                    )
+                }
                 (result, _) => result,
             };
             if let UseResult::Success { swing } = result {
@@ -1215,6 +1236,7 @@ impl InteractionState {
             place_block,
             held,
             item_tags,
+            sneaking,
             suppress_block_use,
             blocking_intent,
             player_pos,
@@ -1248,6 +1270,7 @@ impl InteractionState {
         place_block: Option<BlockState>,
         held: Option<&ItemStackData>,
         item_tags: &ItemTags,
+        sneaking: bool,
         suppress_block_use: bool,
         blocking_intent: bool,
         player_pos: DVec3,
@@ -1271,7 +1294,7 @@ impl InteractionState {
                     == Some(BlockEntityKind::Shelf)
                 && let Some(result) = shelf_use(data, hit, hand, held)
             {
-                return result;
+                return Ok(result);
             }
             let main_hand = hand == InteractionHand::MainHand;
             if main_hand && use_succeeds(id) {
@@ -1330,11 +1353,11 @@ impl InteractionState {
             && let Some(fire) = FireItem::of(stack.kind)
         {
             let table = block_registry.block_state_table();
-            return if use_fire_item(fire, table, chunks, audio, hit) {
+            return Ok(if use_fire_item(fire, table, chunks, audio, hit) {
                 UseResult::Success { swing: true }
             } else {
                 UseResult::Fail
-            };
+            });
         }
         // TODO: other `Item.useOn` successes (axes, shovels, flint and steel,
         // bone meal, paintings, ...) pass here and fall through to `useItem`.
@@ -1354,9 +1377,24 @@ impl InteractionState {
             return Ok(result);
         }
         if place_block.is_none() {
-            return Ok(UseResult::Pass);
+            let placed = held.is_some_and(|stack| {
+                predict_place_sound(
+                    block_registry.block_state_table(),
+                    audio,
+                    hit,
+                    stack,
+                    chunks,
+                    sneaking,
+                    player_aabb,
+                )
+            });
+            return Ok(if placed {
+                UseResult::Success { swing: true }
+            } else {
+                UseResult::Pass
+            });
         }
-        let pos = placement_pos(
+        let pos = clicked_pos(
             hit,
             held.is_some_and(|stack| replaces_clicked(data, stack, hit, suppress_block_use)),
         );
@@ -1433,11 +1471,10 @@ impl InteractionState {
             return success;
         }
         if stack.kind == ItemKind::EnderEye && target_id == "end_portal_frame" {
-            let frame = world.chunks.get_block_state(
-                hit.block_pos.x,
-                hit.block_pos.y,
-                hit.block_pos.z,
-            );
+            let frame =
+                world
+                    .chunks
+                    .get_block_state(hit.block_pos.x, hit.block_pos.y, hit.block_pos.z);
             if world.table.block_state_data(frame).properties().get("eye") == Some("false") {
                 return success;
             }
@@ -2967,11 +3004,8 @@ fn clip_blocks(
         if block_state_data.is_air() {
             return None;
         }
-        let outline = block_shape::outline_shape_holding_data(block_state_data, held_item);
-        let shape_offset =
-            block_state_data.outline_shape_position(block_pos.x, block_pos.y, block_pos.z);
-        let (hit_point, face, inside) =
-            clip_shape_inside(origin, reach_end, shape_offset, outline)?;
+        let (boxes, shape_offset) = shape(block_state_data, block_pos);
+        let (hit_point, face, inside) = clip_shape_inside(origin, reach_end, shape_offset, boxes)?;
         Some(BlockHitResult {
             block_pos,
             face,
@@ -3176,7 +3210,7 @@ fn slab_replaced(slab_type: Option<&str>, holds_clicked: bool, hit: BlockHitResu
 
 /// Vanilla `BlockPlaceContext.getClickedPos`: where a block placed on `hit`
 /// goes, the clicked block's own cell when that is replaced.
-fn placement_pos(hit: BlockHitResult, replaces_clicked: bool) -> BlockPos {
+fn clicked_pos(hit: BlockHitResult, replaces_clicked: bool) -> BlockPos {
     if replaces_clicked {
         hit.block_pos
     } else {
@@ -3256,7 +3290,6 @@ struct PlaceClick {
 }
 
 const STACK_LIMIT: u32 = 4;
-const MAX_SNOW_LAYERS: u32 = 8;
 const VINE_FACES: [&str; 5] = ["up", "north", "east", "south", "west"];
 const MULTIFACE_FACES: [&str; 6] = ["up", "down", "north", "east", "south", "west"];
 /// The count of every block that stacks in `SegmentableBlock.canBeReplaced`,
@@ -3354,11 +3387,7 @@ fn placement_pos(
         sneaking,
     };
     let replacing_clicked = can_be_replaced(name, state_at(hit.block_pos), click, true);
-    let pos = if replacing_clicked {
-        hit.block_pos
-    } else {
-        hit.block_pos.relative(hit.face)
-    };
+    let pos = clicked_pos(hit, replacing_clicked);
     let target = state_at(pos);
     let placed = table.block_state_data(default);
     let room = replacing_clicked || target.is_air() || can_be_replaced(name, target, click, false);
@@ -4026,6 +4055,7 @@ mod tests {
             block_pos: CLICKED,
             face,
             hit_point: dvec3(1.5, hit_y, 1.5),
+            inside: false,
         };
         let far = Aabb::new(dvec3(10.0, 64.0, 10.0), dvec3(10.6, 65.8, 10.6));
         placement_pos(table, &chunks, hit, held, sneaking, far)
@@ -4427,6 +4457,7 @@ mod tests {
             block_pos: BlockPos::new(3, 64, 5),
             face: facing,
             hit_point: at + BlockPos::new(3, 64, 5).corner(),
+            inside: false,
         }
     }
 
@@ -4915,8 +4946,8 @@ mod tests {
             &stick,
             false
         ));
-        assert_eq!(placement_pos(hit, true), BlockPos::new(1, 64, 1));
-        assert_eq!(placement_pos(hit, false), BlockPos::new(1, 65, 1));
+        assert_eq!(clicked_pos(hit, true), BlockPos::new(1, 64, 1));
+        assert_eq!(clicked_pos(hit, false), BlockPos::new(1, 65, 1));
     }
 
     /// Vanilla `VoxelShape.clip` reports the inside case at the probe point,

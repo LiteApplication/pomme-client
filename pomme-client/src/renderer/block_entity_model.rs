@@ -6,6 +6,7 @@ use super::entity_model::{
     PartAnim, bake_model, bake_model_y_up, generate_cube_vertices,
 };
 use crate::physics::movement::DEG_TO_RAD;
+use crate::resources::{ResourceId, resource_id};
 
 /// Shulker box, closed state. Matches vanilla `ShulkerModel`: a 16x12x16 lid
 /// stacked on a 16x8x16 base, with the lid's bottom flush against the base's

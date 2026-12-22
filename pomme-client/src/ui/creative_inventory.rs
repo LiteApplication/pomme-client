@@ -721,10 +721,13 @@ pub fn build_creative_inventory(
                                     && carried.is_same_item_and_components(clicked)
                                 {
                                     // Left-click the same item: grow the
-                                    // carried stack up to its max. A different
-                                    // item or empty cell discards it (stays
-                                    // empty).
-                                    if carried.count < carried.default_max_stack_size() {
+                                    // carried stack by one, or to its max with
+                                    // Shift. A different item or empty cell
+                                    // discards it (stays empty).
+                                    let max = carried.default_max_stack_size();
+                                    if shift {
+                                        carried.count = max;
+                                    } else if carried.count < max {
                                         carried.count += 1;
                                     }
                                     state.cursor_item = ItemStack::Present(carried);
@@ -733,7 +736,7 @@ pub fn build_creative_inventory(
                             ItemStack::Empty => {
                                 if let ItemStack::Present(data) = &item {
                                     let count = if shift {
-                                        data.kind.max_stack_size()
+                                        data.default_max_stack_size()
                                     } else {
                                         data.count
                                     };
@@ -2201,7 +2204,7 @@ mod tests {
         let ItemStack::Present(carried) = state.cursor_item.clone() else {
             panic!("expected a carried stack");
         };
-        let max = carried.kind.max_stack_size();
+        let max = carried.default_max_stack_size();
         assert_eq!(carried.count, max);
 
         state.cursor_item = stack_with_count(&carried, 1);

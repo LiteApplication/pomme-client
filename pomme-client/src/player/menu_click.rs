@@ -7,7 +7,7 @@
 use pomme_item::components::{BundleContents, EquipmentSlot, Equippable};
 use pomme_item::{ItemStack, ItemStackData};
 use pomme_mods::{INVENTORY_TARGET, SlotRule};
-use pomme_registry::builtin::ItemKind;
+use pomme_registry::builtin::{DataComponentKind, ItemKind};
 
 use crate::player::click::{
     ClickOperation, PickupAllClick, PickupClick, QuickCraftKind, QuickMoveClick, ThrowClick,
@@ -192,6 +192,9 @@ pub enum ContainerKind<'a> {
     Stonecutter(Option<&'a RecipeBookState>),
     /// The trading menu: two payments, the result, then the inventory.
     Merchant,
+    /// The lectern's book, the only slot; the menu has no inventory.
+    Lectern,
+    CartographyTable,
     /// A mod's container: the rules of its slots, then the inventory.
     Mod(&'a [SlotRule]),
 }
@@ -210,6 +213,7 @@ impl ContainerKind<'_> {
             Self::Smithing(_) => 40,
             Self::Stonecutter(_) => 38,
             Self::Merchant => 39,
+            Self::Lectern => 1,
             Self::Mod(rules) => rules.len() + 36,
         }
     }
@@ -228,6 +232,7 @@ impl ContainerKind<'_> {
             Self::Smithing(_) => 4,
             Self::Stonecutter(_) => 2,
             Self::Merchant => 3,
+            Self::Lectern => 1,
             Self::Mod(rules) => rules.len(),
         }
     }
@@ -249,6 +254,8 @@ impl ContainerKind<'_> {
     pub fn can_take_for_pick_all(self, slot: u16) -> bool {
         !(matches!(self, Self::Player | Self::CraftingTable) && slot == 0
             || matches!(self, Self::Stonecutter(_)) && usize::from(slot) == STONECUTTER_RESULT_SLOT
+            || matches!(self, Self::CartographyTable)
+                && usize::from(slot) == CARTOGRAPHY_RESULT_SLOT
             || matches!(self, Self::Merchant)
             || self.take_only(usize::from(slot)))
     }
@@ -380,6 +387,9 @@ impl ContainerKind<'_> {
             (Self::Smithing(_), SMITHING_RESULT_SLOT) => false,
             (Self::Stonecutter(_), STONECUTTER_RESULT_SLOT) => false,
             (Self::Merchant, MERCHANT_RESULT_SLOT) => false,
+            (Self::CartographyTable, 0) => item.has_component(DataComponentKind::MapId),
+            (Self::CartographyTable, 1) => cartography_additional(item.kind),
+            (Self::CartographyTable, CARTOGRAPHY_RESULT_SLOT) => false,
             (Self::Mod(_), _) if self.take_only(s) => false,
             (Self::Player, ARMOR_START..ARMOR_END) => {
                 worn_slot(item) == Some(ARMOR_EQUIPMENT[s - ARMOR_START])

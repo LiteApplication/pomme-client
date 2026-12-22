@@ -303,11 +303,6 @@ impl BlockStateData {
         &self.properties
     }
 
-    /// Vanilla `BlockStateBase.canBeReplaced()`.
-    pub(crate) fn is_replaceable(&self) -> bool {
-        self.replaceable.unwrap_or(false)
-    }
-
     pub(crate) fn is_air(&self) -> bool {
         self.is_air
     }
