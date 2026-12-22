@@ -24,7 +24,7 @@ use crate::draw::{
     HudDrawn, HudFrame, ItemView, PlayerView, TooltipLine, limit_hud, limit_tooltip,
 };
 use crate::events::ModEvent;
-use crate::frames::FrameFilter;
+use crate::frames::{FrameFilter, FrameTargets};
 use crate::gate::{Grants, ServerEndpoint};
 use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
 use crate::imports::{self, KeyState, ModKeys};
@@ -1137,6 +1137,7 @@ pub struct ModHost {
     mods: Vec<LoadedMod>,
     inactive: Vec<InactiveMod>,
     inactive_settings: HashMap<String, ModSettings>,
+    frames: FrameFilter,
     failures: Vec<LoadFailure>,
     start_order: Vec<String>,
     order: ModOrder,
@@ -1198,6 +1199,7 @@ impl ModHost {
             mods: Vec::new(),
             inactive: Vec::new(),
             inactive_settings: HashMap::new(),
+            frames: FrameFilter::default(),
             failures,
             start_order: packages
                 .iter()
@@ -1448,6 +1450,7 @@ impl ModHost {
             .map(|hook| (hook, self.sorted(Some(hook))))
             .collect();
         self.lifecycle_chain = self.sorted(None);
+        self.refresh_frames();
     }
 
     /// Indices of the mods that subscribe to `hook` (all mods for `None`),
@@ -1465,7 +1468,30 @@ impl ModHost {
                     .priority(loaded.id(), &loaded.package.manifest.priority, hook);
             (Reverse(priority), self.order.pin_rank(loaded.id()), index)
         });
-        indices
+        self.after_dependencies(indices)
+    }
+
+    /// Puts each mod behind the mods it requires or suggests, keeping the
+    /// priority order otherwise: the mod first in line goes next unless one
+    /// of its dependencies still waits, which then goes first.
+    fn after_dependencies(&self, mut waiting: Vec<usize>) -> Vec<usize> {
+        let mut ordered = Vec::with_capacity(waiting.len());
+        while !waiting.is_empty() {
+            let mut next = 0;
+            for _ in 0..waiting.len() {
+                let manifest = &self.mods[waiting[next]].package.manifest;
+                let Some(dependency) = waiting.iter().position(|&other| {
+                    let id = self.mods[other].id();
+                    other != waiting[next]
+                        && (manifest.depends.contains_key(id) || manifest.suggests.contains_key(id))
+                }) else {
+                    break;
+                };
+                next = dependency;
+            }
+            ordered.push(waiting.remove(next));
+        }
+        ordered
     }
 
     fn run_hook(&mut self, hook: Hook, mut call: impl FnMut(&mut LoadedMod)) {
@@ -1493,17 +1519,25 @@ impl ModHost {
             .filter(move |loaded| loaded.wants(hook))
     }
 
-    /// What the connection needs to show the frames hooks' mods its frames,
-    /// or `None` when no enabled mod has one.
+    /// What the connection needs to show the frames hooks' mods its frames.
+    /// The filter follows the mods from then on: it is updated whenever they
+    /// load, reload, turn off or on.
     #[must_use]
-    pub fn frame_filter(&self) -> Option<FrameFilter> {
+    pub fn frame_filter(&self) -> FrameFilter {
+        self.refresh_frames();
+        self.frames.clone()
+    }
+
+    fn refresh_frames(&self) {
         let targets = |hook| {
             self.chained(hook)
                 .filter_map(|loaded| loaded.workers.as_ref()?.frame_target(loaded.id()))
                 .collect::<Vec<_>>()
         };
-        let (inbound, outbound) = (targets(Hook::FramesIn), targets(Hook::FramesOut));
-        (!inbound.is_empty() || !outbound.is_empty()).then(|| FrameFilter::new(inbound, outbound))
+        self.frames.set(FrameTargets::new(
+            targets(Hook::FramesIn),
+            targets(Hook::FramesOut),
+        ));
     }
 
     /// The enabled mods in the order lifecycle calls reach them (the order of
@@ -3992,7 +4026,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_order_breaks_ties_but_a_priority_beats_it() {
+    fn dependency_order_breaks_ties_and_a_priority_only_pulls_the_dependency_along() {
         let dir = tempfile::tempdir().unwrap();
         let make = |extra: &str| {
             vec![
@@ -4007,7 +4041,7 @@ mod tests {
             dir.path(),
             make(r#","depends":{"zz":"*"},"priority":{"default":5}"#),
         );
-        assert_eq!(chain_of(&host, Hook::BuildView), ["aa", "mm", "zz"]);
+        assert_eq!(chain_of(&host, Hook::BuildView), ["zz", "aa", "mm"]);
     }
 
     #[test]

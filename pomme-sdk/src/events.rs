@@ -2,7 +2,7 @@
 //! `#[lifecycle(register)]`, and run in phase order when the host calls the
 //! mod.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::bindings::exports::pomme::mods::events::Event as WireEvent;
 pub use crate::bindings::exports::pomme::mods::events::{
@@ -43,9 +43,20 @@ const HANDLED_HOOKS: [&str; 12] = [
     HOOK_SOUND,
 ];
 
+/// What `register` returns, to take the listener out again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenerId(u32);
+
+impl ListenerId {
+    /// The id of a registration that was refused.
+    pub const NONE: Self = Self(u32::MAX);
+}
+
 struct Entry<L> {
+    id: ListenerId,
     phase: Identifier,
     listener: L,
+    removed: Cell<bool>,
 }
 
 /// The listeners of one event, in the order they run: by phase, then by
@@ -54,6 +65,7 @@ pub struct Registry<L> {
     entries: Vec<Entry<L>>,
     orderings: Vec<(Identifier, Identifier)>,
     order: Vec<usize>,
+    next_id: u32,
 }
 
 impl<L> Registry<L> {
@@ -63,12 +75,33 @@ impl<L> Registry<L> {
             entries: Vec::new(),
             orderings: Vec::new(),
             order: Vec::new(),
+            next_id: 0,
         }
     }
 
-    pub(crate) fn add(&mut self, phase: Identifier, listener: L) {
-        self.entries.push(Entry { phase, listener });
+    pub(crate) fn add(&mut self, phase: Identifier, listener: L) -> ListenerId {
+        self.entries.retain(|entry| !entry.removed.get());
+        let id = ListenerId(self.next_id);
+        self.next_id += 1;
+        self.entries.push(Entry {
+            id,
+            phase,
+            listener,
+            removed: Cell::new(false),
+        });
         self.reorder();
+        id
+    }
+
+    /// Stops a listener from running again, also while the event runs.
+    pub(crate) fn remove(&self, id: ListenerId) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id && !entry.removed.get())
+            .is_some_and(|entry| {
+                entry.removed.set(true);
+                true
+            })
     }
 
     /// Makes the listeners of `first` run before those of `second`. Refused
@@ -148,7 +181,9 @@ impl<L> Registry<L> {
     pub(crate) fn listeners(&self) -> impl Iterator<Item = &L> {
         self.order
             .iter()
-            .map(|index| &self.entries[*index].listener)
+            .map(|index| &self.entries[*index])
+            .filter(|entry| !entry.removed.get())
+            .map(|entry| &entry.listener)
     }
 }
 
@@ -330,24 +365,34 @@ macro_rules! event {
                 SLOT.with(f)
             }
 
-            pub fn register(self, listener: impl Fn($($ty),*) + 'static) {
-                self.register_phase(DEFAULT_PHASE, listener);
+            pub fn register(self, listener: impl Fn($($ty),*) + 'static) -> ListenerId {
+                self.register_phase(DEFAULT_PHASE, listener)
             }
 
-            pub fn register_phase(self, phase: Identifier, listener: impl Fn($($ty),*) + 'static) {
+            pub fn register_phase(
+                self,
+                phase: Identifier,
+                listener: impl Fn($($ty),*) + 'static,
+            ) -> ListenerId {
                 if !allow_listener(stringify!($name), $hook) {
-                    return;
+                    return ListenerId::NONE;
                 }
                 let added = Self::slot(|slot| {
                     slot.try_borrow_mut()
                         .map(|mut registry| registry.add(phase, Box::new(listener)))
-                        .is_ok()
+                        .ok()
                 });
-                if !added {
+                added.unwrap_or_else(|| {
                     registration(|state| {
                         state.fail(format!("registers {} while it runs", stringify!($name)));
                     });
-                }
+                    ListenerId::NONE
+                })
+            }
+
+            /// Takes a listener out again, even from inside the event.
+            pub fn unregister(self, id: ListenerId) -> bool {
+                Self::slot(|slot| slot.borrow().remove(id))
             }
 
             /// Runs the listeners of `first` before those of `second`.
@@ -445,35 +490,46 @@ macro_rules! cancellable {
             }
 
             fn observers<R>(
-                f: impl FnOnce(&::std::cell::RefCell<Vec<Box<dyn Fn($($oty,)* &str)>>>) -> R,
+                f: impl FnOnce(
+                    &::std::cell::RefCell<$crate::events::Registry<Box<dyn Fn($($oty,)* &str)>>>,
+                ) -> R,
             ) -> R {
                 thread_local! {
-                    static OBSERVERS: ::std::cell::RefCell<Vec<Box<dyn Fn($($oty,)* &str)>>> =
-                        const { ::std::cell::RefCell::new(Vec::new()) };
+                    static OBSERVERS: ::std::cell::RefCell<$crate::events::Registry<Box<dyn Fn($($oty,)* &str)>>> =
+                        const { ::std::cell::RefCell::new($crate::events::Registry::new()) };
                 }
                 OBSERVERS.with(f)
             }
 
-            pub fn register(self, listener: impl Fn($($ty),*) -> $ret + 'static) {
-                self.register_phase($crate::events::DEFAULT_PHASE, listener);
+            pub fn register(
+                self,
+                listener: impl Fn($($ty),*) -> $ret + 'static,
+            ) -> $crate::events::ListenerId {
+                self.register_phase($crate::events::DEFAULT_PHASE, listener)
             }
 
             pub fn register_phase(
                 self,
                 phase: $crate::Identifier,
                 listener: impl Fn($($ty),*) -> $ret + 'static,
-            ) {
+            ) -> $crate::events::ListenerId {
                 if !$crate::events::allow_listener(stringify!($name), $hook) {
-                    return;
+                    return $crate::events::ListenerId::NONE;
                 }
                 let added = Self::slot(|slot| {
                     slot.try_borrow_mut()
                         .map(|mut registry| registry.add(phase, Box::new(listener)))
-                        .is_ok()
+                        .ok()
                 });
-                if !added {
+                added.unwrap_or_else(|| {
                     $crate::events::fail(format!("registers {} while it runs", stringify!($name)));
-                }
+                    $crate::events::ListenerId::NONE
+                })
+            }
+
+            /// Takes a listener out again, even from inside the event.
+            pub fn unregister(self, id: $crate::events::ListenerId) -> bool {
+                Self::slot(|slot| slot.borrow().remove(id))
             }
 
             /// Runs the listeners of `first` before those of `second`.
@@ -491,18 +547,29 @@ macro_rules! cancellable {
             /// Runs `listener` instead of the others when a mod before this
             /// one cancelled the event; it gets that mod's id and cannot
             /// change the outcome.
-            pub fn register_cancelled(self, listener: impl Fn($($oty,)* &str) + 'static) {
+            pub fn register_cancelled(
+                self,
+                listener: impl Fn($($oty,)* &str) + 'static,
+            ) -> $crate::events::ListenerId {
                 if !$crate::events::allow_listener(stringify!($name), $hook) {
-                    return;
+                    return $crate::events::ListenerId::NONE;
                 }
                 let added = Self::observers(|slot| {
                     slot.try_borrow_mut()
-                        .map(|mut listeners| listeners.push(Box::new(listener)))
-                        .is_ok()
+                        .map(|mut registry| {
+                            registry.add($crate::events::DEFAULT_PHASE, Box::new(listener))
+                        })
+                        .ok()
                 });
-                if !added {
+                added.unwrap_or_else(|| {
                     $crate::events::fail(format!("registers {} while it runs", stringify!($name)));
-                }
+                    $crate::events::ListenerId::NONE
+                })
+            }
+
+            /// Takes a `register_cancelled` listener out again.
+            pub fn unregister_cancelled(self, id: $crate::events::ListenerId) -> bool {
+                Self::observers(|slot| slot.borrow().remove(id))
             }
 
             #[doc(hidden)]
@@ -522,7 +589,7 @@ macro_rules! cancellable {
             #[doc(hidden)]
             pub fn notify(self, $($oarg: $oty,)* cancelled_by: &str) {
                 Self::observers(|slot| {
-                    for listener in slot.borrow().iter() {
+                    for listener in slot.borrow().listeners() {
                         listener($($oarg,)* cancelled_by);
                     }
                 });
@@ -695,6 +762,26 @@ mod tests {
         registry.add(LATE, "late");
         registry.add(EARLY, "early");
         assert_eq!(order(&registry), ["early", "late"]);
+    }
+
+    #[test]
+    fn a_removed_listener_stops_running_and_the_others_keep_their_order() {
+        let mut registry = Registry::<&str>::new();
+        let first = registry.add(DEFAULT_PHASE, "first");
+        let second = registry.add(DEFAULT_PHASE, "second");
+        assert!(registry.remove(first));
+        assert!(!registry.remove(first));
+        assert_eq!(
+            registry.listeners().copied().collect::<Vec<_>>(),
+            ["second"]
+        );
+        let third = registry.add(DEFAULT_PHASE, "third");
+        assert_eq!(
+            registry.listeners().copied().collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+        assert!(registry.remove(second) && registry.remove(third));
+        assert!(!registry.remove(ListenerId::NONE));
     }
 
     #[test]

@@ -314,10 +314,7 @@ impl WorkerSet {
         self.running
             .iter()
             .find(|worker| worker.name == FRAMES_INSTANCE)
-            .map(|worker| FrameTarget {
-                mod_id: mod_id.to_owned(),
-                commands: worker.commands.clone(),
-            })
+            .map(|worker| FrameTarget::new(mod_id.to_owned(), worker.commands.clone()))
     }
 
     pub(crate) fn failure(&self) -> Option<String> {

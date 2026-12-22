@@ -20,7 +20,7 @@ fn translator_wasm() -> &'static Path {
 /// The filter once the mod's frames instance is up: it starts on its own
 /// thread.
 fn ready_filter(host: &ModHost) -> FrameFilter {
-    let filter = host.frame_filter().expect("a filter");
+    let filter = host.frame_filter();
     let started = Instant::now();
     while filter.inbound(&[SPLIT_ID]) == FrameOutcome::Pass {
         assert!(
@@ -45,8 +45,10 @@ fn a_mod_with_frames_hooks_gets_a_filter_and_others_do_not() {
         host.chain(Hook::FramesOut).collect::<Vec<_>>(),
         [TRANSLATOR]
     );
-    assert!(host.frame_filter().is_some());
-    assert!(ModHost::default().frame_filter().is_none());
+    assert_eq!(
+        ModHost::default().frame_filter().inbound(&[1]),
+        FrameOutcome::Pass
+    );
 }
 
 #[test]
@@ -80,4 +82,26 @@ fn a_filter_whose_mod_was_unloaded_lets_every_frame_through() {
         ready_filter(&host)
     };
     assert_eq!(filter.inbound(&[0x7e, 1]), FrameOutcome::Pass);
+}
+
+#[test]
+#[ignore = "builds the examples for wasm32-wasip2"]
+fn a_filter_kept_by_a_connection_follows_a_reload_and_turning_the_mod_off() {
+    let Installed {
+        dir: _dir,
+        mut host,
+    } = install(TRANSLATOR, translator_wasm());
+    let filter = ready_filter(&host);
+    host.reload(TRANSLATOR).expect("reloads");
+    let started = Instant::now();
+    while filter.inbound(&[SPLIT_ID, 9, 8]) == FrameOutcome::Pass {
+        assert!(
+            started.elapsed() < WAIT,
+            "the reloaded frames instance never answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.set_turned_off(TRANSLATOR, true).expect("saved");
+    host.unload(TRANSLATOR);
+    assert_eq!(filter.inbound(&[SPLIT_ID, 9, 8]), FrameOutcome::Pass);
 }

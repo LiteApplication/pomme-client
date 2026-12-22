@@ -220,7 +220,10 @@ fn register() {
 Listeners run in registration order inside their phase. `register_phase(phase, listener)`
 puts one in another phase, and `add_phase_ordering(first, second)` makes the listeners of
 `first` run before those of `second` (`DEFAULT_PHASE` is the phase of the others). An
-ordering that contradicts an earlier one fails registration.
+ordering that contradicts an earlier one fails registration. `register` and its variants
+return a `ListenerId`, and `unregister(id)` takes the listener out again (also from inside
+the event; the listeners of `register_cancelled` have `unregister_cancelled`). Registering
+while the event runs still fails.
 
 - Always sent, no hook needed: `ClientTickEvents::{start_client_tick, end_client_tick}`,
   `ClientPlayConnectionEvents::{join, disconnect}`,
