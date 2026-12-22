@@ -157,6 +157,8 @@ handler or a listener (see Events); when it has neither, loading fails, see Regi
 - `draw_hud`, `item_tooltip` and `local_player` are used through registries, see HUD,
   tooltips and the player.
 - `screens`: the mod adds widgets to screens through `ScreenEvents`, see Screens.
+- `raw_input`, `interaction`, `chat` and `sound`: the mod sees, changes and cancels input,
+  interactions, chat and sounds, see Input, interaction, chat and sound.
 
 `#[lifecycle(event)]` marks the handler of a lifecycle event: `register`, `unload`,
 `tick_start`, `tick_end`, `join`, `disconnect`, `resources_reloaded` or
@@ -336,8 +338,35 @@ current value. When one changes, `config_changed` runs.
 `pomme_sdk::{trace, debug, info, warn, error}` write to Pomme's log, tagged with the mod
 id. A call over its line or size budget is cut.
 
-Only these three hooks exist in the SDK for now. A manifest that lists another hook
-fails to build.
+The SDK does not support the `frames_in` and `frames_out` hooks yet. A manifest that lists
+them fails to build.
+
+## Input, interaction, chat and sound
+
+Four hooks let a mod see and cancel what the player does, with Fabric's names:
+
+- `raw_input`: `ClientRawInputEvents::raw_input()` gets every `RawEvent` (key, text, mouse
+  button, cursor, look delta, scroll, gamepad, focus) before the game uses it.
+- `interaction`: `AttackBlockCallback`, `UseBlockCallback`, `PlaceBlockCallback`,
+  `UseItemCallback`, `AttackEntityCallback` and `UseEntityCallback`, each `::event()`.
+- `chat`: `ClientSendMessageEvents::{allow_chat, allow_command, modify_chat, modify_command}`,
+  `ClientReceiveMessageEvents::{allow_game, allow_chat, modify_game, modify_chat}` (an `allow`
+  listener returns `false` to cancel; a `modify` one changes the text) and
+  `ClientCommandRegistrationCallback::event()`, whose registry takes
+  `register(name, usage, |CommandContext { name, args }| -> Result<(), String>)`.
+  `pomme_sdk::chat::feedback(text)` shows a line to the player only. A name is at most 32
+  bytes, one mod holds at most 32 commands and a name two mods claim fails the second
+  mod's registration. The host keeps 16 feedback lines per call and 64 queued.
+- `sound`: `SoundEvents::play()` gets a `SoundEvent` it may change (volume is kept in 0..10,
+  pitch in 0.5..2) and cancel.
+
+Every event has `register`, `register_phase` and `register_cancelled`. A listener answers an
+`ActionResult`: `Pass` goes on, and `Success`, `Consume` and `Fail` cancel (`is_cancel()`);
+`Success` also swings the arm. The first mod of the chain to cancel wins. Every mod after it
+is still called once, with the id of the mod that cancelled, but only through its
+`register_cancelled` listeners (called as `(event, cancelled_by)`); what they return is ignored.
+A mod that traps or is disabled counts as `Pass`. `modify` events hand the changed text to
+the next mod of the chain. `examples/guard` uses all four hooks and `/guard on|off|status`.
 
 ## Several mods on one hook
 
@@ -363,7 +392,7 @@ A file that does not parse is ignored with a warning. A required dependency (`de
 that is missing, out of range or in a cycle stops the mod from loading. A `suggests` entry
 that is absent or out of range is ignored: it neither orders the mods nor gives access to
 the other mod's state. A mod that traps leaves every chain and the others keep their order. Events are
-observed only, so no mod can cancel one yet. Mods unload in the reverse of the order they
+observed only, except the hooks of Input, interaction, chat and sound, which can be cancelled. Mods unload in the reverse of the order they
 registered in, and unloading a mod also unloads the mods that require it.
 
 ## API version
@@ -528,7 +557,7 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `bridge`, `vault`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `bridge`, `vault`, `counter`, `reader`, `guard` with `observer`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, the `run` loop against a fake client, and `tests/reload.rs`, which reloads the counter and freecam examples.
 

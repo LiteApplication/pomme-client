@@ -17,7 +17,7 @@ use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, Pl
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::mod_screens::{self, Beneath, ModScreen};
 use crate::app::phases::{Gfx, spawner};
-use crate::app::{TICK_RATE, input, mod_host, mod_hud};
+use crate::app::{TICK_RATE, input, mod_chat, mod_host, mod_hud};
 use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
@@ -3658,6 +3658,8 @@ pub fn update_game(
     let prev_phases = game.last_update_phases;
     game.sync_dynamic_blocks();
     mod_host::sync_keys(&mut core.input, &mut core.mods);
+    mod_chat::show_feedback(&mut core.mods, &mut game.chat);
+    mod_chat::sync_commands(&core.mods, &mut game.chat);
     let screen_requests = core.mods.take_screen_requests();
     if mod_screens::apply_requests(game, screen_requests) {
         core.apply_cursor_grab(&gfx.window, Some(game));
@@ -3852,7 +3854,7 @@ pub fn update_game(
         &|s| gfx.renderer.menu_text_width(s, text_fs),
         game.command_tree.as_deref(),
     ) {
-        core.send_chat_message(connection, msg);
+        core.send_chat_message(game, connection, msg);
     }
     // Enter closes chat even when there was nothing to send.
     if chat_was_open && !game.chat.is_open() {

@@ -25,6 +25,7 @@ use crate::app::input::{
 };
 use crate::app::level_load::ReadyInputs;
 use crate::app::mod_blocks::{ModBlocks, apply_block_bindings};
+use crate::app::mod_chat::{self, Outgoing};
 use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
@@ -1891,8 +1892,19 @@ impl AppCore {
         game.respawn_sent = true;
     }
 
-    pub fn send_chat_message(&self, connection: &ConnectionHandle, msg: String) {
-        connection.packet_tx.send_chat(msg);
+    /// Sends a line the player submitted, unless a client command or a mod
+    /// takes it.
+    pub fn send_chat_message(
+        &mut self,
+        game: &mut GameState,
+        connection: &ConnectionHandle,
+        msg: String,
+    ) {
+        match mod_chat::outgoing(&mut self.mods, msg) {
+            Outgoing::Send(line) => connection.packet_tx.send_chat(line),
+            Outgoing::Taken(Some(error)) => game.chat.push_message(mod_chat::command_error(error)),
+            Outgoing::Taken(None) => {}
+        }
     }
 
     /// Queues a tab-list player's entity skin: the textures the server sent,
@@ -2731,7 +2743,10 @@ impl AppCore {
                     | NetworkEvent::ChunkBiomes { .. }
             )
             .then(std::time::Instant::now);
-            if self.mods.wants(Hook::Events)
+            let mut event = event;
+            let chat_shown = mod_chat::filter_received(&mut self.mods, &mut event);
+            if chat_shown
+                && self.mods.wants(Hook::Events)
                 && let Some(mod_event) = mod_host::mod_event(&event, |state| {
                     mod_host::namespaced(game.block_registry.block_state_data(state).id())
                 })
@@ -3216,6 +3231,9 @@ impl AppCore {
                     // The server initiated the close; don't echo one back.
                     game.container_was_open = None;
                     self.apply_cursor_grab(window, Some(game));
+                }
+                NetworkEvent::ChatMessage { signature, .. } if !chat_shown => {
+                    mod_chat::hide(&mut game.chat, signature);
                 }
                 NetworkEvent::ChatMessage {
                     component,
@@ -5057,6 +5075,7 @@ impl AppCore {
                 item_tags: game.recipe_book.item_tags(),
                 is_spectator: &|e| game.tab_list.is_spectator(e),
             },
+            &mut self.mods,
             &mut effects,
         );
         for click in game.interaction.take_fuel_clicks() {

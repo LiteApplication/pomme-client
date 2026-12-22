@@ -504,6 +504,252 @@ interface worker-handler {
     on-message: func(sender: string, data: list<u8>);
 }
 
+interface cancel {
+    /// What a mod says of an action it may cancel, as Fabric's
+    /// `InteractionResult` does: anything but `pass` cancels the game's own
+    /// handling. `success` and `consume` count as handled, `success` swings
+    /// the arm, and `fail` cancels without a swing.
+    enum action-result {
+        pass,
+        success,
+        consume,
+        fail,
+    }
+}
+
+interface raw-input {
+    use cancel.{action-result};
+
+    record key-event {
+        /// The winit key code name, such as `KeyW`.
+        code: string,
+        pressed: bool,
+        repeat: bool,
+        /// Shift is 1, control 2, alt 4 and super 8.
+        modifiers: u8,
+    }
+
+    record mouse-button-event {
+        /// `left`, `right`, `middle`, `back`, `forward` or `other-<n>`.
+        button: string,
+        pressed: bool,
+    }
+
+    record cursor-event {
+        x: f64,
+        y: f64,
+    }
+
+    record look-delta {
+        dx: f64,
+        dy: f64,
+    }
+
+    record scroll-event {
+        dx: f64,
+        dy: f64,
+    }
+
+    record gamepad-button {
+        name: string,
+        pressed: bool,
+    }
+
+    record gamepad-axis {
+        name: string,
+        value: f32,
+    }
+
+    variant gamepad-kind {
+        connected(bool),
+        button(gamepad-button),
+        axis(gamepad-axis),
+    }
+
+    record gamepad-event {
+        pad: u32,
+        kind: gamepad-kind,
+    }
+
+    variant raw-event {
+        key(key-event),
+        text(string),
+        mouse-button(mouse-button-event),
+        cursor(cursor-event),
+        look-delta(look-delta),
+        scroll(scroll-event),
+        gamepad(gamepad-event),
+        focus(bool),
+    }
+
+    /// `cancelled-by` is the id of the mod that already consumed the event;
+    /// the mod is then only told, and what it returns is ignored.
+    record raw-call {
+        event: raw-event,
+        cancelled-by: option<string>,
+    }
+
+    on-raw-input: func(call: raw-call) -> action-result;
+}
+
+interface interaction {
+    use cancel.{action-result};
+
+    enum hand {
+        main-hand,
+        off-hand,
+    }
+
+    record block-target {
+        x: s32,
+        y: s32,
+        z: s32,
+        /// `down`, `up`, `north`, `south`, `west` or `east`.
+        face: string,
+        block: string,
+        inside: bool,
+    }
+
+    record entity-target {
+        id: s32,
+        kind: string,
+    }
+
+    record use-block-event {
+        target: block-target,
+        hand: hand,
+        item: option<string>,
+    }
+
+    /// `x, y, z` is where the block would go.
+    record place-block-event {
+        x: s32,
+        y: s32,
+        z: s32,
+        face: string,
+        hand: hand,
+        item: string,
+    }
+
+    record use-item-event {
+        hand: hand,
+        item: option<string>,
+    }
+
+    record use-entity-event {
+        target: entity-target,
+        hand: hand,
+    }
+
+    variant interaction {
+        attack-block(block-target),
+        use-block(use-block-event),
+        place-block(place-block-event),
+        use-item(use-item-event),
+        attack-entity(entity-target),
+        use-entity(use-entity-event),
+    }
+
+    record interact-call {
+        interaction: interaction,
+        cancelled-by: option<string>,
+    }
+
+    on-interact: func(call: interact-call) -> action-result;
+}
+
+interface chat {
+    use cancel.{action-result};
+
+    enum chat-kind {
+        game,
+        chat,
+    }
+
+    enum send-kind {
+        message,
+        command,
+    }
+
+    record received {
+        text: string,
+        sender: option<string>,
+        kind: chat-kind,
+    }
+
+    /// A command is sent without its slash.
+    record sent {
+        text: string,
+        kind: send-kind,
+    }
+
+    /// `text` replaces the message when the result is `pass`.
+    record verdict {
+        %result: action-result,
+        text: option<string>,
+    }
+
+    record received-call {
+        message: received,
+        cancelled-by: option<string>,
+    }
+
+    record sent-call {
+        message: sent,
+        cancelled-by: option<string>,
+    }
+
+    record command-call {
+        name: string,
+        args: string,
+    }
+
+    on-received: func(call: received-call) -> verdict;
+    on-send: func(call: sent-call) -> verdict;
+    run-command: func(call: command-call) -> result<_, string>;
+}
+
+interface chat-control {
+    enum command-error {
+        invalid-name,
+        taken,
+        limit,
+        not-declared,
+    }
+
+    /// Adds the client command `/<name>`. Names are `[a-z0-9_-]{1,32}` and
+    /// belong to the first mod that registers them.
+    register-command: func(name: string, usage: string) -> result<_, command-error>;
+    /// Shows a line in the local chat only.
+    feedback: func(text: string);
+}
+
+interface sound {
+    use cancel.{action-result};
+
+    record sound-event {
+        id: string,
+        category: string,
+        position: option<tuple<f64, f64, f64>>,
+        volume: f32,
+        pitch: f32,
+    }
+
+    record sound-call {
+        sound: sound-event,
+        cancelled-by: option<string>,
+    }
+
+    /// `sound` is the event as the mod wants it played: an empty `id` leaves
+    /// it, volume is kept within 0 to 10 and pitch within 0.5 to 2.
+    record sound-verdict {
+        %result: action-result,
+        sound: sound-event,
+    }
+
+    on-sound: func(call: sound-call) -> sound-verdict;
+}
+
 world mod-world {
     import log;
     import payload;
@@ -511,6 +757,7 @@ world mod-world {
     import screen-control;
     import state;
     import worker;
+    import chat-control;
     import keybinds;
     import settings;
     import player;
@@ -526,6 +773,10 @@ world mod-world {
     export hud;
     export tooltip;
     export screens;
+    export raw-input;
+    export interaction;
+    export chat;
+    export sound;
     export block-handler;
     export payload-handler;
     export worker-handler;

@@ -32,10 +32,13 @@ pub enum Hook {
     BlockCache,
     ItemTooltip,
     Screens,
+    Interaction,
+    Chat,
+    Sound,
 }
 
 impl Hook {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::FramesIn,
         Self::Events,
         Self::BuildView,
@@ -47,6 +50,9 @@ impl Hook {
         Self::BlockCache,
         Self::ItemTooltip,
         Self::Screens,
+        Self::Interaction,
+        Self::Chat,
+        Self::Sound,
     ];
 
     /// The name the manifest's `hooks` list uses.
@@ -64,6 +70,9 @@ impl Hook {
             Self::BlockCache => "block_cache",
             Self::ItemTooltip => "item_tooltip",
             Self::Screens => "screens",
+            Self::Interaction => "interaction",
+            Self::Chat => "chat",
+            Self::Sound => "sound",
         }
     }
 }

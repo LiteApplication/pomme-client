@@ -14,6 +14,7 @@ use wasmtime::component::{ComponentType, InstancePre, Lift, Linker, Lower};
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimitsBuilder};
 
 use crate::capabilities::ModCaps;
+use crate::chat::ChatControl;
 use crate::devices::{Playback, SharedDevices};
 use crate::gate::ModGate;
 use crate::host::{
@@ -204,6 +205,7 @@ impl WorkerSeed {
             payloads: ModPayloads::default(),
             bindings: ModBindings::default(),
             screens: ScreenControl::default(),
+            chat: ChatControl::default(),
             segments: Arc::clone(&self.segments),
             readable: self.readable.clone(),
             worker: link,

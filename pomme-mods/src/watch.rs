@@ -103,7 +103,7 @@ mod tests {
         let mut watcher = PackageWatcher::new(dir.path(), QUIET).unwrap();
         fs::write(package.join("assets/a.txt"), "one").unwrap();
         let written = Instant::now();
-        assert_eq!(settled(&mut watcher), [package.clone()]);
+        assert_eq!(settled(&mut watcher), std::slice::from_ref(&package));
         assert!(written.elapsed() >= QUIET);
         sleep(QUIET * 2);
         assert!(watcher.poll().is_empty());
