@@ -290,6 +290,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         rows,
         orders,
         shared_keys,
+        needs_server: mods.mods_needing_server(),
     }
 }
 

@@ -398,6 +398,19 @@ interface payload-handler {
     on-payload: func(channel: string, data: list<u8>);
 }
 
+interface registry {
+    enum bind-error {
+        not-a-bridge,
+        full,
+    }
+
+    /// Tells the client where the server numbers the states of a block of a
+    /// content mod, with the properties and values the server's block has in
+    /// the order its states are numbered. The client refuses the binding
+    /// when they differ from the mod's block file.
+    bind-block: func(block: string, first-state: u32, properties: list<tuple<string, list<string>>>) -> result<_, bind-error>;
+}
+
 interface state {
     enum state-error {
         absent,
@@ -436,6 +449,7 @@ interface worker-handler {
 world mod-world {
     import log;
     import payload;
+    import registry;
     import state;
     import worker;
     import keybinds;

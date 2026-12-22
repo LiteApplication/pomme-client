@@ -31,6 +31,7 @@ use crate::order::{
     API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
 use crate::payload::{self, ModPayloads, OutgoingPayload};
+use crate::registry::{self, BlockBinding, ModBindings};
 use crate::segments::{self, Readable, Replaced, Segments};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
@@ -313,6 +314,7 @@ pub(crate) struct ModState {
     pub(crate) caps: ModCaps,
     pub(crate) mounts: Mounts,
     pub(crate) payloads: ModPayloads,
+    pub(crate) bindings: ModBindings,
     pub(crate) segments: Arc<Segments>,
     pub(crate) readable: Readable,
     pub(crate) worker: WorkerLink,
@@ -561,6 +563,7 @@ impl LoadedMod {
                 ),
                 mounts,
                 payloads: ModPayloads::new(package.manifest.server.clone()),
+                bindings: ModBindings::new(package.manifest.bridge),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -932,6 +935,7 @@ impl Runtime {
         wasi::add_to_linker(&mut linker)?;
         imports::add_to_linker(&mut linker)?;
         payload::add_to_linker(&mut linker)?;
+        registry::add_to_linker(&mut linker)?;
         segments::add_to_linker(&mut linker)?;
         workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
@@ -1028,6 +1032,7 @@ pub struct ModHost {
     playback: Playback,
     server_channels: HashSet<String>,
     refused: HashMap<String, String>,
+    block_refusals: Vec<(String, String)>,
     budgets: SharedBudgets,
     segments: Arc<Segments>,
     ticks_since_flush: u32,
@@ -1088,6 +1093,7 @@ impl ModHost {
             playback: Playback::default(),
             server_channels: HashSet::new(),
             refused: HashMap::new(),
+            block_refusals: Vec::new(),
             budgets: SharedBudgets::default(),
             segments: Arc::default(),
             ticks_since_flush: 0,
@@ -2035,11 +2041,69 @@ impl ModHost {
         unloaded
     }
 
+    /// The names of the mods that are on and need a companion server.
+    #[must_use]
+    pub fn mods_needing_server(&self) -> Vec<String> {
+        self.enabled_packages()
+            .filter(|package| package.manifest.server.as_ref().is_some_and(|s| s.requires))
+            .map(|package| package.manifest.display_name().to_owned())
+            .collect()
+    }
+
     /// The mods turned away from the current connection and why.
     pub fn refusals(&self) -> impl Iterator<Item = (&str, &str)> {
         self.refused
             .iter()
             .map(|(id, reason)| (id.as_str(), reason.as_str()))
+            .chain(
+                self.block_refusals
+                    .iter()
+                    .map(|(id, reason)| (id.as_str(), reason.as_str())),
+            )
+    }
+
+    /// The bindings the bridges made since the last call that the mods' block
+    /// files agree with, for the client to bind. A binding whose property
+    /// layout differs from its block's declaration is refused for this
+    /// connection with a reason naming the mod and the block, and one for a
+    /// block no mod declares is dropped: servers know blocks a client may
+    /// not have.
+    pub fn take_block_bindings(&mut self) -> Vec<BlockBinding> {
+        let mut bindings = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            bindings.extend(loaded.store.data_mut().bindings.take());
+        });
+        let mut accepted = Vec::new();
+        for binding in bindings {
+            match self.check_binding(&binding) {
+                Ok(()) => accepted.push(binding),
+                Err(Some(reason)) => {
+                    tracing::warn!("{reason}");
+                    let owner = binding.block.split_once(':').map_or("", |(id, _)| id);
+                    self.block_refusals.push((owner.to_owned(), reason));
+                }
+                Err(None) => tracing::debug!("No mod declares {}", binding.block),
+            }
+        }
+        accepted
+    }
+
+    fn check_binding(&self, binding: &BlockBinding) -> Result<(), Option<String>> {
+        let (mod_id, id) = binding.block.split_once(':').ok_or(None)?;
+        let block = self
+            .enabled_packages()
+            .find(|package| package.manifest.id == mod_id)
+            .and_then(|package| package.blocks.blocks.iter().find(|block| block.id == id))
+            .ok_or(None)?;
+        registry::layout_difference(&block.properties, &binding.properties).map_or(
+            Ok(()),
+            |difference| {
+                Err(Some(format!(
+                    "Mod {mod_id} cannot use its block {}: {difference}",
+                    binding.block
+                )))
+            },
+        )
     }
 
     /// A connection reached its login: payloads can be sent.
@@ -2063,6 +2127,7 @@ impl ModHost {
         let refused = !self.refused.is_empty();
         self.connected = false;
         self.refused.clear();
+        self.block_refusals.clear();
         self.forget_server_channels();
         for loaded in &mut self.mods {
             loaded.store.data_mut().payloads.set_connected(false);
