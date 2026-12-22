@@ -11,8 +11,8 @@ use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use pomme_registry::tags::entities::DEFLECTS_PROJECTILES;
 use uuid::Uuid;
 
-use crate::app::core::{AppCore, PlayerInputState, credits_key_mask};
-use crate::app::input::{Action, InputKey, KeyBindings};
+use crate::app::core::{AppCore, credits_key_mask};
+use crate::app::input::{Action, InputFrame, InputKey, KeyBindings, LookDelta, PlayerInputState};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::{Gfx, spawner};
 use crate::app::{TICK_RATE, input};
@@ -58,7 +58,7 @@ use crate::renderer::pipelines::menu_overlay::{MenuElement, TooltipLine};
 use crate::renderer::pipelines::post_effect::PostEffect;
 use crate::renderer::pipelines::shaderpack::PackWorld;
 use crate::renderer::pipelines::sign_text::{SignFace, SignRenderInfo};
-use crate::renderer::{Renderer, SkyState};
+use crate::renderer::{Renderer, SkyState, apply_look_delta, look_delta};
 use crate::resources::managers::ResourceManager;
 use crate::ui::chat::{ChatState, ChatUiAction};
 use crate::ui::death::{self, DeathAction};
@@ -507,6 +507,22 @@ impl GameState {
         self.entity_store.living.get(&self.camera_entity?)
     }
 
+    /// Where the client is in the world for gameplay: the camera entity's
+    /// interpolated eye (vanilla `mainCamera().entity()`), else the local
+    /// player's, exactly like `Camera.setup`'s pivot before its view-only
+    /// offsets. Gameplay reads this so a view a mod moves stays render-only.
+    pub fn gameplay_anchor(&self, partial_tick: f32) -> glam::DVec3 {
+        if let Some(entity) = self.spectated() {
+            return *entity.eye_position(partial_tick);
+        }
+        let eye = riding_cart_eye(self, partial_tick).unwrap_or_else(|| {
+            self.player
+                .prev_eye_pos()
+                .lerp(self.player.eye_pos(), f64::from(partial_tick))
+        });
+        *eye
+    }
+
     /// Vanilla `Minecraft.setCameraEntity`; `None` is the local player.
     pub fn set_camera(&mut self, id: Option<i32>) {
         self.camera_entity = id;
@@ -549,12 +565,12 @@ impl GameState {
     }
 
     /// Vanilla `EnvironmentAttributeProbe.tick`'s biome sampling around the
-    /// camera, in quart cells.
-    fn sample_biomes(&mut self, camera: glam::DVec3) {
+    /// player, in quart cells.
+    fn sample_biomes(&mut self, anchor: glam::DVec3) {
         let plains = self.environment.plains;
         let chunks = &self.chunk_store;
         self.biome_weights =
-            crate::world::environment::BiomeWeights::sample(camera * 0.25, |x, y, z| {
+            crate::world::environment::BiomeWeights::sample(anchor * 0.25, |x, y, z| {
                 chunks.noise_biome(x, y, z).unwrap_or(plains)
             });
     }
@@ -3136,6 +3152,52 @@ pub(crate) fn clamp_rider_yaw(yaw: f32, body: f32) -> f32 {
     yaw + delta.clamp(-105.0, 105.0) - delta
 }
 
+/// The local player's rotation after one frame's look: vanilla `Entity.turn`
+/// on the current rotation, then, riding a boat, `onPassengerTurned`. Both add
+/// their delta to the previous rotation too, so the model keeps interpolating
+/// from where it was.
+pub(crate) fn turned_player_look(
+    look: LookDirection,
+    prev: LookDirection,
+    delta: LookDelta,
+    boat_body_y_rot_deg: Option<f32>,
+) -> (LookDirection, LookDirection) {
+    let turned = apply_look_delta(look, delta);
+    let prev = LookDirection::new(
+        prev.y_rot_deg() + delta.y_rot_deg(),
+        prev.x_rot_deg() + delta.x_rot_deg(),
+    );
+    let Some(body) = boat_body_y_rot_deg else {
+        return (turned, prev);
+    };
+    let yaw = clamp_rider_yaw(turned.y_rot_deg(), body);
+    let rider_turn = yaw - turned.y_rot_deg();
+    (
+        LookDirection::new(yaw, turned.x_rot_deg()),
+        LookDirection::new(prev.y_rot_deg() + rider_turn, prev.x_rot_deg()),
+    )
+}
+
+/// Applies one frame's look to the local player, exactly as `Entity.turn`
+/// turns it and, riding a boat, its `onPassengerTurned` clamps it. The only
+/// place a frame's look reaches the player: a host filter takes or replaces
+/// the frame's look with `InputFrame::set_look` before this call, and the
+/// view then reads the player's resulting look from its own `RenderView`.
+fn apply_frame_look(game: &mut GameState, frame: &mut InputFrame) {
+    let boat_body_y_rot_deg = game
+        .riding_vehicle()
+        .filter(|v| crate::entity::is_boat(v.entity_type))
+        .map(|boat| boat.body_y_rot_deg);
+    let (look, prev) = turned_player_look(
+        game.player.look_dir,
+        game.player.prev_look_dir,
+        frame.take_look(),
+        boat_body_y_rot_deg,
+    );
+    game.player.look_dir = look;
+    game.player.prev_look_dir = prev;
+}
+
 /// Vanilla `Minecraft.hitResult`.
 // TODO: pick from a spectated entity; the target is cast from the player's
 // own body, so nothing counts as targeted while spectating one.
@@ -3297,6 +3359,7 @@ fn run_ticks(
     connection: &ConnectionHandle,
     game: &mut GameState,
     ticks: u32,
+    frame: &mut InputFrame,
 ) {
     // Vanilla `Minecraft.runTick` ticks textures once per frame that runs any
     // ticks, before them.
@@ -3322,7 +3385,8 @@ fn run_ticks(
         // Vanilla `Minecraft.tick` order: `gameMode.tick` drives the connection
         // tick (and so the level load tracker) before the level's entities,
         // i.e. before the local player moves or sends anything.
-        AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
+        let anchor = game.gameplay_anchor(1.0);
+        AppCore::tick_level_load(anchor, connection, game);
         // Vanilla Gui.tick falls back from dead health alone when no screen is
         // open, so death UI/auto-respawn must not depend on PlayerCombatKill.
         let has_screen = game.full_screen_open()
@@ -3339,7 +3403,7 @@ fn run_ticks(
             }
         }
         let local_player_was_removed = game.dead && game.player.death_animation_finished();
-        core.tick_physics(&mut gfx.renderer, connection, game);
+        core.tick_physics(&mut gfx.renderer, connection, game, frame);
         // `LocalPlayer.tick` returns before `super.tick()` until the client has
         // loaded, so the player's own baseTick state waits with it.
         if game.client_loaded && !local_player_was_removed {
@@ -3356,7 +3420,9 @@ fn run_ticks(
         let discarded = tick_non_living(game, core.user.uuid);
         core.remove_entities(&mut gfx.renderer, game, &discarded);
         game.position_non_living_riders();
-        let camera_pos = gfx.renderer.camera_render_position();
+        // `ClientLevel.doAddParticle` and the explosion tracker measure from
+        // the player, not from a view a mod may move.
+        let camera_pos = game.gameplay_anchor(1.0);
         // The particles entities add during `tickEntities`.
         for particle in game.non_living_store.take_particles() {
             game.particle_store.add_server_particle(
@@ -3384,7 +3450,8 @@ fn run_ticks(
             .tick(&game.chunk_store, game.block_registry.block_state_table());
         game.block_entity_anim.tick();
         game.chunk_store.block_entities.tick_client();
-        tick_spawners(game, gfx.renderer.camera_render_position());
+        let spawner_anchor = game.gameplay_anchor(1.0);
+        tick_spawners(game, spawner_anchor);
         crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
         core.audio.tick_in_game();
@@ -3521,7 +3588,8 @@ pub fn update_game(
     // The ticks the loading screen handed over finish before any packet is
     // handled, as vanilla's join tick does.
     let carried = std::mem::take(&mut core.carried_ticks);
-    run_ticks(core, gfx, connection, game, carried);
+    let mut frame = InputFrame::default();
+    run_ticks(core, gfx, connection, game, carried, &mut frame);
 
     // Added before the drain, which takes every packet when a tick is owed.
     core.tick_accumulator += dt;
@@ -3547,35 +3615,31 @@ pub fn update_game(
         game.sky_state.game_time = game.sky_state.game_time.wrapping_add(1);
         game.clocks.tick(game.sky_state.game_time);
         game.sync_day_time();
-        game.sample_biomes(gfx.renderer.camera_render_position());
+        let anchor = game.gameplay_anchor(1.0);
+        game.sample_biomes(anchor);
         game.environment_probe.tick(game.resolve_environment());
         core.time_tick_accumulator -= TICK_RATE;
     }
 
     if game.input_live() && game.chunk_load_bench.is_none() {
-        gfx.renderer.update_camera(
+        // Vanilla `MouseHandler.handleAccumulatedMovement` turns the player
+        // once per frame, outside the ticks; the same look then feeds the
+        // view.
+        frame.set_look(look_delta(
             &mut core.input,
             dt,
             core.menu.sensitivity,
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
-        );
-        // `Entity.turn` tells the vehicle (`onPassengerTurned`): a boat holds
-        // its rider's yaw within reach of its own.
-        if let Some(boat) = game
-            .riding_vehicle()
-            .filter(|v| crate::entity::is_boat(v.entity_type))
-        {
-            let look = gfx.renderer.camera_look_dir();
-            let yaw = clamp_rider_yaw(look.y_rot_deg(), boat.body_y_rot_deg);
-            gfx.renderer
-                .set_camera_look_dir(LookDirection::new(yaw, look.x_rot_deg()));
-        }
+        ));
+        // Look is spent once per frame and before any tick, here: the one
+        // boundary a host filter takes or replaces the frame's look at.
+        apply_frame_look(game, &mut frame);
     }
 
-    // Menus never pause the simulation; tick_physics substitutes neutral input.
+    // Menus never pause the simulation; the tick reads neutral input itself.
     let ticks = ticks_to_run(&mut core.tick_accumulator);
-    run_ticks(core, gfx, connection, game, ticks);
+    run_ticks(core, gfx, connection, game, ticks, &mut frame);
 
     // Once per frame after the frame's ticks, where vanilla `Minecraft.runTick`
     // calls `level.update()`.
@@ -3705,37 +3769,35 @@ pub fn update_game(
         0.0
     };
     // Vanilla `Camera.setup` follows the camera entity: a spectated mob's
-    // eye and view rotation, else the local player's.
+    // eye and view rotation, else the local player's. The sleeping lift stays
+    // view-only, so the gameplay anchor skips it.
     let spectated = game.spectated();
-    let camera_pivot = match spectated {
-        Some(e) => e.eye_position(partial_tick),
-        None => {
-            riding_cart_eye(game, partial_tick).unwrap_or_else(|| {
-                game.player
-                    .prev_eye_pos()
-                    .lerp(game.player.eye_pos(), partial_tick as f64)
-            }) + glam::dvec3(0.0, first_person_lift, 0.0)
-        }
-    };
-    gfx.renderer.sync_camera_pos(camera_pivot);
-    gfx.renderer
-        .set_camera_yaw_ease(game.rider_yaw_turn * (1.0 - partial_tick));
-    gfx.renderer
-        .set_entity_camera_look(spectated.map(|e| e.view_look(partial_tick)));
-    gfx.renderer.set_sleeping_camera_look(is_sleeping.then(|| {
-        sleeping_direction
-            .map(BedDirection::camera_yaw_deg)
-            .unwrap_or(0.0)
-    }));
+    let mut camera_pivot = Position::from(game.gameplay_anchor(partial_tick));
+    if spectated.is_none() {
+        camera_pivot += glam::dvec3(0.0, first_person_lift, 0.0);
+    }
+    let mut view = gfx.renderer.camera_view();
+    view.position = camera_pivot;
+    view.look_dir = game.player.look_dir;
+    view.yaw_ease = game.rider_yaw_turn * (1.0 - partial_tick);
+    view.entity_look_dir = spectated.map(|e| e.view_look(partial_tick));
+    view.sleeping_look_dir = is_sleeping.then(|| {
+        LookDirection::new(
+            sleeping_direction
+                .map(BedDirection::camera_yaw_deg)
+                .unwrap_or(0.0),
+            0.0,
+        )
+    });
     // Per-frame FOV interpolation; set before the frustum/view-projection
     // reads.
-    gfx.renderer.set_render_partial_tick(partial_tick);
-    gfx.renderer.set_death_time(if game.dead {
+    view.partial_tick = partial_tick;
+    view.death_time = if game.dead {
         game.player.death_time as f32 + partial_tick
     } else {
         0.0
-    });
-    gfx.renderer.set_hurt(
+    };
+    view.hurt = (
         game.player.hurt_time,
         game.player.hurt_dir,
         core.menu.damage_tilt_strength,
@@ -3748,11 +3810,12 @@ pub fn update_game(
         .prev_walk_dist
         .lerp(game.player.walk_dist, partial_tick);
     let bob_amount = game.player.prev_bob.lerp(game.player.bob, partial_tick);
-    gfx.renderer.set_view_bob(
+    view.bob = (
         bob_walk,
         bob_amount,
         core.menu.view_bobbing && !game.deterministic,
     );
+    gfx.renderer.apply_view(&view);
     gfx.renderer.set_post_effect(game.drawn_spectator_effect());
     gfx.renderer.update_third_person_distance(
         game.block_registry.render_view(),
@@ -8318,10 +8381,12 @@ fn lightmap_info(game: &GameState, brightness: f32, partial_tick: f32) -> Lightm
 #[cfg(test)]
 mod tests {
     use super::{
-        MeshGate, detached_distance, has_red_overlay, scroll_wheel, section_bit, section_bits,
-        tick_block_light_flicker, ticks_to_run, vehicle_chain,
+        MeshGate, clamp_rider_yaw, detached_distance, has_red_overlay, scroll_wheel, section_bit,
+        section_bits, tick_block_light_flicker, ticks_to_run, turned_player_look, vehicle_chain,
     };
     use crate::app::TICK_RATE;
+    use crate::app::input::LookDelta;
+    use crate::entity::components::LookDirection;
 
     /// The chain climbs from a rider to its root vehicle, and a loop stops
     /// after as many steps as there are riders.
@@ -8368,6 +8433,62 @@ mod tests {
                 hidden: 24
             }
         );
+    }
+
+    /// `AbstractBoat.clampRotation` holds a rider within 105° of the boat's
+    /// body, wrapping the delta so a crossing at ±180° takes the short way.
+    #[test]
+    fn rider_yaw_stays_within_105_degrees_of_the_boat_body() {
+        assert_eq!(clamp_rider_yaw(0.0, 0.0), 0.0);
+        assert!((clamp_rider_yaw(104.0, 0.0) - 104.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(106.0, 0.0) - 105.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(-106.0, 0.0) + 105.0).abs() < 1e-6);
+        // 350° from a body at 0° is -10°, so nothing is clamped.
+        assert!((clamp_rider_yaw(350.0, 0.0) - 350.0).abs() < 1e-6);
+        // 250° from a body at 0° is -110°, so it eases back to -105°.
+        assert!((clamp_rider_yaw(250.0, 0.0) - 255.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(20.0, 100.0) - 20.0).abs() < 1e-6);
+        assert!((clamp_rider_yaw(220.0, 100.0) - 205.0).abs() < 1e-6);
+    }
+
+    /// Vanilla `Entity.turn` adds its deltas to the previous rotation too, so
+    /// the model interpolates from where it was instead of snapping.
+    #[test]
+    fn turning_adds_the_look_to_the_previous_rotation() {
+        let look = LookDirection::new(10.0, 5.0);
+        let prev = LookDirection::new(5.0, 5.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(30.0, -2.0), None);
+        assert_eq!(now, LookDirection::new(40.0, 3.0));
+        assert_eq!(prev, LookDirection::new(35.0, 3.0));
+
+        // Pitch clamps on both, as `Entity.turn` clamps `xRotO` too.
+        let (now, prev) = turned_player_look(
+            LookDirection::new(0.0, 80.0),
+            LookDirection::new(0.0, 80.0),
+            LookDelta::new(0.0, 30.0),
+            None,
+        );
+        assert_eq!(now.x_rot_deg(), 90.0);
+        assert_eq!(prev.x_rot_deg(), 90.0);
+    }
+
+    /// A turn is what the boat clamps, and the rider's previous yaw takes the
+    /// same clamped delta (`AbstractBoat.onPassengerTurned`'s `yRotO +=
+    /// yDelta`).
+    #[test]
+    fn a_boat_clamps_the_turn_and_its_previous_look_too() {
+        let look = LookDirection::new(0.0, 10.0);
+        let prev = LookDirection::new(0.0, 10.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(100.0, 0.0), Some(0.0));
+        assert_eq!(now.y_rot_deg(), 100.0);
+        assert_eq!(prev.y_rot_deg(), 100.0);
+
+        let look = LookDirection::new(0.0, 10.0);
+        let prev = LookDirection::new(0.0, 10.0);
+        let (now, prev) = turned_player_look(look, prev, LookDelta::new(150.0, 0.0), Some(0.0));
+        assert_eq!(now.y_rot_deg(), 105.0);
+        assert_eq!(prev.y_rot_deg(), 105.0);
+        assert_eq!(now.x_rot_deg(), 10.0);
     }
 
     #[test]

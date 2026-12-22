@@ -6,14 +6,16 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_protocol::serverbound::{
-    ClientCommand, GamePacket, Input, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
+    ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use winit::keyboard::KeyCode;
 use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window};
 
-use crate::app::input::{Action, InputState, STICK_MOVEMENT_THRESHOLD};
+use crate::app::input::{
+    Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
+};
 use crate::app::level_load::ReadyInputs;
 use crate::app::phases::in_game::{GameState, root_vehicle};
 use crate::app::phases::{ConnectionPhase, Gfx};
@@ -955,33 +957,6 @@ impl DisplayMode {
     }
 }
 
-#[derive(Default, PartialEq)]
-pub struct PlayerInputState {
-    forward: bool,
-    backward: bool,
-    left: bool,
-    right: bool,
-    jump: bool,
-    shift: bool,
-    sprint: bool,
-}
-
-fn player_input_state(
-    input: &InputState,
-    analog_move: glam::Vec2,
-    sprint_key_down: bool,
-) -> PlayerInputState {
-    PlayerInputState {
-        forward: input.action_held(Action::Forward) || analog_move.y > STICK_MOVEMENT_THRESHOLD,
-        backward: input.action_held(Action::Backward) || analog_move.y < -STICK_MOVEMENT_THRESHOLD,
-        left: input.action_held(Action::StrafeLeft) || analog_move.x > STICK_MOVEMENT_THRESHOLD,
-        right: input.action_held(Action::StrafeRight) || analog_move.x < -STICK_MOVEMENT_THRESHOLD,
-        jump: input.performing_action(Action::Jump),
-        shift: input.performing_action(Action::Sneak),
-        sprint: sprint_key_down,
-    }
-}
-
 /// `base + value` for a relative field, `value` for an absolute one.
 fn resolve<T: Add<Output = T>>(base: T, is_relative: bool, value: T) -> T {
     if is_relative { base + value } else { value }
@@ -1074,18 +1049,6 @@ fn resolve_player_position_correction(
         look_dir,
         prev_look_dir,
     })
-}
-
-fn serverbound_player_input(state: &PlayerInputState) -> Input {
-    Input {
-        forward: state.forward,
-        backward: state.backward,
-        left: state.left,
-        right: state.right,
-        jump: state.jump,
-        shift: state.shift,
-        sprint: state.sprint,
-    }
 }
 
 // GLFW's key-repeat shape, so a held DPad steps like a held arrow key
@@ -2682,7 +2645,7 @@ impl AppCore {
                     relative,
                 } => {
                     if game.apply_player_position(connection, id, &change, &relative) {
-                        // The camera is the eye, as `sync_camera_pos` keeps it
+                        // The camera is the eye, as `apply_view` keeps it
                         // every frame; the feet would seed it a block and a
                         // half low until the first in-game frame.
                         renderer.reset_camera(game.player.eye_pos(), game.player.look_dir);
@@ -3805,11 +3768,11 @@ impl AppCore {
                             .set_record_playing_nearby(pos, event_type == 1010);
                     }
                     if event_type == MOB_SPAWN_PARTICLES_EVENT {
+                        let anchor = game.gameplay_anchor(1.0);
                         for _ in 0..MOB_SPAWN_PARTICLE_PAIRS {
                             let offset = || (fastrand::f64() - 0.5) * 2.0;
                             let at = pos.center() + dvec3(offset(), offset(), offset());
-                            game.particle_store
-                                .add_spawner_particles(at, renderer.camera_render_position());
+                            game.particle_store.add_spawner_particles(at, anchor);
                         }
                     }
                     if event_type == 2001
@@ -3828,6 +3791,7 @@ impl AppCore {
                     max_speed,
                     count,
                 } => {
+                    let anchor = game.gameplay_anchor(1.0);
                     game.particle_store.add_particles_from_packet(
                         kind,
                         override_limiter,
@@ -3835,7 +3799,7 @@ impl AppCore {
                         glam::dvec3(x_dist as f64, y_dist as f64, z_dist as f64),
                         max_speed as f64,
                         count,
-                        renderer.camera_render_position(),
+                        anchor,
                     );
                 }
                 NetworkEvent::TrackExplosion(explosion) => {
@@ -3976,6 +3940,7 @@ impl AppCore {
                     }
                 }
                 NetworkEvent::FoxEat { id } => {
+                    let anchor = game.gameplay_anchor(1.0);
                     if let Some(fox) = game.entity_store.living.get(&id)
                         && let Some(texture) = mouth_item_texture(fox)
                     {
@@ -3983,7 +3948,7 @@ impl AppCore {
                             &texture,
                             fox.position.into(),
                             fox.look_dir,
-                            renderer.camera_render_position(),
+                            anchor,
                         );
                     }
                 }
@@ -4069,7 +4034,8 @@ impl AppCore {
                         );
                     }
                     game.entity_store.mark_dead(id);
-                    thrown_item_break(game, id, renderer.camera_render_position());
+                    let anchor = game.gameplay_anchor(1.0);
+                    thrown_item_break(game, id, anchor);
                 }
                 NetworkEvent::ItemPickedUp {
                     item_id,
@@ -4455,6 +4421,7 @@ impl AppCore {
         renderer: &mut Renderer,
         connection: &ConnectionHandle,
         game: &mut GameState,
+        frame: &mut InputFrame,
     ) {
         // `handleLogin` adds the local player before any remote entity, so
         // `ClientLevel.tickEntities` ticks it first and pushes land in next
@@ -4465,13 +4432,14 @@ impl AppCore {
         game.rider_yaw_turn = 0.0;
         if game.riding_vehicle_id.is_some() && game.steered_boat().is_none() {
             self.tick_remote_entities(game);
-            self.tick_local_player(renderer, connection, game);
+            self.tick_local_player(renderer, connection, game, frame);
         } else {
-            self.tick_local_player(renderer, connection, game);
+            self.tick_local_player(renderer, connection, game, frame);
             self.tick_remote_entities(game);
         }
         game.position_remote_riders();
-        super::sniffer::tick(&mut self.audio, game, renderer.camera_render_position());
+        let anchor = game.gameplay_anchor(1.0);
+        super::sniffer::tick(&mut self.audio, game, anchor);
         super::ender_dragon::tick(&self.audio, game);
         super::illusioner::tick(&self.audio, game);
         super::phantom::tick(&self.audio, game);
@@ -4479,7 +4447,7 @@ impl AppCore {
         super::warden::tick(&self.audio, game);
         super::breeze::tick(&mut self.audio, game, renderer.camera_render_position());
         super::copper_golem::tick(&self.audio, game);
-        panda_eating_particles(game, renderer.camera_render_position());
+        panda_eating_particles(game, anchor);
     }
 
     /// The creaking's and warden's entity `event`, and the sound the creaking
@@ -4564,6 +4532,7 @@ impl AppCore {
         renderer: &mut Renderer,
         connection: &ConnectionHandle,
         game: &mut GameState,
+        frame: &mut InputFrame,
     ) {
         if game.death_screen_open {
             if game.death_confirm {
@@ -4665,7 +4634,8 @@ impl AppCore {
             game.player.auto_jump_time = 0;
             game.player.auto_jumping = false;
             Self::send_abilities_packet(connection, game);
-            Self::send_input_packet(&neutral, connection, game);
+            frame.set_movement(&neutral);
+            Self::send_input_packet(frame, connection, game);
             self.send_sprint_command(connection, game);
             self.send_position_packet(connection, game);
 
@@ -4751,6 +4721,7 @@ impl AppCore {
         let mut neutral = InputState::released();
         neutral.set_selected_slot(self.input.selected_slot());
         let input = if input_live { &self.input } else { &neutral };
+        frame.set_movement(input);
 
         // Vanilla LocalPlayer.aiStep ride-jump charge. `was_jump_pressed`
         // still holds last tick's key here (movement::tick overwrites it
@@ -4791,13 +4762,10 @@ impl AppCore {
             game.player.jump_riding_scale = 0.0;
         }
 
-        let camera_look = renderer.camera_look_dir();
-        game.player.look_dir = if game.player.is_sleeping() {
+        if game.player.is_sleeping() {
             // `LivingEntity.tick` forces xRot to 0 while sleeping.
-            LookDirection::new(camera_look.y_rot_deg(), 0.0)
-        } else {
-            camera_look
-        };
+            game.player.look_dir = LookDirection::new(game.player.look_dir.y_rot_deg(), 0.0);
+        }
 
         // Vanilla `Minecraft.tick`: pick and keybinds run before the entity
         // tick, so interaction packets precede the movement packet.
@@ -4961,9 +4929,6 @@ impl AppCore {
         // its keys left for the boat's next tick (`AbstractBoat.setInput`).
         // TODO: `handsBusy`, which the steering keys set.
         game.position_local_rider();
-        if game.rider_yaw_turn != 0.0 {
-            renderer.set_camera_look_dir(game.player.look_dir);
-        }
         if let Some(boat) = game
             .steered_boat()
             .and_then(|id| game.entity_store.living.get_mut(&id))
@@ -4983,7 +4948,7 @@ impl AppCore {
         if std::mem::take(&mut game.player.start_fall_flying) {
             self.send_player_command(connection, game, PlayerCommand::StartFallFlying);
         }
-        Self::send_input_packet(input, connection, game);
+        Self::send_input_packet(frame, connection, game);
         if game.riding_vehicle_id.is_some() {
             self.send_passenger_packets(connection, game);
         } else {
@@ -5037,14 +5002,10 @@ impl AppCore {
         }
     }
 
-    fn send_input_packet(input: &InputState, connection: &ConnectionHandle, game: &mut GameState) {
+    fn send_input_packet(frame: &InputFrame, connection: &ConnectionHandle, game: &mut GameState) {
         let sender = &connection.packet_tx;
 
-        let analog_move = input.analog_movement_axes().unwrap_or(glam::Vec2::ZERO);
-
-        let mut current =
-            player_input_state(input, analog_move, input.performing_action(Action::Sprint));
-        current.jump |= game.player.auto_jumping;
+        let current = frame.movement().with_jump(game.player.auto_jumping);
 
         if current != game.last_sent_input {
             sender.send(GamePacket::PlayerInput(serverbound_player_input(&current)));
@@ -5437,11 +5398,11 @@ mod tests {
     use super::{
         CHUNK_PACKET_BUDGET, CursorOp, DeathRoute, HeadProfile, MENU_REPEAT_DELAY,
         MENU_REPEAT_INTERVAL, RepeatStepper, accepted_player_chat_tag, cursor_step, death_route,
-        player_input_state, resolve_corrected_look, resolve_head_profile,
-        resolve_player_position_correction, serverbound_player_input,
-        sync_living_attribute_mirrors, sync_player_attribute_mirrors, sync_respawn_attributes,
+        resolve_corrected_look, resolve_head_profile, resolve_player_position_correction,
+        serverbound_player_input, sync_living_attribute_mirrors, sync_player_attribute_mirrors,
+        sync_respawn_attributes,
     };
-    use crate::app::input::{InputState, gamepad_movement_axes};
+    use crate::app::input::{InputState, gamepad_movement_axes, player_input_state};
     use crate::attribute::{
         AttributeKind, AttributeMap, AttributeModifier, AttributeModifierOperation,
         AttributeSnapshot,

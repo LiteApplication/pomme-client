@@ -26,8 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-pub use camera::CloudMode;
-use camera::{Camera, CameraUniform};
+use camera::{Camera, CameraUniform, RenderView};
+pub use camera::{CloudMode, apply_look_delta, look_delta};
 use chunk::atlas::{AtlasUVMap, TextureAtlas};
 use chunk::buffer::{ChunkBufferStore, Layer, View};
 use chunk::mesh_source::MeshSource;
@@ -63,7 +63,6 @@ use thiserror::Error;
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
-use crate::app::input::InputState;
 use crate::entity::components::{LookDirection, Position};
 use crate::physics::block_shape::LocalBox;
 use crate::player::PlayerModelPart;
@@ -1365,24 +1364,9 @@ impl Renderer {
         }
     }
 
-    pub fn update_camera(
-        &mut self,
-        input: &mut InputState,
-        dt: f32,
-        sensitivity: f32,
-        invert_x: bool,
-        invert_y: bool,
-    ) {
-        self.camera
-            .update_look(input, dt, sensitivity, invert_x, invert_y);
-    }
-
-    pub fn sync_camera_pos(&mut self, position: Position) {
-        self.camera.sync_pos(position);
-    }
-
-    pub fn set_sleeping_camera_look(&mut self, yaw_deg: Option<f32>) {
-        self.camera.set_sleeping_look(yaw_deg);
+    /// Applies one frame of camera input, as the in-game setup computes it.
+    pub fn apply_view(&mut self, view: &RenderView) {
+        self.camera.apply_view(view);
     }
 
     pub fn tick_texture_animations(&mut self) {
@@ -1399,22 +1383,9 @@ impl Renderer {
         self.lightmap.tick(info);
     }
 
-    pub fn set_entity_camera_look(&mut self, look_dir: Option<LookDirection>) {
-        self.camera.set_entity_look(look_dir);
-    }
-
     /// The spectator view effect the world frame runs, if any.
     pub fn set_post_effect(&mut self, effect: Option<PostEffect>) {
         self.post_effects.set(&self.ctx.device, effect);
-    }
-
-    pub fn set_view_bob(&mut self, walk_dist: f32, bob: f32, enabled: bool) {
-        self.camera.set_view_bob(walk_dist, bob, enabled);
-    }
-
-    pub fn set_hurt(&mut self, hurt_time: u8, hurt_dir: f32, damage_tilt_strength: f32) {
-        self.camera
-            .set_hurt(hurt_time, hurt_dir, damage_tilt_strength);
     }
 
     pub fn reset_camera(&mut self, position: Position, look_dir: LookDirection) {
@@ -1423,11 +1394,6 @@ impl Renderer {
 
     pub fn set_camera_look_dir(&mut self, look_dir: LookDirection) {
         self.camera.set_look_dir(look_dir);
-    }
-
-    /// The part of this tick's vehicle turn the view eases into this frame.
-    pub fn set_camera_yaw_ease(&mut self, yaw_ease: f32) {
-        self.camera.set_yaw_ease(yaw_ease);
     }
 
     pub fn set_top_down_radius(&mut self, radius_blocks: f32) {
@@ -1505,16 +1471,12 @@ impl Renderer {
         self.camera.set_fluid_fov_factor(factor);
     }
 
-    pub fn set_death_time(&mut self, death_time: f32) {
-        self.camera.set_death_time(death_time);
-    }
-
-    pub fn set_render_partial_tick(&mut self, partial_tick: f32) {
-        self.camera.set_render_partial_tick(partial_tick);
-    }
-
     pub fn set_base_fov(&mut self, degrees: f32) {
         self.camera.base_fov_degrees = degrees;
+    }
+
+    pub fn camera_view(&self) -> RenderView {
+        RenderView::from_camera(&self.camera)
     }
 
     pub fn camera_look_dir(&self) -> LookDirection {
