@@ -393,6 +393,17 @@ impl Chunk {
         previous
     }
 
+    /// The cache combination stored for the block at a position of this
+    /// column.
+    pub(crate) fn cache_combination(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let key = CacheEntry::at(x.rem_euclid(16) as u32, y, z.rem_euclid(16) as u32);
+        let index = self
+            .block_cache
+            .binary_search_by_key(&key, CacheEntry::key)
+            .ok()?;
+        Some(self.block_cache[index].combination)
+    }
+
     pub(crate) fn cache_entries(&self) -> &Arc<[CacheEntry]> {
         &self.block_cache
     }
@@ -767,6 +778,27 @@ impl ChunkStore {
         chunk.block_state(x, y, z, self.min_y)
     }
 
+    /// The state to take shapes from: the cache variant of the block when a
+    /// mod computed one, else the state itself.
+    pub(crate) fn get_shape_state(
+        &self,
+        table: BlockStateTable,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> BlockState {
+        let state = self.get_block_state(x, y, z);
+        if !table.has_cache() {
+            return state;
+        }
+        let Some(chunk) = self.borrow_chunk(&ChunkPos::new(x.div_euclid(16), z.div_euclid(16)))
+        else {
+            return state;
+        };
+        let combination = chunk.read().cache_combination(x, y, z);
+        combination.map_or(state, |combination| table.cache_variant(state, combination))
+    }
+
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -855,6 +887,8 @@ mod tests {
     fn cache_combinations_stay_sorted_and_go_with_their_block() {
         let mut chunk = Chunk::empty(24);
         assert!(chunk.set_cache_combination(3, 70, 4, Some(5)));
+        assert_eq!(chunk.cache_combination(3 + 32, 70, 4 - 16), Some(5));
+        assert_eq!(chunk.cache_combination(3, 70, 5), None);
         assert!(chunk.set_cache_combination(1, -20, 9, Some(2)));
         assert!(chunk.set_cache_combination(3, 70, 2, Some(7)));
         assert!(!chunk.set_cache_combination(3, 70, 4, Some(5)));

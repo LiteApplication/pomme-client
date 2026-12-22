@@ -95,6 +95,10 @@ impl BlockDefinitions {
         self.dynamic.borrow_mut().bind_block(name, state_id)
     }
 
+    pub fn set_server_state_count(&self, count: u32) {
+        self.dynamic.borrow_mut().set_server_state_count(count);
+    }
+
     pub fn unload_block(&self, name: &str) -> bool {
         self.dynamic.borrow_mut().unload_block(name)
     }
@@ -193,6 +197,7 @@ impl BlockRegistry {
             })
             .collect();
         self.dynamic_generation = dynamic.generation();
+        self.tags = Arc::new(self.tags.with_local(dynamic.mod_tags()));
         published.attach_render(|data| self.render_assets.build_state_render(data));
         self.block_state_table = base.with_dynamic(published);
     }
@@ -253,11 +258,13 @@ impl BlockRegistry {
 
     pub(crate) fn replace_tags(&mut self, raw_tags: Vec<(String, Vec<i32>)>) {
         let names: Vec<_> = registry_names(self.block_state_table.table()).collect();
-        self.tags = Arc::new(resolve_block_tags(raw_tags, &names));
+        let tags = resolve_block_tags(raw_tags, &names);
+        self.tags = Arc::new(tags.with_local(self.definitions.dynamic.borrow().mod_tags()));
     }
 
     pub(crate) fn clear_tags(&mut self) {
-        self.tags = Arc::default();
+        let empty = BlockTags::default();
+        self.tags = Arc::new(empty.with_local(self.definitions.dynamic.borrow().mod_tags()));
     }
 
     pub(crate) fn tags(&self) -> &Arc<BlockTags> {

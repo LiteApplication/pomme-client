@@ -39,3 +39,34 @@ pub fn bind_block(
 pub fn bind_menu(menu: &str, id: u32) -> Result<(), BindError> {
     registry::bind_menu(menu, id)
 }
+
+/// Declares how many block states the server numbers (its highest state id
+/// plus one). The client keeps the states of its cache variants above it, so
+/// a server state is never mistaken for one; a bridge declares it with the
+/// registry sync, before or after the bindings. Without it the client assumes
+/// the server has the states of the vanilla blocks and those it bound.
+pub fn declare_state_count(count: u32) -> Result<(), BindError> {
+    registry::declare_state_count(count)
+}
+
+/// The state count this mod declared on this connection.
+#[must_use]
+pub fn bound_state_count() -> Option<u32> {
+    registry::bound_state_count()
+}
+
+/// The blocks this mod bound that the client took up on this connection, as
+/// block name and first state. A bridge that was reloaded mid-connection reads
+/// them in its `register` handler instead of waiting for the server to
+/// announce them again.
+#[must_use]
+pub fn bound_blocks() -> Vec<(String, u32)> {
+    registry::bound_blocks()
+}
+
+/// The menus this mod bound that the client took up on this connection, as
+/// menu name and registry id.
+#[must_use]
+pub fn bound_menus() -> Vec<(String, u32)> {
+    registry::bound_menus()
+}

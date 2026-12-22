@@ -437,6 +437,7 @@ interface block-handler {
         z: s32,
         properties: list<tuple<string, string>>,
         neighbours: list<option<neighbour>>,
+        diagonals: list<option<neighbour>>,
         block-entity: option<string>,
     }
 
@@ -551,6 +552,21 @@ interface registry {
     /// content mod, as its open-screen packet carries it. The menu is the
     /// `<mod id>:<name>` of one of the mod's screen layouts.
     bind-menu: func(menu: string, id: u32) -> result<_, bind-error>;
+
+    /// The blocks, as name and first state, and the menus, as name and id,
+    /// this mod bound that the client took up on this connection. A reloaded
+    /// bridge reads them in `register` instead of waiting for the server to
+    /// announce them again.
+    bound-blocks: func() -> list<tuple<string, u32>>;
+
+    /// Tells the client how many block states the server numbers (the highest
+    /// state id plus one). The client numbers the cache variants of mod
+    /// blocks above it, so a server state is never taken for one.
+    declare-state-count: func(count: u32) -> result<_, bind-error>;
+
+    /// The state count this mod declared on this connection, if any.
+    bound-state-count: func() -> option<u32>;
+    bound-menus: func() -> list<tuple<string, u32>>;
 }
 
 interface state {

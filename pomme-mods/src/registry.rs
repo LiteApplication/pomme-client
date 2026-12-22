@@ -3,6 +3,8 @@
 //! binds them here. The host compares the server's property layout with the
 //! one the mod declared before the client uses the ids.
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use wasmtime::StoreContextMut;
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
 
@@ -41,21 +43,34 @@ pub(crate) enum BindError {
     Full,
 }
 
-/// The block and menu bindings a bridge made since the client last took them.
 #[derive(Default)]
+struct Queued {
+    blocks: Vec<BlockBinding>,
+    menus: Vec<MenuBinding>,
+    bound_blocks: Vec<BlockBinding>,
+    bound_menus: Vec<MenuBinding>,
+    state_count: Option<u32>,
+    bound_state_count: Option<u32>,
+}
+
+/// The block and menu bindings a bridge made since the client last took them.
+/// A mod's worker instances share the queue of its main instance.
+#[derive(Clone, Default)]
 pub(crate) struct ModBindings {
     bridge: bool,
-    queued: Vec<BlockBinding>,
-    menus: Vec<MenuBinding>,
+    queued: Arc<Mutex<Queued>>,
 }
 
 impl ModBindings {
     pub(crate) fn new(bridge: bool) -> Self {
         Self {
             bridge,
-            queued: Vec::new(),
-            menus: Vec::new(),
+            queued: Arc::default(),
         }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queued> {
+        self.queued.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn check_room(&self, queued: usize) -> Result<(), BindError> {
@@ -69,23 +84,91 @@ impl ModBindings {
     }
 
     fn bind(&mut self, binding: BlockBinding) -> Result<(), BindError> {
-        self.check_room(self.queued.len())?;
-        self.queued.push(binding);
+        let mut queue = self.queue();
+        self.check_room(queue.blocks.len())?;
+        queue.blocks.push(binding);
         Ok(())
     }
 
     fn bind_menu(&mut self, binding: MenuBinding) -> Result<(), BindError> {
-        self.check_room(self.menus.len())?;
-        self.menus.push(binding);
+        let mut queue = self.queue();
+        self.check_room(queue.menus.len())?;
+        queue.menus.push(binding);
         Ok(())
     }
 
     pub(crate) fn take(&mut self) -> Vec<BlockBinding> {
-        std::mem::take(&mut self.queued)
+        std::mem::take(&mut self.queue().blocks)
     }
 
     pub(crate) fn take_menus(&mut self) -> Vec<MenuBinding> {
-        std::mem::take(&mut self.menus)
+        std::mem::take(&mut self.queue().menus)
+    }
+
+    /// Notes the bindings the client took up, for `bound-blocks` and
+    /// `bound-menus`.
+    pub(crate) fn remember(&self, blocks: &[BlockBinding], menus: &[MenuBinding]) {
+        let mut queue = self.queue();
+        for binding in blocks {
+            queue
+                .bound_blocks
+                .retain(|known| known.block != binding.block);
+            queue.bound_blocks.push(binding.clone());
+        }
+        for binding in menus {
+            queue.bound_menus.retain(|known| known.menu != binding.menu);
+            queue.bound_menus.push(binding.clone());
+        }
+    }
+
+    pub(crate) fn forget(&self) {
+        let mut queue = self.queue();
+        queue.bound_blocks.clear();
+        queue.bound_menus.clear();
+        queue.bound_state_count = None;
+    }
+
+    fn declare_state_count(&self, count: u32) -> Result<(), BindError> {
+        self.check_room(0)?;
+        self.queue().state_count = Some(count);
+        Ok(())
+    }
+
+    /// The server's block state count a bridge declared since the last call.
+    pub(crate) fn take_state_count(&self) -> Option<u32> {
+        self.queue().state_count.take()
+    }
+
+    pub(crate) fn remember_state_count(&self, count: u32) {
+        self.queue().bound_state_count = Some(count);
+    }
+
+    /// What `from` had taken up, for a new instance of the same mod.
+    pub(crate) fn inherit(&self, from: &Self) {
+        let (blocks, menus) = {
+            let queue = from.queue();
+            (queue.bound_blocks.clone(), queue.bound_menus.clone())
+        };
+        self.remember(&blocks, &menus);
+        if let Some(count) = from.queue().bound_state_count {
+            self.remember_state_count(count);
+        }
+    }
+
+    fn bound_blocks(&self) -> Vec<(String, u32)> {
+        self.queue()
+            .bound_blocks
+            .iter()
+            .map(|binding| (binding.block.clone(), binding.first_state))
+            .collect()
+    }
+
+    fn bound_menus(&self) -> Vec<(String, u32)> {
+        self.queue()
+            .bound_menus
+            .iter()
+            .map(|binding| (binding.menu.clone(), binding.id))
+            .collect()
     }
 }
 
@@ -149,6 +232,26 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
             let binding = MenuBinding { menu, id };
             Ok((store.data_mut().bindings.bind_menu(binding),))
         },
+    )?;
+    registry.func_wrap(
+        "declare-state-count",
+        |store: StoreContextMut<'_, ModState>, (count,): (u32,)| {
+            Ok((store.data().bindings.declare_state_count(count),))
+        },
+    )?;
+    registry.func_wrap(
+        "bound-state-count",
+        |store: StoreContextMut<'_, ModState>, (): ()| {
+            Ok((store.data().bindings.queue().bound_state_count,))
+        },
+    )?;
+    registry.func_wrap(
+        "bound-blocks",
+        |store: StoreContextMut<'_, ModState>, (): ()| Ok((store.data().bindings.bound_blocks(),)),
+    )?;
+    registry.func_wrap(
+        "bound-menus",
+        |store: StoreContextMut<'_, ModState>, (): ()| Ok((store.data().bindings.bound_menus(),)),
     )?;
     Ok(())
 }
@@ -217,6 +320,36 @@ mod tests {
         assert_eq!(bridge.bind(binding(0)), Err(BindError::Full));
         assert_eq!(bridge.take().len(), MAX_QUEUED_BINDINGS);
         assert!(bridge.take().is_empty());
+    }
+
+    #[test]
+    fn a_workers_bindings_reach_the_main_instances_queue() {
+        let mut main = ModBindings::new(true);
+        let mut worker = main.clone();
+        let binding = BlockBinding {
+            block: "pipes:pipe".into(),
+            first_state: 3,
+            properties: Vec::new(),
+        };
+        assert_eq!(worker.bind(binding.clone()), Ok(()));
+        assert_eq!(main.take(), vec![binding]);
+        assert!(worker.take().is_empty());
+    }
+
+    #[test]
+    fn only_a_bridge_declares_the_state_count_and_it_is_taken_once() {
+        assert_eq!(
+            ModBindings::new(false).declare_state_count(5),
+            Err(BindError::NotABridge)
+        );
+        let bridge = ModBindings::new(true);
+        assert_eq!(bridge.declare_state_count(40000), Ok(()));
+        assert_eq!(bridge.take_state_count(), Some(40000));
+        assert_eq!(bridge.take_state_count(), None);
+        let reloaded = ModBindings::new(true);
+        bridge.remember_state_count(40000);
+        reloaded.inherit(&bridge);
+        assert_eq!(reloaded.queue().bound_state_count, Some(40000));
     }
 
     #[test]

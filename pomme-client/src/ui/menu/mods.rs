@@ -58,6 +58,8 @@ pub(crate) struct ModRow {
     pub capabilities: Vec<CapabilityStatus>,
     pub reload_error: Option<String>,
     pub block_problems: Vec<String>,
+    /// Blocks of the mod the connected server's layout does not match.
+    pub block_refusals: Vec<String>,
     pub timings: Vec<(String, CallStats)>,
 }
 
@@ -791,6 +793,9 @@ impl MainMenu {
                 format!("Block file not loaded, {problem}"),
                 RED,
             ));
+        }
+        for refusal in &row.block_refusals {
+            rows.push(FormRow::Text(format!("Block refused here, {refusal}"), RED));
         }
 
         if let Some(key_id) = row.verification.as_ref().and_then(Verification::key_id) {
@@ -1549,6 +1554,7 @@ mod tests {
             capabilities: Vec::new(),
             reload_error: None,
             block_problems: Vec::new(),
+            block_refusals: Vec::new(),
             timings: Vec::new(),
         }
     }
@@ -1729,6 +1735,25 @@ mod tests {
         );
         let fine = shown(mod_row("alpha", ModStatus::Running, Verification::Unsigned));
         assert!(!fine.iter().any(|text| text.starts_with("Reload failed")));
+    }
+
+    #[test]
+    fn a_block_the_server_refused_is_listed_on_its_mod() {
+        let row = ModRow {
+            block_refusals: vec!["Mod alpha cannot use its block alpha:pipe".to_owned()],
+            ..mod_row("alpha", ModStatus::Running, Verification::Unsigned)
+        };
+        let view = ModsView {
+            rows: vec![row],
+            ..Default::default()
+        };
+        let (mut menu, mut key_bindings) =
+            menu_on(Screen::OptionsModDetail("alpha".to_owned()), view);
+        let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(texts(&result).iter().any(|text| {
+            text.to_string()
+                .starts_with("Block refused here, Mod alpha cannot use its block")
+        }));
     }
 
     fn status(capability: Capability, access: Access) -> CapabilityStatus {

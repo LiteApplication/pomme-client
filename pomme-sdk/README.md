@@ -90,7 +90,7 @@ A mod is a folder in the profile's `mods/` folder, or a zip of one (`cargo pomme
 | --- | --- |
 | `pomme.mod.json` | The manifest, the only required file |
 | `mod.wasm` | The component, at the path the manifest's `wasm` names |
-| `blocks/*.json` | Block definitions: properties, shape, light, hardness, sounds, model, cache |
+| `blocks/*.json` | Block definitions: properties, shape, light, hardness, sounds, `sound_events`, `tags`, model, cache |
 | `screens/*.json` | Container layouts, keyed by menu name, see Screens |
 | `assets/<id>/` | Blockstates, models, textures, sounds and lang files, as in a resource pack |
 | `signature.json` | The author's signature over the hash of every other file, see Signing |
@@ -711,8 +711,13 @@ fn pipe(query: &BlockQuery) -> State {
 }
 ```
 
-`BlockQuery` gives the position, the block's properties, the six neighbours (`None` where
-the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
+A block file's `sounds` names the vanilla block whose sounds it makes; `sound_events` overrides
+them with events of the mod's `sounds.json` (`volume`, `pitch`, and `break`, `step`, `place`,
+`hit`, `fall`, where an empty event is silent), and `tags` lists the block tags the block is in on
+the player's client (`minecraft:climbable`), read where the client reads tags.
+
+`BlockQuery` gives the position, the block's properties, the six neighbours and the 20
+diagonal ones (`diagonal([dx, dy, dz])`; `None` where the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
 block draws with the defaults of the block file, and its chunk is remeshed when a value
 differs. A block with a cache and no handler fails the load; a cache without the hook is
 a build error. The cache only changes how the block is drawn: collision, light and

@@ -286,6 +286,54 @@ pub struct StateShape {
 /// min_z, max_x, max_y, max_z]`.
 pub type ShapeBox = [f64; 6];
 
+/// Sound events a block makes in place of the ones of its `sounds` block;
+/// an empty event is silent.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundEvents {
+    pub volume: Option<f32>,
+    pub pitch: Option<f32>,
+    #[serde(rename = "break")]
+    pub break_event: Option<String>,
+    #[serde(rename = "step")]
+    pub step_event: Option<String>,
+    #[serde(rename = "place")]
+    pub place_event: Option<String>,
+    #[serde(rename = "hit")]
+    pub hit_event: Option<String>,
+    #[serde(rename = "fall")]
+    pub fall_event: Option<String>,
+}
+
+impl SoundEvents {
+    fn check(&self) -> Result<(), BlockError> {
+        let events = [
+            ("break sound", &self.break_event),
+            ("step sound", &self.step_event),
+            ("place sound", &self.place_event),
+            ("hit sound", &self.hit_event),
+            ("fall sound", &self.fall_event),
+        ];
+        for (what, event) in events {
+            match event {
+                Some(id) if !id.is_empty() && !is_resource_id(id) => {
+                    return Err(BlockError::InvalidResource {
+                        what,
+                        id: id.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        for (what, value) in [("volume", self.volume), ("pitch", self.pitch)] {
+            if let Some(value) = value.filter(|value| !value.is_finite() || *value <= 0.0) {
+                return Err(BlockError::InvalidSoundLevel { what, value });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockDef {
     /// The block's name inside the mod, `copper_pipe`.
@@ -300,6 +348,10 @@ pub struct BlockDef {
     pub properties: Vec<BlockProperty>,
     /// The vanilla block whose sounds the block makes.
     pub sounds: Option<String>,
+    /// Sound events of the mod's own, over the ones of `sounds`.
+    pub sound_events: Option<SoundEvents>,
+    /// Block tags the block is in on this client, `minecraft:climbable`.
+    pub tags: Vec<String>,
     /// `None` is a full cube, an empty list is no collision.
     pub collision: Option<Vec<ShapeBox>>,
     /// `None` is the collision shape.
@@ -336,6 +388,10 @@ pub enum BlockError {
     TooManyStates,
     #[error("invalid {what} {id:?}")]
     InvalidResource { what: &'static str, id: String },
+    #[error("the {what} {value} is not above 0")]
+    InvalidSoundLevel { what: &'static str, value: f32 },
+    #[error("the tag {0:?} is not a resource id or is listed twice")]
+    InvalidTag(String),
     #[error("a {shape} box {the_box:?} is not from {min} to {max} pixels, smallest corner first")]
     InvalidBox {
         shape: &'static str,
@@ -400,6 +456,10 @@ struct RawBlock {
     properties: Vec<RawProperty>,
     #[serde(default)]
     sounds: Option<String>,
+    #[serde(default)]
+    sound_events: Option<SoundEvents>,
+    #[serde(default)]
+    tags: Vec<String>,
     #[serde(default)]
     collision: Option<Vec<[f64; 6]>>,
     #[serde(default)]
@@ -715,6 +775,15 @@ impl BlockDef {
         };
         resource("model", &raw.model)?;
         resource("sounds", &raw.sounds)?;
+        raw.sound_events
+            .as_ref()
+            .map(SoundEvents::check)
+            .transpose()?;
+        for (index, tag) in raw.tags.iter().enumerate() {
+            if !is_resource_id(tag) || raw.tags[..index].contains(tag) {
+                return Err(BlockError::InvalidTag(tag.clone()));
+            }
+        }
         let collision = raw
             .collision
             .map(|boxes| check_shape("collision", &boxes))
@@ -742,6 +811,8 @@ impl BlockDef {
             occludes: raw.occludes,
             model: raw.model,
             sounds: raw.sounds,
+            sound_events: raw.sound_events,
+            tags: raw.tags,
             collision,
             outline,
             push_reaction: raw.push_reaction,
@@ -805,6 +876,37 @@ mod tests {
 
     fn parse(json: &str) -> Result<BlockDef, BlockError> {
         BlockDef::parse(json)
+    }
+
+    #[test]
+    fn sound_events_and_tags_are_checked() {
+        let block = parse(
+            r#"{"id":"pipe","sound_events":{"break":"pipes:block.pipe.break","hit":"","pitch":1.2},"tags":["minecraft:climbable","pipes:pipes"]}"#,
+        )
+        .unwrap();
+        let events = block.sound_events.unwrap();
+        assert_eq!(
+            events.break_event.as_deref(),
+            Some("pipes:block.pipe.break")
+        );
+        assert_eq!(events.hit_event.as_deref(), Some(""));
+        assert_eq!(events.pitch, Some(1.2));
+        assert_eq!(block.tags, ["minecraft:climbable", "pipes:pipes"]);
+        assert!(matches!(
+            parse(r#"{"id":"pipe","sound_events":{"step":"Bad Id"}}"#),
+            Err(BlockError::InvalidResource {
+                what: "step sound",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(r#"{"id":"pipe","sound_events":{"volume":0}}"#),
+            Err(BlockError::InvalidSoundLevel { what: "volume", .. })
+        ));
+        assert!(matches!(
+            parse(r#"{"id":"pipe","tags":["a","a"]}"#),
+            Err(BlockError::InvalidTag(_))
+        ));
     }
 
     #[test]

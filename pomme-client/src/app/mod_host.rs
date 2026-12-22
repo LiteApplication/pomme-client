@@ -187,6 +187,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            block_refusals: Vec::new(),
             timings: mods
                 .mod_timings(&entry.manifest.id)
                 .into_iter()
@@ -214,6 +215,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            block_refusals: Vec::new(),
             timings: Vec::new(),
         }
     }));
@@ -238,6 +240,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            block_refusals: Vec::new(),
             timings: Vec::new(),
         }
     }));
@@ -252,8 +255,16 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         capabilities: Vec::new(),
         reload_error: mods.reload_error(&failure.id).map(str::to_owned),
         block_problems: Vec::new(),
+        block_refusals: Vec::new(),
         timings: Vec::new(),
     }));
+    for row in &mut rows {
+        row.block_refusals = mods
+            .block_refusals()
+            .filter(|(owner, _)| *owner == row.id)
+            .map(|(_, reason)| reason.to_owned())
+            .collect();
+    }
     rows.sort_by_key(|row| row.name.to_lowercase());
 
     let name_of = |id: &str| {
