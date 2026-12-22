@@ -51,6 +51,8 @@ pub struct NonLivingRenders {
     pub framed_maps: Vec<FramedMap>,
 }
 
+/// `DragonFireballRenderer.submit`'s scale.
+const DRAGON_FIREBALL_SCALE: f32 = 2.0;
 /// `ItemFrameRenderer.BRIGHT_MAP_LIGHT_ADJUSTMENT`: a glow frame's map is
 /// lit this far below full bright.
 const BRIGHT_MAP_LIGHT_ADJUSTMENT: f32 = 30.0;

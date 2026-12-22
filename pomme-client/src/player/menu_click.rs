@@ -192,6 +192,8 @@ pub enum ContainerKind<'a> {
     Stonecutter(Option<&'a RecipeBookState>),
     /// The trading menu: two payments, the result, then the inventory.
     Merchant,
+    /// The lectern's book, the only slot; the menu has no inventory.
+    Lectern,
     CartographyTable,
 }
 
@@ -270,6 +272,7 @@ impl ContainerKind<'_> {
             Self::Crafter { .. } => Some(45),
             Self::Furnace
             | Self::Merchant
+            | Self::Lectern
             | Self::CartographyTable
             | Self::Chest { .. }
             | Self::ShulkerBox
@@ -1011,6 +1014,7 @@ fn quick_move(kind: ContainerKind, menu: &mut Menu, s: usize) {
             }
             ContainerKind::Stonecutter(recipes) => stonecutter_quick_move(kind, recipes, menu, s),
             ContainerKind::Merchant => merchant_quick_move(kind, menu, s),
+            ContainerKind::Lectern => break,
             ContainerKind::CartographyTable => cartography_quick_move(kind, menu, s),
             ContainerKind::Furnace => {
                 move_item_stack_to(kind, menu, s, 3..menu.len(), s == 2);
