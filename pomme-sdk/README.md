@@ -814,8 +814,21 @@ with the mod's `blocks/<id>.json`: when the names, values or order differ, the m
 refused for the connection and the Mods screen names the mod and the block. A block no mod
 declares is ignored, and a block that is never bound stays unavailable. Bindings are
 dropped when the connection ends. Content mods list the bridge under `depends`.
-`examples/bridge` is a bridge for a test server that sends `bridge:sync` lines; Fabric and
-NeoForge bridges need their registry sync packet formats, see the technical reference.
+`examples/bridge` is a bridge for a test server that sends `bridge:sync` lines.
+
+`pomme_sdk::loader` reads the registry sync of the two loaders, and `examples/fabric-bridge` and
+`examples/neoforge-bridge` are one-line bridges around it (`loader::fabric::install()`,
+`loader::neoforge::install()`; copy the manifest's `server` channels). Fabric's `fabric:registry/sync`
+(26.x) and `fabric:registry/sync/direct` (1.20.5 to 1.21.x, in slices) and NeoForge's
+`neoforge:frozen_registry_sync_start`, `neoforge:frozen_registry` and
+`neoforge:frozen_registry_sync_completed` give each block, item and menu its raw id, and the bridge
+binds the ones an installed mod declares. Neither loader sends state ids, so a block's first
+state is the number of states of the blocks before it: the client's own blocks (`registry::state_counts()`)
+are counted, and a server block the client has no mod for makes the mod blocks after it unplaceable
+(the log names the first). Neither sync carries property layouts either, so a bridge binds the
+layout the installed mod declares (`registry::declared_layout`), and the client's layout check cannot
+catch a server whose block differs. Fabric's server waits for the answer on
+`fabric:registry/sync/complete`, which the bridge sends even for a sync it cannot read.
 
 ## Items
 

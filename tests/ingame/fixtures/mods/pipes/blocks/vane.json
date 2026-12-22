@@ -1,0 +1,61 @@
+{
+  "id": "vane",
+  "hardness": 1,
+  "model": "pipes:block/rotor",
+  "occludes": false,
+  "item": false,
+  "collision": [
+    [
+      1,
+      0,
+      1,
+      15,
+      8,
+      15
+    ]
+  ],
+  "properties": [
+    {
+      "name": "facing",
+      "values": [
+        "north",
+        "east",
+        "south",
+        "west"
+      ]
+    }
+  ],
+  "cache": {
+    "fields": [
+      {
+        "name": "tilt",
+        "type": "u8",
+        "max": 6
+      },
+      {
+        "name": "speed",
+        "type": "u8",
+        "max": 4
+      }
+    ]
+  },
+  "entity_model": {
+    "model": "rotor",
+    "animations": [
+      {
+        "part": "arm",
+        "motion": "angle",
+        "axis": "x",
+        "field": "tilt",
+        "per_value": 15
+      },
+      {
+        "part": "blades",
+        "motion": "spin",
+        "axis": "y",
+        "field": "speed",
+        "per_value": 90
+      }
+    ]
+  }
+}

@@ -14,6 +14,7 @@ use super::{
     NATIVE_SLOT, NO_FLUID, PLACEABLE_BLOCKS, PropMap, PushReaction, SpecialCollision,
     block_data_slot, build_table, find_sibling,
 };
+use crate::app::mod_host::namespaced;
 
 /// A cheap, immutable handle to one cached version-selected state-ID table.
 /// Aliases share data; unsupported protocols use the native table.
@@ -130,6 +131,16 @@ impl BlockStateTable {
     /// `Block.BLOCK_STATE_REGISTRY.size()`).
     pub(crate) fn state_count(self) -> usize {
         self.table.len()
+    }
+
+    /// How many states each vanilla block has, in registry order, for the
+    /// loaders' registry sync (a block's first state is the number of states
+    /// before it).
+    pub(crate) fn vanilla_state_counts(self) -> Vec<(String, u32)> {
+        self.table
+            .chunk_by(|a, b| a.id == b.id)
+            .map(|states| (namespaced(states[0].id), states.len() as u32))
+            .collect()
     }
 
     /// Vanilla `setValue`: `state` with property `key` set to `value`, searched

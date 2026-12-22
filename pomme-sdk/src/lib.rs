@@ -22,6 +22,7 @@ pub mod events;
 pub mod frames;
 pub mod hud;
 pub mod interaction;
+pub mod loader;
 pub mod network;
 pub mod raw_input;
 pub mod registry;
