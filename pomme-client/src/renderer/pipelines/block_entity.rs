@@ -316,6 +316,10 @@ const DECORATED_POT_DIR: &str = "textures/entity/decorated_pot";
 
 /// `Sheets.DECORATED_POT_SIDE`: a side with no pattern.
 const POT_SIDE_BLANK: &str = "minecraft:decorated_pot_side";
+/// `EnchantTableRenderer.BOOK_TEXTURE`, the book a lectern holds.
+const BOOK_TEXTURES: &[&[ResourceId]] = &[&[resource_id!(
+    "minecraft:textures/entity/enchantment/enchanting_table_book.png"
+)]];
 const HANGING_SIGN_TEXTURES: &[&[ResourceId]] = sign_textures!("hanging/");
 
 /// A texture only the assets from before 26.2 have. From 26.2 a sign is a
@@ -477,10 +481,10 @@ fn base_part_count(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> us
 /// The parts' pose: a chest's or shulker box's lid, a banner's flag, or a
 /// skull's jaw or ears.
 fn part_anim(info: &BlockEntityRenderInfo, model: &BakedEntityModel) -> PartAnim {
-    match (&info.banner, info.skull_animation) {
+    match (&info.banner, info.kind) {
         (Some(banner), _) => flag_anim(model, banner.phase),
-        (None, Some(animation)) => block_entity_model::skull_pose(model, animation),
-        (None, None) => lid_anim(info.kind, info.lid_open),
+        (None, BlockEntityKind::Lectern) => block_entity_model::lectern_book_pose(),
+        (None, kind) => lid_anim(kind, info.lid_open),
     }
 }
 
@@ -695,6 +699,12 @@ fn base_kind_definitions() -> Vec<KindDef> {
             models: vec![block_entity_model::bake_decorated_pot_model()],
             tex_variants: DECORATED_POT_TEXTURES,
             tex_size: 32,
+        },
+        KindDef {
+            kind: BlockEntityKind::Lectern,
+            models: vec![block_entity_model::bake_book_model()],
+            tex_variants: BOOK_TEXTURES,
+            tex_size: 64,
         },
     ]
 }
