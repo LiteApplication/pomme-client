@@ -33,8 +33,8 @@ void main() {
     v_light = light_lane_color(light);
     bool has_normal = dot(normal.xyz, normal.xyz) > 0.0;
     v_diffuse = has_normal
-        ? entity_diffuse(light, mat4(1.0), normal.xyz, rel, camera_block.w)
-        : 1.0;
+        ? entity_face_diffuse(light, mat4(1.0), normal.xyz, camera_block.w)
+        : vec2(1.0);
     v_fog = total_fog_value(rel, fog_env, camera_pos.w, fog_color.w);
     v_fog_color = fog_color.rgb;
 }

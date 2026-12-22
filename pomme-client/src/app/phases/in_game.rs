@@ -16,9 +16,8 @@ use crate::app::input;
 use crate::app::input::{Action, InputKey, KeyBindings};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::{Gfx, spawner};
-use crate::app::{TICK_RATE, input};
 use crate::attribute::AttributeKind;
-use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, SoundRef};
+use crate::audio::{CATEGORY_AMBIENT, CATEGORY_PLAYERS, CATEGORY_WEATHER, SoundRef};
 use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
@@ -35,6 +34,7 @@ use crate::entity::{
 };
 use crate::net::connection::ConnectionHandle;
 use crate::net::user_properties;
+use crate::particle::ServerParticleKind;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, play_block_sound, send_use_swing,
 };
@@ -812,14 +812,6 @@ impl GameState {
     /// The vehicle this client moves and reports with `MoveVehicle`.
     pub fn steered_vehicle(&self) -> Option<i32> {
         self.steered_boat().or_else(|| self.steered_mount())
-    }
-
-    /// `PlayerRideableJumping.getJumpCooldown` of the jumpable vehicle. An
-    /// equine's is always 0.
-    pub fn riding_jump_cooldown(&self) -> u32 {
-        self.controlled_vehicle_id
-            .and_then(|id| self.entity_store.living.get(&id))
-            .map_or(0, |e| e.dash_cooldown)
     }
 
     /// The ridden vehicle when it is living; the living-store lookup is
@@ -4140,7 +4132,6 @@ pub fn update_game(
         let jump_cooldown = game.jumpable_vehicle_cooldown();
         let can_jump_bar = jump_cooldown.is_some();
         let jump_charge = game.player.jump_riding_scale;
-        let jump_cooldown = game.riding_jump_cooldown() > 0;
         let xp_prioritized =
             is_survival && game.xp_display_start_tick + 100 > game.tick_count as i64;
         let bar_choice = if game.waypoints.has_waypoints() {
@@ -5732,6 +5723,7 @@ pub fn update_game(
                     axolotl: extras.axolotl,
                     panda: extras.panda,
                     armadillo: extras.armadillo,
+                    frog: extras.frog,
                     camel: extras.camel,
                     goat: extras.goat,
                     ender_dragon: extras.ender_dragon,
@@ -7345,6 +7337,7 @@ struct EntityExtras {
     axolotl: crate::renderer::entity_model::AxolotlAnims,
     panda: crate::renderer::entity_model::PandaAnims,
     armadillo: crate::renderer::entity_model::ArmadilloAnims,
+    frog: crate::renderer::entity_model::FrogAnims,
     camel: crate::renderer::entity_model::CamelAnims,
     goat: crate::renderer::entity_model::GoatAnims,
     ender_dragon: crate::renderer::entity_model::EnderDragonAnims,
@@ -7793,6 +7786,18 @@ fn entity_extras(
         EntityKind::IronGolem => golem_extras(e, alpha),
         EntityKind::Armadillo => EntityExtras {
             armadillo: armadillo_anims(e, alpha),
+            ..Default::default()
+        },
+        // `FrogRenderer.extractRenderState`.
+        EntityKind::Frog => EntityExtras {
+            variant_index: e.variant,
+            frog: crate::renderer::entity_model::FrogAnims {
+                swimming: e.is_in_water,
+                jump: e.frog.jump_start.map(|s| anim_clock_secs(e, s, alpha)),
+                croak: e.frog.croak_start.map(|s| anim_clock_secs(e, s, alpha)),
+                tongue: e.frog.tongue_start.map(|s| anim_clock_secs(e, s, alpha)),
+                swim_idle: e.frog.swim_idle_start.map(|s| anim_clock_secs(e, s, alpha)),
+            },
             ..Default::default()
         },
         EntityKind::Camel | EntityKind::CamelHusk => EntityExtras {
@@ -8945,7 +8950,6 @@ mod tests {
         MeshGate, detached_distance, has_red_overlay, jumpable_vehicle_cooldown, scroll_wheel,
         section_bit, section_bits, tick_block_light_flicker, ticks_to_run, vehicle_chain,
     };
-    use crate::app::TICK_RATE;
     use crate::entity::LivingEntity;
     use crate::entity::components::{LookDirection, Position};
 

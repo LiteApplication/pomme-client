@@ -22,7 +22,9 @@ use crate::renderer::Renderer;
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
 use crate::renderer::chunk::mesher::MeshDispatcher;
 use crate::renderer::chunk::moving_blocks::MovingBlockRender;
-use crate::renderer::entity_model::leash_knot_body_transform;
+use crate::renderer::entity_model::{
+    leash_knot_body_transform, llama_spit_body_transform, wither_skull_body_transform,
+};
 use crate::renderer::pipelines::custom_geometry::{
     CustomQuad, CustomRender, CustomTexture, CustomVertex,
 };
@@ -294,6 +296,11 @@ fn push_entity(
             light: light(),
             ..Default::default()
         }),
+        EntityKind::LightningBolt => {
+            if let Some(bolt) = &e.lightning {
+                lightning::push(&mut out.quads, relative, bolt.seed);
+            }
+        }
         EntityKind::EndCrystal => {
             out.entities.push(EntityRenderInfo {
                 outline_color: outline,

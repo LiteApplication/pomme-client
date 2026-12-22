@@ -3835,6 +3835,7 @@ mod tests {
             &ItemTags::default(),
             false,
             false,
+            false,
             dvec3(1.5, 64.0, -0.5),
             player_aabb,
             LookDirection::new(0.0, 0.0),

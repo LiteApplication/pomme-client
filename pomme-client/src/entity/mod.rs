@@ -1,5 +1,6 @@
 pub mod boat;
 pub mod body_rotation;
+pub mod breeze;
 pub mod camel;
 pub mod components;
 pub mod creaking;
@@ -12,11 +13,13 @@ pub mod glowing;
 pub mod guardian;
 pub mod horse;
 pub mod illusioner;
+pub mod interpolation;
 pub mod leash;
 pub mod light;
 pub mod minecart;
 pub mod minecart_lerp;
 pub mod non_living;
+pub mod ravager;
 pub mod ridden;
 pub mod shadow;
 pub mod vehicle;
@@ -1080,6 +1083,7 @@ pub struct LivingEntity {
     pub illusioner: illusioner::IllusionerSim,
     pub guardian: guardian::GuardianSim,
     pub creaking: creaking::CreakingSim,
+    pub ravager: ravager::RavagerSim,
     pub camel: camel::CamelSim,
     pub ridden: ridden::RiddenState,
     pub warden: warden::WardenSim,
@@ -1601,6 +1605,7 @@ impl LivingEntity {
             illusioner: illusioner::IllusionerSim::default(),
             guardian: guardian::GuardianSim::default(),
             creaking: creaking::CreakingSim::default(),
+            ravager: ravager::RavagerSim::default(),
             camel: camel::CamelSim::default(),
             ridden: ridden::RiddenState::default(),
             warden: warden::WardenSim::default(),
@@ -1779,7 +1784,7 @@ impl LivingEntity {
             && self.equipment(EquipmentSlot::Saddle).is_some()
     }
 
-    pub fn tick_interpolation(&mut self) {
+    pub fn tick_interpolation(&mut self, relative_tick_speed: f32, world: CollisionWorld<'_>) {
         self.save_previous_state();
 
         let interpolated = self.interpolate(relative_tick_speed, world);
@@ -2007,9 +2012,10 @@ impl LivingEntity {
         }
     }
 
-    /// `AbstractNautilus.tick`'s dash: the flag ends below the minimum and
-    /// the cooldown counts down. TODO: its dash-ready sound and the `BUBBLE`
-    /// trail it spawns in water, which pomme has no particle for.
+    // TODO: `AbstractNautilus.tick` also plays the dash-ready sound and spawns
+    // the `BUBBLE` trail; the sound is silent on a client (`makeSound` plays
+    // for no player) and there is no bubble particle yet.
+    /// The dash part of `AbstractNautilus.tick`.
     fn tick_dash(&mut self) {
         if self.dashing
             && self.dash_cooldown
@@ -3105,7 +3111,6 @@ impl EntityStore {
             (kind, 20, Long(tick)) if is_camel(kind) => {
                 entity.camel.set_last_pose_change_tick(tick);
             }
-            (k, 20, Bool(b)) if is_nautilus(k) => entity.set_dashing(b),
             (EntityKind::Creaking, 16, Bool(b)) => entity.creaking.set_can_move(b),
             (EntityKind::Creaking, 17, Bool(b)) => entity.creaking.set_active(b),
             (EntityKind::Creaking, 18, Bool(b)) => entity.creaking.set_tearing_down(b),
@@ -3151,8 +3156,13 @@ impl EntityStore {
         if let Some(entity) = self.living.get_mut(&id) {
             entity.is_crouching = pose == POSE_CROUCHING;
             entity.camel.set_pose(pose);
-            if entity.entity_type == EntityKind::Warden {
-                entity.warden.set_pose(pose as i32, entity.age_in_ticks);
+            match entity.entity_type {
+                EntityKind::Warden => entity.warden.set_pose(pose as i32, entity.age_in_ticks),
+                EntityKind::Breeze => entity.breeze.set_pose(pose, entity.age_in_ticks),
+                _ => {}
+            }
+            if entity.entity_type == EntityKind::Frog {
+                entity.frog.set_pose(pose, entity.age_in_ticks);
             }
         }
     }
@@ -3517,10 +3527,16 @@ impl EntityStore {
                 }
                 continue;
             }
+            if probes_water(&entity.entity_type) {
+                entity.is_in_water = entity.probe_water(chunks, block_state_table);
+            }
             // The camel its rider steers ticked before the rider.
             let steered = Some(id) == controlled_vehicle_id && entity.is_steerable();
             if !steered {
-                entity.tick_interpolation();
+                entity.tick_interpolation(
+                    relative_tick_speed,
+                    CollisionWorld::new(chunks, block_state_table),
+                );
             }
             entity.camel.game_time = game_time;
             let dx = entity.position.x - entity.prev_position.x;
@@ -3570,9 +3586,6 @@ impl EntityStore {
                 entity.tick_party(chunks, block_state_table);
             }
             entity.tick_kind_anims();
-            if is_nautilus(entity.entity_type) {
-                entity.tick_dash();
-            }
             if entity.entity_type == EntityKind::Creaking {
                 entity.creaking.tick(entity.age_in_ticks, entity.death_time);
             }
@@ -3796,11 +3809,6 @@ pub fn is_animal(kind: EntityKind) -> bool {
                 | EntityKind::Wolf
                 | EntityKind::ZombieNautilus
         )
-}
-
-/// Vanilla `AbstractNautilus`.
-pub fn is_nautilus(kind: EntityKind) -> bool {
-    matches!(kind, EntityKind::Nautilus | EntityKind::ZombieNautilus)
 }
 
 /// Vanilla `Llama` and its `TraderLlama` subclass: `AbstractHorse`s that
@@ -5323,41 +5331,6 @@ mod tests {
         assert!(!store.living[&1].dashing);
         assert_eq!(store.living[&1].dash_cooldown, 0);
         assert_eq!(store.living[&1].camel.jump_cooldown(), 0);
-    }
-
-    #[test]
-    fn nautilus_dash_runs_a_cooldown_and_ends_after_the_minimum_duration() {
-        let mut store = EntityStore::new();
-        spawn(
-            &mut store,
-            1,
-            EntityKind::Nautilus,
-            Position::new(0.0, 64.0, 0.0),
-        );
-        if let Some(nautilus) = store.living.get_mut(&1) {
-            nautilus.set_dashing(true);
-        }
-        assert_eq!(
-            store.living[&1].dash_cooldown, 0,
-            "data applied before the first tick starts no cooldown"
-        );
-
-        tick(&mut store);
-        if let Some(nautilus) = store.living.get_mut(&1) {
-            nautilus.set_dashing(true);
-        }
-        assert_eq!(store.living[&1].dash_cooldown, NAUTILUS_DASH_COOLDOWN_TICKS);
-
-        for _ in 0..NAUTILUS_DASH_MINIMUM_DURATION_TICKS + 1 {
-            tick(&mut store);
-        }
-        assert!(store.living[&1].dashing);
-        tick(&mut store);
-        assert!(!store.living[&1].dashing);
-        for _ in 0..NAUTILUS_DASH_COOLDOWN_TICKS {
-            tick(&mut store);
-        }
-        assert_eq!(store.living[&1].dash_cooldown, 0);
     }
 
     #[test]

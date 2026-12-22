@@ -2696,7 +2696,6 @@ pub enum SpriteId {
     JumpBarBackground,
     JumpBarCooldown,
     JumpBarProgress,
-    JumpBarCooldown,
     LocatorBarBackground,
     LocatorDotDefault0,
     LocatorDotDefault1,
