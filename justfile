@@ -169,6 +169,7 @@ ci-singleplayer:
 mod-sdk-test:
     @cargo test -p pomme-sdk-macros -p pomme-sdk -- --include-ignored
     @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/freecam/Cargo.toml --target wasm32-wasip2 -- -D warnings
+    @CARGO_TARGET_DIR=target/mod-examples cargo clippy --manifest-path pomme-sdk/examples/events/Cargo.toml --target wasm32-wasip2 --all-features -- -D warnings
 
 # Regenerate a version's packet-id table from the decompiled reference.
 protogen version="26.3":

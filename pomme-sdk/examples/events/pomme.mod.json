@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "events",
+  "version": "1.0.0",
+  "name": "Events",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["events"]
+}

@@ -35,14 +35,19 @@ pomme-sdk = { path = "../pomme-client/pomme-sdk" }
   "version": "1.0.0",
   "wasm": "mod.wasm",
   "hooks": ["build_view", "filter_input"],
-  "keybinds": [{ "id": "toggle", "default": "F6", "category": "freecam" }]
+  "keybinds": [
+    { "id": "toggle", "name": "Toggle freecam", "default": "F6", "category": "Freecam" }
+  ],
+  "settings": [
+    { "id": "speed", "type": "float", "label": "Speed", "default": 0.5, "min": 0.05, "max": 10 }
+  ]
 }
 ```
 
 `src/lib.rs`:
 
 ```rust,ignore
-use pomme_sdk::{InputFrame, RenderView, hook, lifecycle, mod_main};
+use pomme_sdk::{InputFrame, RenderView, hook, info, keys, lifecycle, mod_main};
 
 mod_main!("pomme.mod.json");
 
@@ -53,12 +58,15 @@ fn freecam(view: &mut RenderView) {
 
 #[hook(filter_input)]
 fn hold_player(frame: &mut InputFrame) {
-    frame.clear_movement();
+    if keys::take_clicks(ids::KEY_TOGGLE) > 0 {
+        frame.clear_movement();
+    }
 }
 
-#[lifecycle(join)]
-fn on_join() {
-    println!("joined, toggle key is {}", ids::KEY_TOGGLE);
+#[lifecycle(register)]
+fn register() -> Result<(), String> {
+    info(&format!("speed is {}", ids::SETTING_SPEED.get()));
+    Ok(())
 }
 ```
 
@@ -79,27 +87,97 @@ build never compiles it.
 `Cargo.toml`. It reads and validates the manifest while compiling and generates:
 
 - `PommeMod`, the type the exports are attached to;
-- `ids::MOD_ID` and one `ids::KEY_<ID>` constant per manifest keybind, each an
-  `Identifier` such as `freecam:toggle`. A misspelled id is a build error.
+- `ids::MOD_ID`, one `ids::KEY_<ID>` constant per manifest keybind, each an
+  `Identifier` such as `freecam:toggle`, and one `ids::SETTING_<ID>` constant per
+  manifest setting, each a `Setting<T>`. A misspelled id is a build error.
 
 `#[hook(build_view)]` and `#[hook(filter_input)]` mark the handler of a hook. The
-manifest's `hooks` list and the handlers must match in both directions: a declared
-hook without a handler, a handler for an undeclared hook, a hook name the SDK does not
-know and a second handler for the same hook are all build errors. The host only calls
-hooks that the manifest declares.
+manifest's `hooks` list has to declare the hook: a handler for an undeclared hook, a
+hook name the SDK does not know and a second handler for the same hook are build
+errors. The host only calls hooks that the manifest declares. A declared hook needs a
+handler or a listener (see Events); when it has neither, loading fails, see Registration.
 
 - `build_view`: `fn(&mut RenderView)`, called once per frame before the renderer draws.
   Position, look and fov can be overridden. The player itself does not move.
 - `filter_input`: `fn(&mut InputFrame)`, called when look input is applied and once per
   tick with the movement keys. Clear movement or look to keep it from the player.
+- `events`: the mod is told of chat, block changes, entity spawns and removals and player
+  status, see Events.
 
 `#[lifecycle(event)]` marks the handler of a lifecycle event: `register`, `unload`,
 `tick_start`, `tick_end`, `join`, `disconnect`, `resources_reloaded` or
 `config_changed`. Each takes no arguments, and an event without a handler does nothing.
-Lifecycle events are not listed in the manifest.
+Lifecycle events are not listed in the manifest. `register` may return
+`Result<(), E: ToString>`: an `Err` fails the load, and the host disables the mod and
+keeps the message.
 
-Only these two hooks exist in the SDK for now. A manifest that lists another hook fails
-to build.
+## Events
+
+`pomme_sdk::events` follows Fabric API: an event is reached through a group
+(`ClientTickEvents::end_client_tick()`) and listeners are added from
+`#[lifecycle(register)]`.
+
+```rust,ignore
+use pomme_sdk::events::{ClientReceiveMessageEvents, ClientTickEvents};
+
+#[lifecycle(register)]
+fn register() {
+    ClientReceiveMessageEvents::chat().register(|message| {
+        pomme_sdk::info(&message.text);
+    });
+    ClientTickEvents::end_client_tick().register(|| {});
+}
+```
+
+Listeners run in registration order inside their phase. `register_phase(phase, listener)`
+puts one in another phase, and `add_phase_ordering(first, second)` makes the listeners of
+`first` run before those of `second` (`DEFAULT_PHASE` is the phase of the others). An
+ordering that contradicts an earlier one fails registration.
+
+- Always sent, no hook needed: `ClientTickEvents::{start_client_tick, end_client_tick}`,
+  `ClientPlayConnectionEvents::{join, disconnect}`,
+  `ClientLifecycleEvents::{client_stopping, resources_reloaded}` and
+  `ConfigEvents::changed`. They are the lifecycle events.
+- Hook `events`: `ClientReceiveMessageEvents::chat`, `ClientLevelEvents::blocks_changed`,
+  `ClientEntityEvents::{entity_load, entities_unload}` and
+  `ClientPlayerEvents::{health_changed, experience_changed, game_mode_changed,
+  dimension_changed}`. A mod only observes them: it cannot change or cancel an event, and
+  it is told before the client applies it. Block names and entity kinds are namespaced
+  ids such as `minecraft:stone`.
+- Hook `build_view`: `WorldRenderEvents::build_view`. Hook `filter_input`:
+  `ClientInputEvents::filter_input`. They run after the `#[hook]` handler, if there is one.
+
+`keys::KeyMappingHelper::register_key_mapping(ids::KEY_TOGGLE)` returns a `KeyMapping`
+with `is_down`, `was_just_pressed` and `take_clicks`.
+
+### Registration
+
+Registration is checked when the mod loads, and the mod is disabled with the message when
+it fails: a listener on an event whose hook the manifest does not declare, a declared
+hook with no handler or listener, a key mapping the manifest does not declare or that
+belongs to another mod, and a contradicting phase ordering. An `Err` returned from
+`register` fails it too. Listeners added after `register` returned are logged as
+errors and dropped.
+
+## Keybinds, settings and logging
+
+Manifest `keybinds` are registered in Pomme's controls at load, under the manifest's
+`category`, with `name` (or the id) as the label and `default` as the default key.
+The player rebinds them there. Read one with `keys::held`, `keys::just_pressed` or
+`keys::take_clicks` and an `ids::KEY_*` constant. The state is that of the start of the
+frame, and `take_clicks` returns each press once.
+
+Manifest `settings` have a `type` (`bool`, `int` and `float` with optional `min`
+and `max`, `enum` with `values`, `string` with `max_length`), a `default`, and an
+optional `label` and `category`. Pomme reads them without running the mod and keeps the
+player's values in `<profile>/config/<id>.json`. `ids::SETTING_*.get()` returns the
+current value. When one changes, `config_changed` runs.
+
+`pomme_sdk::{trace, debug, info, warn, error}` write to Pomme's log, tagged with the mod
+id. A call over its line or size budget is cut.
+
+Only these three hooks exist in the SDK for now. A manifest that lists another hook
+fails to build.
 
 ## Types
 
@@ -130,10 +208,11 @@ outside 0 to 180) is disabled until the game restarts, and its data stays.
 just mod-sdk-test
 ```
 
-runs the compile-fail tests for the macros and an integration test that builds the
-example for `wasm32-wasip2` and loads it into the real mod host.
+runs the compile-fail tests for the macros and integration tests that build the examples
+(`freecam`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+load them into the real mod host.
 
 ## Not yet
 
-An event layer in the style of Fabric API, `cargo pomme new/run/pack`, signed packages,
-`#[state]` segments, `#[block]`, and host imports for keybinds, logging and blocks.
+`cargo pomme new/run/pack`, signed packages, `#[state]` segments, `#[block]`, and a
+host import for blocks.

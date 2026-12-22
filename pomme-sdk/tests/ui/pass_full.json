@@ -4,5 +4,9 @@
   "version": "1.0.0",
   "wasm": "mod.wasm",
   "hooks": ["build_view", "filter_input"],
-  "keybinds": [{ "id": "toggle", "category": "demo" }]
+  "keybinds": [{ "id": "toggle", "category": "demo" }],
+  "settings": [
+    { "id": "speed", "type": "float", "default": 0.5, "min": 0, "max": 4 },
+    { "id": "mode", "type": "enum", "default": "a", "values": ["a", "b"] }
+  ]
 }
