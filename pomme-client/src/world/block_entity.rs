@@ -172,15 +172,6 @@ impl PotWobble {
     }
 }
 
-/// An enchantment's place in the connection's registry.
-fn enchantment_ids(registries: &RegistryHolder) -> impl Fn(&Identifier) -> Option<Enchantment> {
-    move |name| {
-        registries
-            .index_of(&ENCHANTMENT_REGISTRY.into(), name)
-            .map(Enchantment::new_raw)
-    }
-}
-
 /// Vanilla `ShelfBlockEntity`'s items and whether they sit on the shelf's
 /// bottom.
 #[derive(Clone, Debug, Default)]
@@ -196,7 +187,6 @@ impl ShelfDisplay {
     /// `ShelfBlockEntity.loadAdditional`: `ContainerHelper.loadAllItems`'
     /// slotted stacks and `align_items_to_bottom`.
     fn from_nbt(nbt: &NbtCompound, registries: &RegistryHolder) -> Self {
-        let enchantments = enchantment_ids(registries);
         let mut items: [Option<ItemStackData>; Self::SLOTS] = Default::default();
         for entry in nbt
             .list("Items")
@@ -206,7 +196,8 @@ impl ShelfDisplay {
         {
             let slot = usize::from(entry.byte("Slot").unwrap_or(0) as u8);
             if let Some(item) = items.get_mut(slot) {
-                *item = stack_from_nbt(entry, &enchantments);
+                *item = ItemStack::from_nbt(entry, &SessionNames(registries))
+                    .and_then(|stack| stack.as_present().cloned());
             }
         }
         Self {
@@ -234,7 +225,8 @@ impl VaultDisplay {
         let item = nbt
             .compound("shared_data")
             .and_then(|shared| shared.compound("display_item"))
-            .and_then(|item| stack_from_nbt(item, &enchantment_ids(registries)));
+            .and_then(|item| ItemStack::from_nbt(item, &SessionNames(registries)))
+            .and_then(|stack| stack.as_present().cloned());
         Self {
             item,
             ..Self::default()
