@@ -1,4 +1,4 @@
-package pomme:mods@0.2.0;
+package pomme:mods@1.0.0;
 
 interface lifecycle {
     register: func() -> result<_, string>;
@@ -357,8 +357,62 @@ interface files-pick {
     poll: func() -> status;
 }
 
+interface payload {
+    enum send-error {
+        not-connected,
+        not-declared,
+        too-large,
+        rate-limited,
+    }
+
+    send: func(channel: string, data: list<u8>) -> result<_, send-error>;
+    is-registered: func(channel: string) -> bool;
+}
+
+interface payload-handler {
+    on-payload: func(channel: string, data: list<u8>);
+}
+
+interface state {
+    enum state-error {
+        absent,
+        no-access,
+        not-declared,
+        layout-mismatch,
+        conflict,
+        bad-data,
+    }
+
+    record snapshot {
+        revision: u64,
+        data: list<u8>,
+    }
+
+    read: func(owner: string, segment: string, layout: string) -> result<snapshot, state-error>;
+    write: func(owner: string, segment: string, layout: string, revision: u64, data: list<u8>) -> result<_, state-error>;
+}
+
+interface worker {
+    enum worker-error {
+        unknown-target,
+        too-large,
+        full,
+        stopped,
+    }
+
+    name: func() -> string;
+    post: func(target: string, data: list<u8>) -> result<_, worker-error>;
+}
+
+interface worker-handler {
+    on-message: func(sender: string, data: list<u8>);
+}
+
 world mod-world {
     import log;
+    import payload;
+    import state;
+    import worker;
     import keybinds;
     import settings;
     import player;
@@ -373,4 +427,6 @@ world mod-world {
     export input;
     export hud;
     export tooltip;
+    export payload-handler;
+    export worker-handler;
 }

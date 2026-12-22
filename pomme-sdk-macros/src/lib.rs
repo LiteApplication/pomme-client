@@ -3,11 +3,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use pomme_mods::{Hook, Manifest, SettingValue};
+use pomme_mods::{Hook, MAIN_INSTANCE, Manifest, SettingValue};
 use proc_macro::{Span, TokenStream};
 use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
-use syn::{ItemFn, LitStr, parse_macro_input};
+use syn::{Fields, ItemFn, ItemStruct, LitStr, Type, parse_macro_input};
 
 const SUPPORTED_HOOKS: [Hook; 6] = [
     Hook::Events,
@@ -43,6 +43,8 @@ const LIFECYCLE: [&str; 8] = [
 ];
 
 const REGISTER: &str = "register";
+const MANIFEST_FILE: &str = "pomme.mod.json";
+const STATE_HINT: &str = "declare it under \"state\" in pomme.mod.json";
 
 fn setting_type(default: &SettingValue) -> (TokenStream2, TokenStream2) {
     match default {
@@ -203,6 +205,20 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             quote! { if PommeMod::#has { ::pomme_sdk::events::note_handler(#name); } }
         })
         .collect::<Vec<_>>();
+    let channels = manifest.server.iter().flat_map(|server| {
+        server.channels.iter().map(move |path| {
+            let name = const_name("CHANNEL_", path);
+            let namespace = &server.namespace;
+            quote! { pub const #name: ::pomme_sdk::Identifier = ::pomme_sdk::Identifier::new(#namespace, #path); }
+        })
+    });
+    let worker_names: Vec<&str> = std::iter::once(MAIN_INSTANCE)
+        .chain(manifest.workers.iter().map(String::as_str))
+        .collect();
+    let worker_hidden_names: Vec<Ident> = worker_names
+        .iter()
+        .map(|name| worker_hidden(name))
+        .collect();
     let hook_names = manifest.hooks.iter().map(|hook| hook.name());
     let key_ids = manifest.keybinds.iter().map(|key| &key.id);
     let lifecycle = LIFECYCLE.iter().map(|event| {
@@ -245,6 +261,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             pub const KEYBINDS: &[&str] = &[#(#key_ids),*];
             #(#keys)*
             #(#settings)*
+            #(#channels)*
         }
 
         #(#declarations)*
@@ -252,8 +269,24 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                events, hud, input, lifecycle, tooltip, view,
+                events, hud, input, lifecycle, payload_handler, tooltip, view, worker_handler,
             };
+
+            #[doc(hidden)]
+            trait WorkerDefaults {
+                #(fn #worker_hidden_names(_: &str, _: &[u8]) {})*
+            }
+
+            impl<T> WorkerDefaults for T {}
+
+            impl worker_handler::Guest for PommeMod {
+                fn on_message(from: ::std::string::String, data: ::std::vec::Vec<u8>) {
+                    match ::pomme_sdk::worker::name().as_str() {
+                        #(#worker_names => PommeMod::#worker_hidden_names(&from, &data),)*
+                        _ => {}
+                    }
+                }
+            }
             use ::pomme_sdk::hooks::Defaults as _;
             use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
 
@@ -286,6 +319,12 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
                     advanced: bool,
                 ) -> ::std::vec::Vec<tooltip::Line> {
                     #item_tooltip
+                }
+            }
+
+            impl payload_handler::Guest for PommeMod {
+                fn on_payload(channel: ::std::string::String, data: ::std::vec::Vec<u8>) {
+                    ::pomme_sdk::network::dispatch(&channel, &data);
                 }
             }
 
@@ -403,6 +442,247 @@ fn expand_lifecycle(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2
             #[doc(hidden)]
             pub fn #hidden() {
                 #handler()
+            }
+        }
+    })
+}
+
+fn worker_hidden(name: &str) -> Ident {
+    format_ident!("__pomme_worker_{}", name.replace('-', "_"))
+}
+
+fn own_manifest(path: Option<&LitStr>, span: proc_macro2::Span) -> syn::Result<Manifest> {
+    let literal = path
+        .cloned()
+        .unwrap_or_else(|| LitStr::new(MANIFEST_FILE, span));
+    let json = fs::read_to_string(manifest_path(&literal)?)
+        .map_err(|e| syn::Error::new(span, format!("cannot read the manifest: {e}")))?;
+    Manifest::parse(&json).map_err(|e| syn::Error::new(span, e))
+}
+
+/// `name` and the optional `manifest = "path"` of a `#[worker]` or `#[state]`.
+fn manifest_option(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<LitStr> {
+    meta.value()?.parse()
+}
+
+/// Marks a function as the handler of the messages sent to a worker instance
+/// declared under `workers` in the manifest, or to `main`:
+/// `#[worker(voice)] fn handle(from: &str, data: &[u8])`.
+#[proc_macro_attribute]
+pub fn worker(args: TokenStream, item: TokenStream) -> TokenStream {
+    let function = parse_macro_input!(item as ItemFn);
+    let mut name = None;
+    let mut manifest = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("manifest") {
+            manifest = Some(manifest_option(&meta)?);
+        } else if let Some(ident) = meta.path.get_ident() {
+            name = Some(ident.clone());
+        } else {
+            return Err(meta.error("expected a worker name"));
+        }
+        Ok(())
+    });
+    parse_macro_input!(args with parser);
+    let Some(name) = name else {
+        return syn::Error::new(Span::call_site().into(), "name the worker: #[worker(name)]")
+            .into_compile_error()
+            .into();
+    };
+    expand_worker(&name, manifest.as_ref(), &function)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_worker(
+    name: &Ident,
+    manifest: Option<&LitStr>,
+    function: &ItemFn,
+) -> syn::Result<TokenStream2> {
+    let manifest = own_manifest(manifest, name.span())?;
+    let known = name == MAIN_INSTANCE || manifest.workers.iter().any(|worker| name == worker);
+    if !known {
+        return Err(syn::Error::new(
+            name.span(),
+            format!("the manifest declares no worker {name}, add it to \"workers\""),
+        ));
+    }
+    let handler = &function.sig.ident;
+    let hidden = worker_hidden(&name.to_string());
+    Ok(quote! {
+        #function
+
+        impl crate::PommeMod {
+            #[doc(hidden)]
+            pub fn #hidden(from: &str, data: &[u8]) {
+                #handler(from, data)
+            }
+        }
+    })
+}
+
+struct StateArgs {
+    owner: Option<String>,
+    name: Option<String>,
+    manifest: Option<LitStr>,
+}
+
+fn state_args(args: TokenStream) -> syn::Result<StateArgs> {
+    let mut parsed = StateArgs {
+        owner: None,
+        name: None,
+        manifest: None,
+    };
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("manifest") {
+            parsed.manifest = Some(manifest_option(&meta)?);
+            return Ok(());
+        }
+        let slot = if meta.path.is_ident("owner") {
+            &mut parsed.owner
+        } else if meta.path.is_ident("name") {
+            &mut parsed.name
+        } else {
+            return Err(meta.error("expected `owner`, `name` or `manifest`"));
+        };
+        *slot = Some(manifest_option(&meta)?.value());
+        Ok(())
+    });
+    syn::parse::Parser::parse(parser, args)?;
+    Ok(parsed)
+}
+
+fn field_type_name(ty: &Type) -> syn::Result<String> {
+    let text = quote!(#ty).to_string().replace(' ', "");
+    let name = match text.as_str() {
+        "Vec<u8>" => "bytes",
+        "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => {
+            &text
+        }
+        _ => {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "a state field is a bool, an integer, f32, f64 or Vec<u8>",
+            ));
+        }
+    };
+    Ok(name.to_owned())
+}
+
+fn snake_case(pascal: &str) -> String {
+    let mut out = String::new();
+    for (at, c) in pascal.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if at > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Declares a state segment from a struct of `bool`, integer, `f32`, `f64`
+/// and `Vec<u8>` fields. The struct must match the segment of the same name
+/// under `state` in the manifest, which the compiler checks; it gets
+/// `read()` and `update(|value| ..)`. `#[state(name = "camera")]` names the
+/// segment, and `#[state(owner = "copperworks")]` declares a segment of a mod
+/// this one requires or suggests, whose layout the host checks at run time.
+#[proc_macro_attribute]
+pub fn state(args: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    state_args(args)
+        .and_then(|args| expand_state(&args, &item))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_state(args: &StateArgs, item: &ItemStruct) -> syn::Result<TokenStream2> {
+    let Fields::Named(fields) = &item.fields else {
+        return Err(syn::Error::new_spanned(
+            item,
+            "a state struct has named fields",
+        ));
+    };
+    let ident = &item.ident;
+    let segment = args
+        .name
+        .clone()
+        .unwrap_or_else(|| snake_case(&ident.to_string()));
+    let names: Vec<&Ident> = fields
+        .named
+        .iter()
+        .filter_map(|f| f.ident.as_ref())
+        .collect();
+    let types: Vec<&Type> = fields.named.iter().map(|f| &f.ty).collect();
+    let layout = names
+        .iter()
+        .zip(&types)
+        .map(|(name, ty)| Ok(format!("{name}:{}", field_type_name(ty)?)))
+        .collect::<syn::Result<Vec<_>>>()?
+        .join(",");
+    let owner = match &args.owner {
+        Some(owner) => owner.clone(),
+        None => {
+            let manifest = own_manifest(args.manifest.as_ref(), ident.span())?;
+            let decl = manifest
+                .state
+                .iter()
+                .find(|decl| decl.name == segment)
+                .ok_or_else(|| {
+                    syn::Error::new(
+                        ident.span(),
+                        format!("the manifest has no state segment {segment:?}, {STATE_HINT}"),
+                    )
+                })?;
+            if decl.fingerprint() != layout {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    format!(
+                        "the struct holds {layout:?} but the manifest declares {:?} for {segment:?}",
+                        decl.fingerprint()
+                    ),
+                ));
+            }
+            manifest.id
+        }
+    };
+    Ok(quote! {
+        #item
+
+        impl ::pomme_sdk::state::Segment for #ident {
+            const OWNER: &'static str = #owner;
+            const NAME: &'static str = #segment;
+            const LAYOUT: &'static str = #layout;
+
+            fn encode(&self) -> ::std::vec::Vec<u8> {
+                let mut out = ::std::vec::Vec::new();
+                #(::pomme_sdk::state::StateField::encode(&self.#names, &mut out);)*
+                out
+            }
+
+            fn decode(data: &[u8]) -> ::std::option::Option<Self> {
+                let mut input = data;
+                let value = Self {
+                    #(#names: <#types as ::pomme_sdk::state::StateField>::decode(&mut input)?,)*
+                };
+                input.is_empty().then_some(value)
+            }
+        }
+
+        impl #ident {
+            /// The segment as it is now.
+            pub fn read() -> ::std::result::Result<Self, ::pomme_sdk::state::StateError> {
+                ::pomme_sdk::state::read::<Self>()
+            }
+
+            /// Changes the segment; see `pomme_sdk::state::update`.
+            pub fn update<R>(
+                change: impl ::std::ops::FnMut(&mut Self) -> R,
+            ) -> ::std::result::Result<R, ::pomme_sdk::state::StateError> {
+                ::pomme_sdk::state::update::<Self, R>(change)
             }
         }
     })

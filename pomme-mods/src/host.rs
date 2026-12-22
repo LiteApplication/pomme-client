@@ -2,7 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use thiserror::Error;
@@ -25,23 +26,66 @@ use crate::grants::{GRANTS_FILE, GrantState, GrantStore};
 use crate::imports::{self, KeyState, ModKeys};
 use crate::manifest::{Capability, Hook, KeybindDecl, Manifest};
 use crate::order::{
-    HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
+    API_VERSION, HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve,
 };
+use crate::payload::{self, ModPayloads, OutgoingPayload};
+use crate::segments::{self, Readable, Segments};
 use crate::settings::{ModSettings, SettingError, SettingValue};
 use crate::signature::{Verification, signer, verify};
 use crate::storage::{ModStorage, Quota, WorldKey};
 use crate::timing::{CallKind, CallStats, ModTiming, Timings};
 use crate::trusted::{TRUSTED_KEYS_FILE, TrustedKeys};
 use crate::wasi::{self, ModWasi, Mounts};
+use crate::workers::{self, Peers, WorkerEnv, WorkerLink, WorkerSeed, WorkerSet};
 
 mod grants;
 
 pub use grants::{Access, CapabilityStatus, GrantError};
 
+use crate::manifest::MAIN_INSTANCE;
+
 const PACKAGE: &str = "pomme:mods";
-const API_VERSION: &str = "0.2.0";
 const FUEL_PER_CALL: u64 = 5_000_000;
-const MEMORY_LIMIT_BYTES: usize = 64 << 20;
+const WALL_CLOCK_BUDGET: Duration = Duration::from_millis(500);
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+pub(crate) const MEMORY_LIMIT_BYTES: usize = 64 << 20;
+const WORKER_MESSAGES_PER_TICK: usize = 64;
+const STATE_FLUSH_TICKS: u32 = 200;
+
+/// What one call into a mod may spend: instructions (fuel) and wall-clock
+/// time (epochs). Overrunning either traps the call and disables the mod. Each
+/// instance of a mod, workers included, gets a fresh budget per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgets {
+    pub fuel: u64,
+    pub wall_clock: Duration,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            fuel: FUEL_PER_CALL,
+            wall_clock: WALL_CLOCK_BUDGET,
+        }
+    }
+}
+
+pub(crate) type SharedBudgets = Arc<RwLock<Budgets>>;
+
+impl Budgets {
+    pub(crate) fn current(shared: &SharedBudgets) -> Self {
+        *shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives `store` a fresh budget for the next call into it.
+    pub(crate) fn arm(self, store: &mut Store<ModState>) -> wasmtime::Result<()> {
+        let ticks = self.wall_clock.as_nanos().div_ceil(EPOCH_TICK.as_nanos());
+        store.set_epoch_deadline(u64::try_from(ticks).unwrap_or(u64::MAX));
+        store.set_fuel(self.fuel)
+    }
+}
 const MAX_FOV_DEGREES: f32 = 180.0;
 
 /// What a `build_view` mod sees and may override of the frame's view.
@@ -218,7 +262,7 @@ pub(crate) fn interface(name: &str) -> String {
     format!("{PACKAGE}/{name}@{API_VERSION}")
 }
 
-fn typed_export<P, R>(
+pub(crate) fn typed_export<P, R>(
     instance: &Instance,
     store: &mut Store<ModState>,
     interface: &ComponentExportIndex,
@@ -245,7 +289,7 @@ fn hook_export<T: ComponentType + Lift + Lower>(
     typed_export(instance, store, &iface, name)
 }
 
-fn interface_export(
+pub(crate) fn interface_export(
     instance: &Instance,
     store: &mut Store<ModState>,
     name: &str,
@@ -254,7 +298,7 @@ fn interface_export(
 }
 
 pub(crate) struct ModState {
-    limits: StoreLimits,
+    pub(crate) limits: StoreLimits,
     pub(crate) wasi: ModWasi,
     pub(crate) id: String,
     pub(crate) keys: ModKeys,
@@ -263,6 +307,10 @@ pub(crate) struct ModState {
     pub(crate) player: Option<PlayerView>,
     pub(crate) caps: ModCaps,
     pub(crate) mounts: Mounts,
+    pub(crate) payloads: ModPayloads,
+    pub(crate) segments: Arc<Segments>,
+    pub(crate) readable: Readable,
+    pub(crate) worker: WorkerLink,
 }
 
 impl ModState {
@@ -303,6 +351,21 @@ impl ModState {
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
 type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
+type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
+type MessageFunc = TypedFunc<(String, Vec<u8>), ()>;
+
+/// A mod's segments in the host's registry, saved and removed when the mod
+/// goes.
+struct Registered {
+    segments: Arc<Segments>,
+    id: String,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.segments.unregister(&self.id);
+    }
+}
 
 struct LifecycleFuncs {
     register: RegisterFunc,
@@ -319,9 +382,15 @@ struct LoadedMod {
     events: Option<TypedFunc<(ModEvent,), ()>>,
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
+    payload: Option<PayloadFunc>,
+    on_message: Option<MessageFunc>,
+    peers: Arc<Peers>,
+    workers: Option<WorkerSet>,
+    budgets: SharedBudgets,
     disabled: Option<String>,
     timings: Timings,
     verification: Verification,
+    _registered: Registered,
 }
 
 /// One loaded mod as the future mod list shows it.
@@ -336,7 +405,7 @@ pub struct ModEntry<'a> {
 }
 
 impl LoadedMod {
-    fn load(env: &LoadEnv<'_>, package: ModPackage) -> wasmtime::Result<Self> {
+    fn load(env: &LoadEnv<'_>, package: ModPackage, readable: Readable) -> wasmtime::Result<Self> {
         let LoadEnv {
             runtime,
             storage,
@@ -344,6 +413,8 @@ impl LoadedMod {
             grants,
             devices,
             playback,
+            budgets,
+            segments,
         } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
@@ -391,10 +462,40 @@ impl LoadedMod {
         for keybind in &package.manifest.keybinds {
             keys.declare(&keybind.id);
         }
+        segments.register(id, &package.manifest.state, storage.state_file(id));
+        let registered = Registered {
+            segments: Arc::clone(segments),
+            id: id.to_owned(),
+        };
+        let (peers, queues) = WorkerSet::channels(&package.manifest.workers);
+        let seed = WorkerSeed {
+            id: id.to_owned(),
+            display_name: package.manifest.display_name().to_owned(),
+            gate: gate.clone(),
+            devices: devices.clone(),
+            playback: playback.clone(),
+            quota: wasi.quota(),
+            data: storage.data_dir(id),
+            package: package_dir.clone(),
+            staging: storage.picked_dir(id),
+            world: None,
+            settings: (package.manifest.settings.clone(), storage.config_file(id)),
+            segments: Arc::clone(segments),
+            readable: readable.clone(),
+            keybinds: package
+                .manifest
+                .keybinds
+                .iter()
+                .map(|keybind| keybind.id.clone())
+                .collect(),
+        };
         let mut store = Store::new(
             &runtime.engine,
             ModState {
                 wasi,
+                segments: Arc::clone(segments),
+                readable,
+                worker: WorkerLink::of(MAIN_INSTANCE, &peers),
                 id: id.to_owned(),
                 keys,
                 settings,
@@ -408,6 +509,7 @@ impl LoadedMod {
                     package.manifest.display_name(),
                 ),
                 mounts,
+                payloads: ModPayloads::new(package.manifest.server.clone()),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_LIMIT_BYTES)
                     .trap_on_grow_failure(true)
@@ -415,7 +517,7 @@ impl LoadedMod {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(FUEL_PER_CALL)?;
+        Budgets::current(budgets).arm(&mut store)?;
         let instance = pre.instantiate(&mut store)?;
         let lifecycle = match interface_export(&instance, &mut store, "lifecycle") {
             Some(iface) => Some(LifecycleFuncs {
@@ -461,16 +563,49 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "item-tooltip")
             })
             .transpose()?;
+        let payload = package
+            .manifest
+            .server
+            .as_ref()
+            .is_some_and(|server| !server.channels.is_empty())
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "payload-handler")
+                    .ok_or_else(|| wasmtime::format_err!("missing export payload-handler"))?;
+                typed_export(&instance, &mut store, &iface, "on-payload")
+            })
+            .transpose()?;
+        let on_message = (!package.manifest.workers.is_empty())
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "worker-handler")
+                    .ok_or_else(|| wasmtime::format_err!("missing export worker-handler"))?;
+                typed_export(&instance, &mut store, &iface, "on-message")
+            })
+            .transpose()?;
+        let workers = (!queues.is_empty()).then(|| {
+            let env = WorkerEnv {
+                engine: &runtime.engine,
+                pre: &pre,
+                budgets,
+                seed: &seed,
+            };
+            WorkerSet::start(&env, &peers, queues)
+        });
         Ok(Self {
             package,
             storage: storage.clone(),
             store,
+            on_message,
+            peers,
+            workers,
+            budgets: Arc::clone(budgets),
+            _registered: registered,
             lifecycle,
             view,
             input,
             events,
             hud,
             tooltip,
+            payload,
             disabled: None,
             timings: Timings::default(),
             verification,
@@ -492,6 +627,9 @@ impl LoadedMod {
     /// Mounts `/world` at the folder for `world`, or unmounts it.
     fn mount_world(&mut self, world: Option<&WorldKey>) {
         let dir = world.map(|key| self.storage.world_dir(self.id(), key));
+        if let Some(workers) = &self.workers {
+            workers.world_changed(dir.as_ref());
+        }
         let state = self.store.data_mut();
         state.mounts.world = dir;
         let mounted = state
@@ -514,10 +652,10 @@ impl LoadedMod {
         call: impl FnOnce(&mut Store<ModState>) -> wasmtime::Result<R>,
     ) -> Option<R> {
         self.store.data_mut().reset_log_budget();
+        self.store.data_mut().payloads.reset_call();
         let started = Instant::now();
-        let result = self
-            .store
-            .set_fuel(FUEL_PER_CALL)
+        let result = Budgets::current(&self.budgets)
+            .arm(&mut self.store)
             .and_then(|()| call(&mut self.store));
         self.timings.record(kind, started.elapsed());
         match result {
@@ -603,7 +741,49 @@ impl LoadedMod {
         });
     }
 
+    fn receive(&mut self, path: &str, data: &[u8]) {
+        let Some(func) = self.payload else {
+            return;
+        };
+        self.call(CallKind::Payload, |store| {
+            func.call(store, (path.to_owned(), data.to_vec()))
+        });
+    }
+
+    fn poll_workers(&mut self, event: Lifecycle) {
+        if let Some(failure) = self.workers.as_ref().and_then(WorkerSet::failure) {
+            self.disable(&failure);
+            return;
+        }
+        let Some(func) = self.on_message.filter(|_| event == Lifecycle::TickStart) else {
+            return;
+        };
+        for message in self.peers.take_inbox(WORKER_MESSAGES_PER_TICK) {
+            let delivered = self.call(CallKind::Worker, |store| {
+                func.call(store, (message.from, message.data))
+            });
+            if delivered.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn timings(&self) -> Vec<(CallKind, CallStats)> {
+        let mut all: Vec<(CallKind, CallStats)> = self.timings.iter().copied().collect();
+        for (kind, stats) in self.workers.iter().flat_map(WorkerSet::timings) {
+            match all.iter_mut().find(|(known, _)| *known == kind) {
+                Some((_, sum)) => sum.merge(&stats),
+                None => all.push((kind, stats)),
+            }
+        }
+        all
+    }
+
     fn notify(&mut self, event: Lifecycle) {
+        self.poll_workers(event);
+        if self.is_disabled() {
+            return;
+        }
         let Some(funcs) = &self.lifecycle else {
             return;
         };
@@ -647,6 +827,9 @@ impl Runtime {
         let mut linker = Linker::<ModState>::new(&self.engine);
         wasi::add_to_linker(&mut linker)?;
         imports::add_to_linker(&mut linker)?;
+        payload::add_to_linker(&mut linker)?;
+        segments::add_to_linker(&mut linker)?;
+        workers::add_to_linker(&mut linker)?;
         capabilities::add_to_linker(&mut linker, declared)?;
         Ok(linker)
     }
@@ -660,6 +843,8 @@ struct LoadEnv<'a> {
     grants: &'a Grants,
     devices: &'a SharedDevices,
     playback: &'a Playback,
+    budgets: &'a SharedBudgets,
+    segments: &'a Arc<Segments>,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -676,6 +861,8 @@ pub struct InactiveEntry<'a> {
     pub verification: &'a Verification,
     /// Whether the player turned the mod off.
     pub turned_off: bool,
+    /// Why the connection's server turned the mod away, until it ends.
+    pub refused: Option<&'a str>,
     /// A required mod that is not running, when that keeps this one off.
     pub blocked_by: Option<&'a str>,
 }
@@ -722,6 +909,11 @@ pub struct ModHost {
     grants: Grants,
     devices: SharedDevices,
     playback: Playback,
+    server_channels: HashSet<String>,
+    refused: HashMap<String, String>,
+    budgets: SharedBudgets,
+    segments: Arc<Segments>,
+    ticks_since_flush: u32,
 }
 
 impl ModHost {
@@ -763,6 +955,11 @@ impl ModHost {
             ),
             devices: SharedDevices::default(),
             playback: Playback::default(),
+            server_channels: HashSet::new(),
+            refused: HashMap::new(),
+            budgets: SharedBudgets::default(),
+            segments: Arc::default(),
+            ticks_since_flush: 0,
         };
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
@@ -816,6 +1013,25 @@ impl ModHost {
             .map(|source| verify(source, trusted));
     }
 
+    /// The mods `package` may reach the state of: the ones it requires and the
+    /// ones it suggests that are loaded inside the range.
+    fn readable_by(&self, package: &ModPackage) -> Readable {
+        let manifest = &package.manifest;
+        let required = manifest
+            .depends
+            .keys()
+            .filter(|id| id.as_str() != HOST_API_ID);
+        let suggested = manifest.suggests.iter().filter(|(id, range)| {
+            self.mods.iter().any(|loaded| {
+                loaded.id() == id.as_str() && range.matches(&loaded.package.manifest.version)
+            })
+        });
+        required
+            .chain(suggested.map(|(id, _)| id))
+            .cloned()
+            .collect()
+    }
+
     /// The first required mod that has a wasm entry and is not loaded.
     fn blocking_dependency(&self, package: &ModPackage) -> Option<String> {
         package
@@ -849,7 +1065,13 @@ impl ModHost {
                 continue;
             }
             let runtime = match &self.runtime {
-                Some(runtime) if !self.disabled.contains(&id) && blocking.is_none() => runtime,
+                Some(runtime)
+                    if !self.disabled.contains(&id)
+                        && !self.refused.contains_key(&id)
+                        && blocking.is_none() =>
+                {
+                    runtime
+                }
                 Some(_) => {
                     let verification = verify(&package.source, &self.trusted);
                     self.inactive.push(InactiveMod {
@@ -867,6 +1089,7 @@ impl ModHost {
                 continue;
             };
             let spare = package.clone();
+            let readable = self.readable_by(&package);
             let env = LoadEnv {
                 runtime,
                 storage,
@@ -874,8 +1097,10 @@ impl ModHost {
                 grants: &self.grants,
                 devices: &self.devices,
                 playback: &self.playback,
+                budgets: &self.budgets,
+                segments: &self.segments,
             };
-            match LoadedMod::load(&env, package) {
+            match LoadedMod::load(&env, package, readable) {
                 Ok(loaded) => {
                     self.mods.push(loaded);
                     started.insert(id);
@@ -970,10 +1195,10 @@ impl ModHost {
     /// Every mod's calls by kind, since the host started or `reset_timings`.
     pub fn timings(&self) -> impl Iterator<Item = ModTiming<'_>> {
         self.mods.iter().flat_map(|loaded| {
-            loaded.timings.iter().map(|(kind, stats)| ModTiming {
+            loaded.timings().into_iter().map(|(kind, stats)| ModTiming {
                 mod_id: loaded.id(),
-                kind: *kind,
-                stats: *stats,
+                kind,
+                stats,
             })
         })
     }
@@ -993,13 +1218,50 @@ impl ModHost {
     pub fn reset_timings(&mut self) {
         for loaded in &mut self.mods {
             loaded.timings.clear();
+            if let Some(workers) = &loaded.workers {
+                workers.clear_timings();
+            }
         }
     }
 
     fn engine() -> wasmtime::Result<Engine> {
         let mut config = Config::new();
-        config.consume_fuel(true).wasm_component_model(true);
-        Engine::new(&config)
+        config
+            .consume_fuel(true)
+            .epoch_interruption(true)
+            .wasm_component_model(true);
+        let engine = Engine::new(&config)?;
+        let weak = engine.weak();
+        std::thread::Builder::new()
+            .name("mod-epochs".to_owned())
+            .spawn(move || {
+                while let Some(engine) = weak.upgrade() {
+                    engine.increment_epoch();
+                    drop(engine);
+                    std::thread::sleep(EPOCH_TICK);
+                }
+            })?;
+        Ok(engine)
+    }
+
+    /// What each call into a mod may spend, from now on.
+    pub fn set_budgets(&self, budgets: Budgets) {
+        *self
+            .budgets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = budgets;
+    }
+
+    /// The bytes of a mod's state segment as the mods share it, or none when
+    /// the mod is not loaded or declares no such segment.
+    #[must_use]
+    pub fn state_snapshot(&self, mod_id: &str, segment: &str) -> Option<Vec<u8>> {
+        self.segments.peek(mod_id, segment)
+    }
+
+    /// Saves the persisted segments that changed since they were last saved.
+    pub fn flush_state(&self) {
+        self.segments.flush_all();
     }
 
     /// Whether some enabled mod declares `hook`; call sites guard on this so
@@ -1072,6 +1334,13 @@ impl ModHost {
     }
 
     fn notify_where(&mut self, event: Lifecycle, mut include: impl FnMut(&str) -> bool) {
+        if event == Lifecycle::TickEnd {
+            self.ticks_since_flush += 1;
+            if self.ticks_since_flush >= STATE_FLUSH_TICKS {
+                self.ticks_since_flush = 0;
+                self.segments.flush_all();
+            }
+        }
         each_in_chain(
             &mut self.mods,
             &self.lifecycle_chain,
@@ -1144,6 +1413,9 @@ impl ModHost {
             .find(|loaded| loaded.id() == mod_id)
             .ok_or_else(|| SettingError::UnknownMod(mod_id.to_owned()))?;
         if loaded.store.data_mut().settings.set(setting, value)? {
+            if let Some(workers) = &loaded.workers {
+                workers.settings_changed();
+            }
             loaded.notify(Lifecycle::ConfigChanged);
         }
         Ok(())
@@ -1175,7 +1447,9 @@ impl ModHost {
         if !self.knows(mod_id) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such mod"));
         }
-        self.storage()?.clear_data(mod_id)
+        let storage = self.storage()?;
+        self.segments.clear(mod_id, &storage.state_file(mod_id))?;
+        storage.clear_data(mod_id)
     }
 
     /// Tells a mod and every loaded mod that requires it (directly or not) to
@@ -1284,6 +1558,10 @@ impl ModHost {
             source: &inactive.package.source,
             verification: &inactive.verification,
             turned_off: self.disabled.contains(&inactive.package.manifest.id),
+            refused: self
+                .refused
+                .get(&inactive.package.manifest.id)
+                .map(String::as_str),
             blocked_by: self
                 .blocking_dependency(&inactive.package)
                 .and_then(|id| self.start_order.iter().find(|known| **known == id))
@@ -1415,6 +1693,153 @@ impl ModHost {
         self.replace_order(order)
     }
 
+    /// The ids of the payload channels the running mods use, for the client to
+    /// announce to a server.
+    #[must_use]
+    pub fn payload_channels(&self) -> Vec<String> {
+        self.mods
+            .iter()
+            .filter(|loaded| !loaded.is_disabled())
+            .flat_map(|loaded| loaded.store.data().payloads.channel_ids())
+            .collect()
+    }
+
+    fn set_server_channels(&mut self, change: impl FnOnce(&mut HashSet<String>)) {
+        change(&mut self.server_channels);
+        for loaded in &mut self.mods {
+            loaded
+                .store
+                .data_mut()
+                .payloads
+                .set_registered(&self.server_channels);
+        }
+    }
+
+    /// The server announced channels with `minecraft:register`.
+    pub fn server_registered(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.set_server_channels(|channels| channels.extend(ids));
+    }
+
+    /// The server withdrew channels with `minecraft:unregister`.
+    pub fn server_unregistered(&mut self, ids: &[String]) {
+        self.set_server_channels(|channels| channels.retain(|id| !ids.contains(id)));
+    }
+
+    /// Hands a payload from the server to the mod whose namespace and declared
+    /// channels it matches; any other payload is not a mod's and is dropped.
+    pub fn receive_payload(&mut self, id: &str, data: &[u8]) {
+        let target = self.mods.iter().position(|loaded| {
+            !loaded.is_disabled() && loaded.store.data().payloads.path_of(id).is_some()
+        });
+        if let Some(loaded) = target.map(|index| &mut self.mods[index]) {
+            let path = loaded.store.data().payloads.path_of(id).map(str::to_owned);
+            if let Some(path) = path {
+                loaded.receive(&path, data);
+            }
+        }
+    }
+
+    /// The payloads the mods sent since the last call, in the order the mods
+    /// run, for the client to write to the connection.
+    pub fn take_payloads(&mut self) -> Vec<OutgoingPayload> {
+        let mut out = Vec::new();
+        each_in_chain(&mut self.mods, &self.lifecycle_chain, false, |loaded| {
+            out.extend(loaded.store.data_mut().payloads.take());
+        });
+        out
+    }
+
+    /// Why a running mod that needs a companion server cannot work on this
+    /// connection, if it cannot.
+    fn server_refusal(&self, loaded: &LoadedMod, integrated: bool) -> Option<String> {
+        let server = loaded
+            .package
+            .manifest
+            .server
+            .as_ref()
+            .filter(|s| s.requires)?;
+        let namespace = server.namespace.as_str();
+        if integrated {
+            return Some(format!(
+                "needs the companion server mod {namespace:?}, which singleplayer does not have"
+            ));
+        }
+        let prefix = format!("{namespace}:");
+        if !self
+            .server_channels
+            .iter()
+            .any(|id| id.starts_with(&prefix))
+        {
+            return Some(format!(
+                "the server has no companion for the namespace {namespace:?}: it registered no channel there"
+            ));
+        }
+        server
+            .channels
+            .iter()
+            .map(|path| server.channel_id(path))
+            .find(|id| !self.server_channels.contains(id))
+            .map(|id| format!("the server did not register the channel {id:?}"))
+    }
+
+    /// Checks every running mod that needs a companion server against the one
+    /// this connection reached (`integrated` for singleplayer) and turns the
+    /// ones that fail away until the connection ends, with their dependents.
+    /// Returns every mod unloaded, in unload order, for the client to remove
+    /// their keybinds.
+    pub fn refuse_for_server(&mut self, integrated: bool) -> Vec<String> {
+        let refusals: Vec<(String, String)> = self
+            .lifecycle_chain
+            .iter()
+            .map(|&index| &self.mods[index])
+            .filter(|loaded| !loaded.is_disabled())
+            .filter_map(|loaded| {
+                self.server_refusal(loaded, integrated)
+                    .map(|check| (loaded.id().to_owned(), check))
+            })
+            .collect();
+        let mut unloaded = Vec::new();
+        for (id, check) in refusals {
+            tracing::warn!("Mod {id} refused for this connection: {check}");
+            self.refused.insert(id.clone(), check);
+            unloaded.extend(self.unload(&id));
+        }
+        unloaded
+    }
+
+    /// The mods turned away from the current connection and why.
+    pub fn refusals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.refused
+            .iter()
+            .map(|(id, reason)| (id.as_str(), reason.as_str()))
+    }
+
+    /// A connection reached its login: payloads can be sent.
+    pub fn connection_started(&mut self) {
+        for loaded in &mut self.mods {
+            loaded.store.data_mut().payloads.set_connected(true);
+        }
+    }
+
+    /// Forgets the channels the server announced, as a new configuration
+    /// phase starts over.
+    pub fn forget_server_channels(&mut self) {
+        self.set_server_channels(HashSet::clear);
+    }
+
+    /// Forgets what the server announced and what it turned away;
+    /// `load_enabled` brings the refused mods back. Returns whether any were
+    /// refused.
+    pub fn end_connection(&mut self) -> bool {
+        let refused = !self.refused.is_empty();
+        self.refused.clear();
+        self.forget_server_channels();
+        for loaded in &mut self.mods {
+            loaded.store.data_mut().payloads.set_connected(false);
+        }
+        refused
+    }
+
     /// Mounts every mod's `/world` at `world`, then tells the mods.
     pub fn join(&mut self, world: &WorldKey) {
         for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
@@ -1432,6 +1857,7 @@ impl ModHost {
         self.notify(Lifecycle::Disconnect);
         for loaded in self.mods.iter_mut().filter(|m| !m.is_disabled()) {
             loaded.mount_world(None);
+            loaded.store.data_mut().payloads.set_connected(false);
         }
     }
 }
@@ -1505,7 +1931,7 @@ mod tests {
                     (func $bv (param "view" $rv) (result $rv)
                         (canon lift (core func $i "build-view") (memory (core memory $i "memory"))))
                     (instance $view (export "render-view" (type $rv)) (export "build-view" (func $bv)))
-                    (export "pomme:mods/view@0.2.0" (instance $view))"#;
+                    (export "pomme:mods/view@1.0.0" (instance $view))"#;
             }
             if let Some(body) = self.input {
                 module += &format!(
@@ -1520,7 +1946,7 @@ mod tests {
                     (func $fi (param "frame" $in) (result $in)
                         (canon lift (core func $i "filter-input") (memory (core memory $i "memory"))))
                     (instance $input (export "input-frame" (type $in)) (export "filter-input" (func $fi)))
-                    (export "pomme:mods/input@0.2.0" (instance $input))"#;
+                    (export "pomme:mods/input@1.0.0" (instance $input))"#;
             }
             if self.trap_in_lifecycle.is_some() || self.register_error.is_some() {
                 let trap = self.trap_in_lifecycle.unwrap_or_default();
@@ -1557,7 +1983,7 @@ mod tests {
                 }
                 module += &funcs;
                 exports += &format!(
-                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@0.2.0" (instance $life))"#
+                    r#"{lifted} (instance $life {instance}) (export "pomme:mods/lifecycle@1.0.0" (instance $life))"#
                 );
             }
             format!(
@@ -1581,9 +2007,22 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","hooks":[{hooks}]{extra}}}"#
         );
         ModPackage {
-            manifest: Manifest::parse(&json).unwrap(),
+            manifest: manifest_targeting_the_api(&json),
             source: ModSource::Folder(root),
         }
+    }
+
+    fn manifest_targeting_the_api(json: &str) -> Manifest {
+        let mut manifest: serde_json::Value = serde_json::from_str(json).unwrap();
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .entry("depends")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .unwrap()
+            .insert(HOST_API_ID.to_owned(), "1.*".into());
+        Manifest::parse(&manifest.to_string()).unwrap()
     }
 
     fn new_host(dir: &Path, packages: Vec<ModPackage>) -> ModHost {
@@ -1714,6 +2153,29 @@ mod tests {
         let mut current = view();
         host.build_view(&mut current);
         assert_eq!(current, view());
+        assert!(!host.wants(Hook::BuildView));
+    }
+
+    #[test]
+    fn a_call_that_outlasts_the_wall_clock_budget_is_interrupted_with_fuel_to_spare() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = Wasm {
+            view: Some(SPIN),
+            ..Wasm::default()
+        };
+        let mut host = new_host(
+            dir.path(),
+            vec![package(dir.path(), "spin", r#""build_view""#, &wasm)],
+        );
+        host.set_budgets(Budgets {
+            fuel: u64::MAX / 2,
+            wall_clock: Duration::from_millis(50),
+        });
+        let started = Instant::now();
+        let mut current = view();
+        host.build_view(&mut current);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(host.mods[0].is_disabled());
         assert!(!host.wants(Hook::BuildView));
     }
 
@@ -2182,7 +2644,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@1.0.0" (instance $life)))"#
         )
     }
 
@@ -2422,15 +2884,15 @@ mod tests {
     }
 
     const IMPORT_TYPES: &str = r#"
-        (import "pomme:mods/log@0.2.0" (instance $log
+        (import "pomme:mods/log@1.0.0" (instance $log
             (type $level0 (enum "trace" "debug" "info" "warn" "error"))
             (export "level" (type $level (eq $level0)))
             (export "log" (func (param "level" $level) (param "message" string)))))
-        (import "pomme:mods/keybinds@0.2.0" (instance $keys
+        (import "pomme:mods/keybinds@1.0.0" (instance $keys
             (export "held" (func (param "id" string) (result bool)))
             (export "just-pressed" (func (param "id" string) (result bool)))
             (export "take-clicks" (func (param "id" string) (result u32)))))
-        (import "pomme:mods/settings@0.2.0" (instance $settings
+        (import "pomme:mods/settings@1.0.0" (instance $settings
             (type $value0 (variant (case "boolean" bool) (case "integer" s64)
                 (case "decimal" f64) (case "choice" string) (case "text" string)))
             (export "setting-value" (type $value (eq $value0)))
@@ -2497,7 +2959,7 @@ mod tests {
                 (core instance $g (instantiate $main (with "env" (instance $env)) (with "w" (instance $w))))
                 {lifted}
                 (instance $life {instance})
-                (export "pomme:mods/lifecycle@0.2.0" (instance $life)))"#
+                (export "pomme:mods/lifecycle@1.0.0" (instance $life)))"#
         );
         let root = dir.join(id);
         std::fs::create_dir_all(&root).unwrap();
@@ -2506,7 +2968,7 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm"{manifest_extra}}}"#
         );
         ModPackage {
-            manifest: Manifest::parse(&json).unwrap(),
+            manifest: manifest_targeting_the_api(&json),
             source: ModSource::Folder(root),
         }
     }
@@ -3393,5 +3855,113 @@ mod tests {
         assert_eq!(host.data_size("mm"), Some(0));
         assert_eq!(host.data_size("other"), None);
         assert!(host.clear_data("other").is_err());
+    }
+
+    const COMPANION: &str = r#","server":{"requires":true,"namespace":"copperworks"}"#;
+
+    fn companion_mod(dir: &Path, id: &str, extra: &str) -> ModPackage {
+        view_mod(dir, id, &format!("{COMPANION}{extra}"), &add_x(1.0))
+    }
+
+    fn running(host: &ModHost) -> Vec<&str> {
+        host.entries()
+            .map(|entry| entry.manifest.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn singleplayer_refuses_a_mod_that_needs_a_companion_until_the_connection_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                companion_mod(dir.path(), "copperworks", ""),
+                view_mod(dir.path(), "qol", "", &add_x(1.0)),
+                view_mod(
+                    dir.path(),
+                    "optional",
+                    r#","server":{"requires":false,"namespace":"opt"}"#,
+                    &add_x(1.0),
+                ),
+            ],
+        );
+        assert_eq!(host.refuse_for_server(true), ["copperworks"]);
+        assert_eq!(running(&host), ["optional", "qol"]);
+        let (id, reason) = host.refusals().next().unwrap();
+        assert_eq!(id, "copperworks");
+        assert!(
+            reason.contains("copperworks") && reason.contains("singleplayer"),
+            "{reason}"
+        );
+        let inactive: Vec<_> = host
+            .inactive()
+            .map(|entry| entry.refused.is_some())
+            .collect();
+        assert_eq!(inactive, [true]);
+        assert!(host.load_enabled().is_empty());
+        host.end_connection();
+        assert_eq!(host.load_enabled(), ["copperworks"]);
+        assert_eq!(running(&host).len(), 3);
+        assert_eq!(host.refusals().count(), 0);
+    }
+
+    #[test]
+    fn a_server_without_the_namespace_refuses_the_mod_and_one_with_it_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![
+                companion_mod(dir.path(), "copperworks", ""),
+                view_mod(
+                    dir.path(),
+                    "addon",
+                    r#","depends":{"copperworks":"*"}"#,
+                    &add_x(1.0),
+                ),
+            ],
+        );
+        host.server_registered(["other:thing".to_owned()]);
+        assert_eq!(host.refuse_for_server(false), ["addon", "copperworks"]);
+        let reason = host.refusals().next().unwrap().1;
+        assert!(reason.contains("registered no channel"), "{reason}");
+        let blocked: Vec<_> = host
+            .inactive()
+            .map(|entry| (entry.manifest.id.as_str(), entry.blocked_by))
+            .collect();
+        assert_eq!(
+            blocked,
+            [("copperworks", None), ("addon", Some("copperworks"))]
+        );
+        host.end_connection();
+        host.load_enabled();
+        host.server_registered(["copperworks:anything".to_owned()]);
+        assert!(host.refuse_for_server(false).is_empty());
+        assert_eq!(running(&host), ["copperworks", "addon"]);
+    }
+
+    #[test]
+    fn announced_channels_follow_register_and_unregister() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![companion_mod(dir.path(), "copperworks", "")],
+        );
+        host.server_registered(["copperworks:pipes".to_owned(), "x:y".to_owned()]);
+        host.server_unregistered(&["copperworks:pipes".to_owned()]);
+        assert_eq!(host.refuse_for_server(false), ["copperworks"]);
+    }
+
+    #[test]
+    fn a_mod_that_needs_no_companion_is_never_refused_and_announces_no_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = new_host(
+            dir.path(),
+            vec![view_mod(dir.path(), "qol", "", &add_x(1.0))],
+        );
+        assert!(host.refuse_for_server(true).is_empty());
+        assert!(host.payload_channels().is_empty());
+        host.receive_payload("qol:anything", b"x");
+        assert!(host.take_payloads().is_empty());
+        assert!(!host.mods[0].is_disabled());
     }
 }

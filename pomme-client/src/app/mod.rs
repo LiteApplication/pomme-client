@@ -183,6 +183,8 @@ fn leave_world(
     core.audio.stop_all_sounds();
     core.mods.disconnect();
     core.mods.set_server(None);
+    core.forget_companion_check();
+    mod_host::end_connection(&mut core.input, &mut core.mods);
     core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;
@@ -1451,6 +1453,7 @@ impl ApplicationHandler for App {
                                 // have left set.
                                 gfx.window.set_cursor(winit::window::CursorIcon::Default);
                                 core.apply_cursor_grab(&gfx.window, Some(&mut game));
+                                core.check_companions(world.is_some());
                                 if let Some(key) = &core.mod_world {
                                     core.mods.join(key);
                                 }

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "reader",
+  "version": "1.0.0",
+  "name": "Reader",
+  "depends": { "pomme-api": "1.*" },
+  "suggests": { "counter": "1.*" },
+  "wasm": "mod.wasm"
+}

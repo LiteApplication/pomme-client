@@ -49,6 +49,10 @@ impl ModWasi {
         }
     }
 
+    pub(crate) fn quota(&self) -> Arc<Quota> {
+        Arc::clone(&self.quota)
+    }
+
     pub(crate) fn set_ctx(&mut self, ctx: WasiCtx) {
         self.ctx = ctx;
     }

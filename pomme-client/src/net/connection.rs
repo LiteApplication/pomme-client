@@ -1,8 +1,11 @@
 use crossbeam_channel::Sender;
+#[cfg(test)]
+use pomme_mods::decode_channels;
+use pomme_mods::{REGISTER_CHANNEL, encode_channels};
 use pomme_protocol::configuration::{ConfigPacket, ServerboundConfig};
 use pomme_protocol::lifecycle::LifecyclePacket;
 use pomme_protocol::login::{self, LoginPacket, ServerboundLogin};
-use pomme_protocol::serverbound::GamePacket;
+use pomme_protocol::serverbound::{ClientInformation, GamePacket};
 use pomme_protocol::status::ClientIntent;
 use pomme_protocol::tags::Tags;
 use pomme_protocol::{Direction, PacketTable, Phase};
@@ -88,6 +91,9 @@ pub struct ConnectArgs {
     pub view_distance: u8,
     pub chat_options: crate::ui::chat::ChatOptions,
     pub skin_options: crate::ui::menu::SkinOptions,
+    /// The custom payload channels the mods listen on, announced to the
+    /// server with `minecraft:register`.
+    pub mod_channels: Vec<String>,
 }
 
 pub struct ConnectionHandle {
@@ -140,6 +146,7 @@ pub async fn connect_to_server(
         view_distance,
         chat_options,
         skin_options,
+        mod_channels,
     } = args;
 
     let (mut conn, wire) = match transport {
@@ -217,9 +224,8 @@ pub async fn connect_to_server(
         Joined {
             configured: config_sequence(
                 &mut conn,
-                view_distance,
-                chat_options,
-                skin_options,
+                &super::client_information(view_distance, chat_options, skin_options),
+                &mod_channels,
                 &event_tx,
                 &mut game_packet_rx,
                 None,
@@ -251,6 +257,7 @@ pub async fn connect_to_server(
             view_distance,
             chat_options,
             skin_options,
+            mod_channels,
             chat: ChatSender::new(profile_id, uuid, access_token, key_pair_tx),
             key_pair_rx,
         },
@@ -490,9 +497,8 @@ async fn handle_encryption(
 
 async fn config_sequence(
     conn: &mut Conn,
-    view_distance: u8,
-    chat_options: crate::ui::chat::ChatOptions,
-    skin_options: crate::ui::menu::SkinOptions,
+    information: &ClientInformation,
+    mod_channels: &[String],
     event_tx: &Sender<NetworkEvent>,
     outbound_rx: &mut mpsc::UnboundedReceiver<Outbound>,
     // `Some` on a mid-session reconfiguration: the previous registries,
@@ -514,8 +520,10 @@ async fn config_sequence(
             data: super::brand_payload(),
         };
         write_config_packet(conn, &brand).await?;
-        let information = super::client_information(view_distance, chat_options, skin_options);
-        write_config_packet(conn, &GamePacket::ClientInformation(information)).await?;
+        write_config_packet(conn, &GamePacket::ClientInformation(information.clone())).await?;
+    }
+    if let Some(register) = register_payload(mod_channels) {
+        write_config_packet(conn, &register).await?;
     }
 
     // Older wire versions translate each frame first (765's registry_data
@@ -555,7 +563,10 @@ async fn config_sequence(
                             write_config_frame(conn, frame).await?;
                         }
                     } else if let Outbound::Packet(packet) = outbound
-                        && matches!(*packet, GamePacket::ResourcePack { .. })
+                        && matches!(
+                            *packet,
+                            GamePacket::ResourcePack { .. } | GamePacket::CustomPayload { .. }
+                        )
                     {
                         write_config_packet(conn, &packet).await?;
                     }
@@ -838,6 +849,7 @@ struct GameLoopArgs {
     view_distance: u8,
     chat_options: crate::ui::chat::ChatOptions,
     skin_options: crate::ui::menu::SkinOptions,
+    mod_channels: Vec<String>,
     chat: ChatSender,
     key_pair_rx: mpsc::UnboundedReceiver<Option<std::sync::Arc<ProfileKeyPair>>>,
 }
@@ -855,6 +867,7 @@ async fn game_loop(
         view_distance,
         chat_options,
         skin_options,
+        mod_channels,
         mut chat,
         mut key_pair_rx,
     } = args;
@@ -900,6 +913,9 @@ async fn game_loop(
             data: super::brand_payload(),
         };
         write_game_frame(&mut conn.writer, translation, brand.encode()).await?;
+        if let Some(register) = register_payload(&mod_channels) {
+            write_game_frame(&mut conn.writer, translation, register.encode()).await?;
+        }
     }
     loop {
         let raw = if let Some(raw) = deferred_login.take() {
@@ -997,9 +1013,8 @@ async fn game_loop(
                 write_game_frame(&mut conn.writer, translation, ack).await?;
                 let next = config_sequence(
                     &mut conn,
-                    view_distance,
-                    chat_options,
-                    skin_options,
+                    &super::client_information(view_distance, chat_options, skin_options),
+                    &mod_channels,
                     event_tx,
                     &mut outbound_rx,
                     Some(&configured),
@@ -1102,6 +1117,14 @@ fn outbound_frame(
         Outbound::CustomClick { id, payload } => {
             custom_click_frame(Phase::Game, &id, payload.as_ref())
         }
+    })
+}
+
+/// `minecraft:register` listing the channels the mods listen on, if any.
+fn register_payload(mod_channels: &[String]) -> Option<GamePacket> {
+    (!mod_channels.is_empty()).then(|| GamePacket::CustomPayload {
+        id: REGISTER_CHANNEL.into(),
+        data: encode_channels(mod_channels),
     })
 }
 
@@ -1344,6 +1367,7 @@ mod tests {
                 view_distance: 8,
                 chat_options: crate::ui::chat::ChatOptions::default(),
                 skin_options: crate::ui::menu::SkinOptions::default(),
+                mod_channels: Vec::new(),
             },
             event_tx,
             packet_tx,
@@ -1423,6 +1447,10 @@ mod tests {
                 view_distance: 8,
                 chat_options: crate::ui::chat::ChatOptions::default(),
                 skin_options: crate::ui::menu::SkinOptions::default(),
+                mod_channels: vec![
+                    "copperworks:pipes".to_owned(),
+                    "copperworks:ping".to_owned(),
+                ],
             },
             event_tx,
             packet_tx,
@@ -1466,6 +1494,14 @@ mod tests {
         let mut r = Reader::new(&information);
         r.utf(16).unwrap();
         assert_eq!(r.u8(), Ok(8), "the view distance");
+        let register = sent(&mut peer, Phase::Configuration, "custom_payload").await;
+        let mut r = Reader::new(&register);
+        assert_eq!(r.identifier(), Ok(REGISTER_CHANNEL));
+        let channels = r.bytes(r.remaining()).unwrap();
+        assert_eq!(
+            decode_channels(channels),
+            ["copperworks:pipes", "copperworks:ping"]
+        );
 
         send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await;
         sent(&mut peer, Phase::Configuration, "finish_configuration").await;
