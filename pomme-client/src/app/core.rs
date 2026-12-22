@@ -69,7 +69,9 @@ fn load_mods(game_dir: &Path) -> ModHost {
     for failure in &discovery.failures {
         tracing::warn!("Skipping mod {}: {}", failure.path.display(), failure.error);
     }
-    ModHost::new(discovery.mods, &storage)
+    let mut host = ModHost::new(discovery.mods, &storage);
+    host.add_discovery_failures(discovery.failures);
+    host
 }
 
 fn send_pack_status(connection: &ConnectionHandle, id: uuid::Uuid, action: ResourcePackAction) {

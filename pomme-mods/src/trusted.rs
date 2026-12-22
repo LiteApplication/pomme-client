@@ -3,9 +3,11 @@ use std::path::Path;
 use std::{fs, io};
 
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use crate::keys::{KeyError, PublicKey};
+use crate::settings::write_atomic;
 
 pub const TRUSTED_KEYS_FILE: &str = "trusted-keys.json";
 
@@ -86,6 +88,39 @@ impl TrustedKeys {
     pub fn get(&self, key_id: &str) -> Option<&TrustedKey> {
         self.keys.get(key_id)
     }
+
+    /// The trusted keys by key id.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &TrustedKey)> {
+        self.keys.iter().map(|(id, key)| (id.as_str(), key))
+    }
+
+    /// Trusts `public_key`, replacing its label when it was trusted already.
+    pub fn trust(&mut self, public_key: PublicKey, label: Option<String>) {
+        self.keys
+            .insert(public_key.id(), TrustedKey { public_key, label });
+    }
+
+    /// Stops trusting the key; `false` when it was not trusted.
+    pub fn revoke(&mut self, key_id: &str) -> bool {
+        self.keys.remove(key_id).is_some()
+    }
+
+    /// Writes the file in `config_dir`.
+    pub fn save(&self, config_dir: &Path) -> io::Result<()> {
+        let keys: Map<String, Value> = self
+            .keys
+            .iter()
+            .map(|(id, key)| {
+                let mut entry = json!({ "publicKey": key.public_key.to_hex() });
+                if let Some(label) = &key.label {
+                    entry["label"] = Value::String(label.clone());
+                }
+                (id.clone(), entry)
+            })
+            .collect();
+        let text = serde_json::to_string_pretty(&json!({ "keys": keys }))?;
+        write_atomic(&config_dir.join(TRUSTED_KEYS_FILE), &text)
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +169,26 @@ mod tests {
             Err(TrustedKeysError::Json(_))
         ));
         assert!(TrustedKeys::parse("[]").is_err());
+    }
+
+    #[test]
+    fn trusting_and_revoking_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = SecretKey::from_hex(SEED).unwrap().public();
+        let mut keys = TrustedKeys::default();
+        keys.trust(public, Some("Alice".to_owned()));
+        keys.save(dir.path()).unwrap();
+        let loaded = TrustedKeys::load(dir.path()).unwrap();
+        assert_eq!(loaded, keys);
+        assert_eq!(loaded.iter().count(), 1);
+        let mut loaded = loaded;
+        assert!(loaded.revoke(&public.id()));
+        assert!(!loaded.revoke(&public.id()));
+        loaded.save(dir.path()).unwrap();
+        assert_eq!(
+            TrustedKeys::load(dir.path()).unwrap(),
+            TrustedKeys::default()
+        );
     }
 
     #[test]
