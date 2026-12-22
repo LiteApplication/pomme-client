@@ -13,6 +13,7 @@ pub mod bindings {
     });
 }
 
+pub mod capabilities;
 pub mod events;
 pub mod hud;
 pub mod tooltip;
@@ -29,6 +30,7 @@ pub mod paths {
     pub const DATA: &str = "/data";
     pub const WORLD: &str = "/world";
     pub const MOD: &str = "/mod";
+    pub const PICKED: &str = "/picked";
 }
 
 pub mod hooks {

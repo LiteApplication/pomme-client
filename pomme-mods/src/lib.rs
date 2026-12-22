@@ -2,12 +2,20 @@
 //! `pomme.mod.json`. The `host` feature adds the wasm runtime; without it the
 //! crate only parses and discovers packages.
 
+#[cfg(feature = "host")]
+mod capabilities;
+mod consent;
+#[cfg(feature = "host")]
+mod devices;
 mod disabled;
 mod discovery;
 #[cfg(feature = "host")]
 mod draw;
 #[cfg(feature = "host")]
 mod events;
+#[cfg(feature = "host")]
+mod gate;
+mod grants;
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
@@ -25,6 +33,12 @@ mod trusted;
 #[cfg(feature = "host")]
 mod wasi;
 
+pub use consent::{ConsentPrompt, ConsentRequest, Severity, prompt as consent_prompt};
+#[cfg(feature = "host")]
+pub use devices::{
+    AudioFormat, AudioInput, CaptureBackend, Devices, FilePicker, NoCapture, NoPicker, PickKind,
+    PlaybackEvent, Unavailable, VideoFormat, VideoFrame, VideoInput,
+};
 pub use disabled::{DISABLED_FILE, DisabledError, DisabledMods};
 pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSource, discover};
 #[cfg(feature = "host")]
@@ -36,7 +50,13 @@ pub use draw::{
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
-pub use host::{InactiveEntry, Lifecycle, ModEntry, ModHost, ModInput, ModView, TrustError};
+pub use gate::ServerEndpoint;
+pub use grants::{GRANTS_FILE, GrantState, GrantStore, GrantsError};
+#[cfg(feature = "host")]
+pub use host::{
+    Access, CapabilityStatus, GrantError, InactiveEntry, Lifecycle, ModEntry, ModHost, ModInput,
+    ModView, TrustError,
+};
 #[cfg(feature = "host")]
 pub use imports::KeyState;
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};

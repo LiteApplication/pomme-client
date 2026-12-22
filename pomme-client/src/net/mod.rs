@@ -146,6 +146,11 @@ pub enum NetworkEvent {
     ProtocolSelected {
         protocol: i32,
     },
+    /// The server the connection reached, for what a mod may connect to.
+    ServerAddress {
+        name: String,
+        address: std::net::IpAddr,
+    },
     /// Login is done: configuration starts, or play where there is none.
     LoggedIn,
     Connected,

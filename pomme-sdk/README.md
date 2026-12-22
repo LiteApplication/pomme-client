@@ -314,15 +314,43 @@ Use `std::fs` on three mounts, named by `pomme_sdk::paths`:
 - `/data`: read and write, kept across restarts, updates and crashes;
 - `/world`: read and write, a separate folder per world or server, only available while
   joined;
-- `/mod`: read only, the files of your package.
+- `/mod`: read only, the files of your package;
+- `/picked`: read only, only with `files.pick` (see Capabilities).
 
 `/data` and `/world` share one quota (256 MiB by default). A write past it fails with
 the usual storage-full error and the mod keeps running. There are no environment
-variables, arguments, stdin or sockets. `println!` and `eprintln!` go to Pomme's log.
+variables, arguments or stdin, and no sockets unless the mod declares a network capability (see
+Capabilities). `println!` and `eprintln!` go to Pomme's log.
 
 Each call into the mod has a fixed instruction budget and the mod has 64 MiB of memory.
 A mod that traps, runs out of budget or returns an invalid view (non-finite numbers, fov
 outside 0 to 180) is disabled until the game restarts, and its data stays.
+
+## Capabilities
+
+A mod lists what it wants in `"capabilities"` of `pomme.mod.json`. Declaring does not grant:
+the player is asked the first time the mod uses one, and can revoke it later on the Mods
+screen. A signature only changes how the prompt is worded; it never allows anything.
+
+| Capability | What it gives | Prompt |
+| --- | --- | --- |
+| `network.server` | `std::net` TCP and UDP to the server the player joined, any port | once |
+| `network.host` | `std::net` to any other host, and name lookups | per host, remembered |
+| `audio.playback` | `SoundSource`: positioned mono sources you push samples into, at the Voice volume | none |
+| `audio.capture` | `Microphone`: samples from the game's microphone | once |
+| `video.capture` | `Camera`: RGBA frames from the game's camera | once |
+| `files.pick` | `request_pick` and `poll_pick`: a read-only copy of a file or folder the player picks, under `/picked/<n>` | none |
+
+A call that is not allowed fails with `Error::Denied` (`error.is_denied()`), and a `std::net`
+call with `PermissionDenied` (`pomme_sdk::capabilities::is_denied(&io_error)`). The failed call is
+what makes the prompt appear, and nothing waits for the answer, so keep working without the
+capability and try again later, for instance every few ticks. `Error::Unavailable` means the
+game has no such device or no joined server, and `Error::Limit` and `Error::Invalid` are about
+the arguments. The game opens the microphone, camera and file dialog, never the mod, and no
+interface gives a mod the account token or session.
+
+Using an interface the manifest does not declare fails the load. The `capabilities` example
+tries every interface once per tick and writes the outcome to `/data/result.txt`.
 
 ## Tests
 
@@ -331,11 +359,11 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, and the `run` loop against a fake client.
 
 ## Not yet
 
 Hot reload (`cargo pomme run` restarts the client), `#[state]` segments, `#[block]`, a
-host import for blocks, text widths for the HUD (estimate them), and changing the player.
+host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.

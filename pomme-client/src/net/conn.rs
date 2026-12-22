@@ -38,6 +38,8 @@ pub struct RawWriter {
 /// Held as two fields rather than behind accessors so the game loop can read
 /// and write in one `select!` on disjoint borrows.
 pub struct Conn {
+    /// Where a TCP connection ended up; absent for the in-memory pipe.
+    pub peer: Option<std::net::IpAddr>,
     /// Translation state owned by this connection; absent for native sessions.
     pub translation: Option<std::sync::Arc<super::translate::TranslationSession>>,
     pub reader: RawReader,
@@ -139,8 +141,12 @@ impl Conn {
     }
 
     pub fn from_tcp(stream: TcpStream) -> Self {
+        let peer = stream.peer_addr().ok().map(|address| address.ip());
         let (read, write) = stream.into_split();
-        Self::new(NetReader::Tcp(read), NetWriter::Tcp(write))
+        Self {
+            peer,
+            ..Self::new(NetReader::Tcp(read), NetWriter::Tcp(write))
+        }
     }
 
     pub fn from_memory(end: MemoryEnd) -> Self {
@@ -149,6 +155,7 @@ impl Conn {
 
     fn new(stream_in: NetReader, stream_out: NetWriter) -> Self {
         Self {
+            peer: None,
             translation: None,
             reader: RawReader {
                 stream: stream_in,

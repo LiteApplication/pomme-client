@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pomme_mods::{Hook, InvalidSignature, SettingDecl, SettingKind, SettingValue, Verification};
+use pomme_mods::{
+    Access, Capability, CapabilityStatus, GrantState, Hook, InvalidSignature, SettingDecl,
+    SettingKind, SettingValue, Verification,
+};
 
 use super::*;
 use crate::app::input::ModActionId;
@@ -45,6 +48,7 @@ pub(crate) struct ModRow {
     pub verification: Option<Verification>,
     pub settings: Vec<(SettingDecl, SettingValue)>,
     pub depends: Vec<String>,
+    pub capabilities: Vec<CapabilityStatus>,
 }
 
 #[derive(Clone)]
@@ -73,6 +77,16 @@ pub(crate) enum ModRequest {
         value: SettingValue,
     },
     ClearData(String),
+    Capability {
+        id: String,
+        capability: Capability,
+        state: Option<GrantState>,
+    },
+    Host {
+        id: String,
+        host: String,
+        state: Option<GrantState>,
+    },
     Move {
         hook: Option<Hook>,
         id: String,
@@ -179,6 +193,126 @@ fn verification_label(verification: Option<&Verification>) -> (String, [f32; 4])
 
 fn invalid_label(error: &InvalidSignature) -> String {
     format!("Invalid: {error}")
+}
+
+fn capability_label(capability: Capability) -> &'static str {
+    match capability {
+        Capability::AudioCapture => "Microphone",
+        Capability::VideoCapture => "Camera",
+        Capability::AudioPlayback => "Play sounds",
+        Capability::NetworkServer => "Joined server",
+        Capability::NetworkHost => "Other hosts",
+        Capability::FilesPick => "Pick files",
+    }
+}
+
+fn capability_tip(capability: Capability) -> &'static str {
+    match capability {
+        Capability::AudioCapture => "Hears the microphone while it is on.",
+        Capability::VideoCapture => "Sees the camera while it is on.",
+        Capability::AudioPlayback => "Plays sounds in the world, at the Voice volume.",
+        Capability::NetworkServer => "Connects to the server you join, on any port.",
+        Capability::NetworkHost => "Connects to the hosts you allow below, one by one.",
+        Capability::FilesPick => "Reads or writes a file or folder you pick in a dialog.",
+    }
+}
+
+fn access_label(access: Access) -> (&'static str, [f32; 4]) {
+    match access {
+        Access::Granted => ("Allowed", GREEN),
+        Access::Automatic => ("Allowed", GREEN),
+        Access::Denied => ("Denied", RED),
+        Access::Unasked => ("Not asked yet", COL_DIM),
+        Access::Refused => ("Refused, the signature is invalid", RED),
+    }
+}
+
+fn permission_rows(id: &str, capabilities: &[CapabilityStatus]) -> Vec<FormRow> {
+    let mut rows = Vec::new();
+    if capabilities.is_empty() {
+        return rows;
+    }
+    rows.push(FormRow::Heading("Permissions".to_owned()));
+    for status in capabilities {
+        let label = capability_label(status.capability);
+        let tip = Some(capability_tip(status.capability).to_owned());
+        if status.capability == Capability::NetworkHost {
+            rows.push(FormRow::Text(
+                format!("{label}: {}", host_summary(&status.hosts)),
+                COL_DIM,
+            ));
+            for (host, state) in &status.hosts {
+                rows.push(permission_button(
+                    format!("{host}: {}", state_label(*state)),
+                    status.access != Access::Refused,
+                    tip.clone(),
+                    ModRequest::Host {
+                        id: id.to_owned(),
+                        host: host.clone(),
+                        state: Some(flipped(*state)),
+                    },
+                ));
+            }
+            continue;
+        }
+        let (state, color) = access_label(status.access);
+        if status.access == Access::Refused {
+            rows.push(FormRow::Text(format!("{label}: {state}"), color));
+            continue;
+        }
+        let allowed = matches!(status.access, Access::Granted | Access::Automatic);
+        rows.push(permission_button(
+            format!("{label}: {state}"),
+            true,
+            tip,
+            ModRequest::Capability {
+                id: id.to_owned(),
+                capability: status.capability,
+                state: Some(if allowed {
+                    GrantState::Denied
+                } else {
+                    GrantState::Granted
+                }),
+            },
+        ));
+    }
+    rows
+}
+
+fn permission_button(
+    label: String,
+    enabled: bool,
+    tip: Option<String>,
+    request: ModRequest,
+) -> FormRow {
+    FormRow::Button {
+        label,
+        enabled,
+        tip,
+        action: ModAction::Request(request),
+    }
+}
+
+fn host_summary(hosts: &[(String, GrantState)]) -> &'static str {
+    if hosts.is_empty() {
+        "none asked yet"
+    } else {
+        "click a host to flip it"
+    }
+}
+
+fn state_label(state: GrantState) -> &'static str {
+    match state {
+        GrantState::Granted => "Allowed",
+        GrantState::Denied => "Denied",
+    }
+}
+
+fn flipped(state: GrantState) -> GrantState {
+    match state {
+        GrantState::Granted => GrantState::Denied,
+        GrantState::Denied => GrantState::Granted,
+    }
 }
 
 fn status_label(status: &ModStatus) -> (String, [f32; 4]) {
@@ -566,6 +700,8 @@ impl MainMenu {
                 action: ModAction::Request(request),
             });
         }
+
+        rows.extend(permission_rows(&id, &row.capabilities));
 
         let has_settings = !row.settings.is_empty();
         rows.push(FormRow::Button {
@@ -1234,6 +1370,7 @@ mod tests {
             verification: Some(verification),
             settings: Vec::new(),
             depends: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 
@@ -1340,6 +1477,116 @@ mod tests {
             requests(&mut menu),
             vec![ModRequest::Trust("key1".to_owned())]
         );
+    }
+
+    fn status(capability: Capability, access: Access) -> CapabilityStatus {
+        CapabilityStatus {
+            capability,
+            access,
+            hosts: Vec::new(),
+        }
+    }
+
+    fn button_requests(rows: Vec<FormRow>) -> Vec<(String, bool, ModRequest)> {
+        rows.into_iter()
+            .filter_map(|row| match row {
+                FormRow::Button {
+                    label,
+                    enabled,
+                    action: ModAction::Request(request),
+                    ..
+                } => Some((label, enabled, request)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_granted_permission_is_revoked_and_a_denied_one_allowed_from_the_detail_screen() {
+        let rows = permission_rows(
+            "alpha",
+            &[
+                status(Capability::AudioCapture, Access::Granted),
+                status(Capability::VideoCapture, Access::Denied),
+                status(Capability::FilesPick, Access::Unasked),
+            ],
+        );
+        let buttons = button_requests(rows);
+        let request = |capability, state| ModRequest::Capability {
+            id: "alpha".to_owned(),
+            capability,
+            state: Some(state),
+        };
+        assert_eq!(
+            buttons,
+            vec![
+                (
+                    "Microphone: Allowed".to_owned(),
+                    true,
+                    request(Capability::AudioCapture, GrantState::Denied)
+                ),
+                (
+                    "Camera: Denied".to_owned(),
+                    true,
+                    request(Capability::VideoCapture, GrantState::Granted)
+                ),
+                (
+                    "Pick files: Not asked yet".to_owned(),
+                    true,
+                    request(Capability::FilesPick, GrantState::Granted)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_remembered_host_is_flipped_on_its_own_and_a_refused_mod_cannot_be_allowed() {
+        let mut hosts = status(Capability::NetworkHost, Access::Unasked);
+        hosts.hosts = vec![
+            ("203.0.113.5".to_owned(), GrantState::Granted),
+            ("203.0.113.6".to_owned(), GrantState::Denied),
+        ];
+        let rows = permission_rows(
+            "alpha",
+            &[hosts, status(Capability::AudioCapture, Access::Refused)],
+        );
+        let buttons = button_requests(rows);
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(
+            buttons[0],
+            (
+                "203.0.113.5: Allowed".to_owned(),
+                true,
+                ModRequest::Host {
+                    id: "alpha".to_owned(),
+                    host: "203.0.113.5".to_owned(),
+                    state: Some(GrantState::Denied),
+                }
+            )
+        );
+        assert_eq!(
+            buttons[1].2,
+            ModRequest::Host {
+                id: "alpha".to_owned(),
+                host: "203.0.113.6".to_owned(),
+                state: Some(GrantState::Granted),
+            }
+        );
+    }
+
+    #[test]
+    fn the_detail_screen_lists_the_permissions() {
+        let mut row = mod_row("alpha", ModStatus::Running, Verification::Unsigned);
+        row.capabilities = vec![status(Capability::AudioCapture, Access::Denied)];
+        let view = ModsView {
+            rows: vec![row],
+            ..Default::default()
+        };
+        let (mut menu, mut key_bindings) =
+            menu_on(Screen::OptionsModDetail("alpha".to_owned()), view);
+        let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(texts(&result).contains(&"Permissions"));
+        assert!(texts(&result).contains(&"Microphone: Denied"));
     }
 
     #[test]
