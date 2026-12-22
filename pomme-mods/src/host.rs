@@ -12,7 +12,8 @@ use wasmtime::component::{
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::blocks::BlockProblem;
+use crate::block_cache::CacheQuery;
+use crate::blocks::{BlockProblem, CacheValue};
 use crate::capabilities::{self, ModCaps, PickPoll};
 use crate::consent::{ConsentPrompt, ConsentRequest, prompt};
 use crate::devices::{Devices, Playback, PlaybackEvent, SharedDevices};
@@ -355,6 +356,7 @@ impl ModState {
 
 type RegisterFunc = TypedFunc<(), (Result<(), String>,)>;
 type TooltipFunc = TypedFunc<(ItemView, bool), (Vec<TooltipLine>,)>;
+type BlockCacheFunc = TypedFunc<(CacheQuery,), (Result<Vec<CacheValue>, String>,)>;
 type PayloadFunc = TypedFunc<(String, Vec<u8>), ()>;
 type MessageFunc = TypedFunc<(String, Vec<u8>), ()>;
 
@@ -426,6 +428,7 @@ struct LoadedMod {
     events: Option<TypedFunc<(ModEvent,), ()>>,
     hud: Option<TypedFunc<(HudFrame,), (Vec<HudElement>,)>>,
     tooltip: Option<TooltipFunc>,
+    block_cache: Option<BlockCacheFunc>,
     payload: Option<PayloadFunc>,
     on_message: Option<MessageFunc>,
     peers: Arc<Peers>,
@@ -611,6 +614,13 @@ impl LoadedMod {
                 typed_export(&instance, &mut store, &iface, "item-tooltip")
             })
             .transpose()?;
+        let block_cache = declared(Hook::BlockCache)
+            .then(|| {
+                let iface = interface_export(&instance, &mut store, "block-handler")
+                    .ok_or_else(|| wasmtime::format_err!("missing export block-handler"))?;
+                typed_export(&instance, &mut store, &iface, "compute-cache")
+            })
+            .transpose()?;
         let payload = package
             .manifest
             .server
@@ -653,6 +663,7 @@ impl LoadedMod {
             events,
             hud,
             tooltip,
+            block_cache,
             payload,
             disabled: None,
             timings: Timings::default(),
@@ -786,6 +797,17 @@ impl LoadedMod {
         };
         limit_tooltip(&mut lines);
         out.append(&mut lines);
+    }
+
+    fn compute_block_cache(
+        &mut self,
+        query: &CacheQuery,
+    ) -> Option<Result<Vec<CacheValue>, String>> {
+        let func = self.block_cache?;
+        self.call(CallKind::Hook(Hook::BlockCache), |store| {
+            func.call(store, (query.clone(),))
+        })
+        .map(|(result,)| result)
     }
 
     fn event(&mut self, event: &ModEvent) {
@@ -1450,6 +1472,20 @@ impl ModHost {
             loaded.item_tooltip(stack, advanced, &mut lines);
         });
         lines
+    }
+
+    /// The values the mod `mod_id` computes for the cache of a block it owns,
+    /// or none when the mod is not running or declares no `block_cache` hook.
+    /// A mod that fails the call is disabled, as in every hook.
+    pub fn compute_block_cache(
+        &mut self,
+        mod_id: &str,
+        query: &CacheQuery,
+    ) -> Option<Result<Vec<CacheValue>, String>> {
+        self.mods
+            .iter_mut()
+            .find(|loaded| loaded.id() == mod_id && loaded.wants(Hook::BlockCache))?
+            .compute_block_cache(query)
     }
 
     /// Hands the mods that declare `local_player` a read-only copy of the
@@ -3831,6 +3867,7 @@ mod tests {
         assert_eq!(functions("player"), ["get"]);
         assert_eq!(functions("hud"), ["draw-hud"]);
         assert_eq!(functions("tooltip"), ["item-tooltip"]);
+        assert_eq!(functions("block-handler"), ["compute-cache"]);
         assert_eq!(functions("network"), ["server-addresses"]);
         assert_eq!(
             functions("audio-playback"),

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use pomme_block::BlockState;
+use pomme_mods::BlockCache;
 
 use super::dynamic_blocks::{
     BlockDefinition, BlockRegistrationError, BlockReload, DynamicBlockData, DynamicBlockId,
@@ -168,6 +169,16 @@ impl BlockRegistry {
             self.publish_dynamic_blocks();
         }
         changed
+    }
+
+    /// The cache declaration and name of the dynamic block `state` belongs to.
+    pub(crate) fn cached_block(
+        &self,
+        state: BlockState,
+    ) -> Option<(&'static BlockCache, &'static str)> {
+        let (cache, entry) = self.block_state_table.block_cache(state)?;
+        let (name, _) = self.definitions.dynamic.borrow().data(entry)?;
+        Some((cache, name))
     }
 
     fn publish_dynamic_blocks(&mut self) {

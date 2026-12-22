@@ -33,6 +33,255 @@ pub enum PushReaction {
     PushOnly,
 }
 
+/// The most fields one block's cache may declare.
+pub const MAX_CACHE_FIELDS: usize = 8;
+/// The most value combinations one block's cache may have: the model variants
+/// are built for every combination of every state.
+pub const MAX_CACHE_COMBINATIONS: u32 = 4096;
+
+/// Which biome colour a block's model layer 0 takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockTint {
+    Grass,
+    Foliage,
+    DryFoliage,
+    Water,
+}
+
+impl BlockTint {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grass => "grass",
+            Self::Foliage => "foliage",
+            Self::DryFoliage => "dry_foliage",
+            Self::Water => "water",
+        }
+    }
+}
+
+/// The type of one cached value; the mesher reads it as a number of
+/// `cardinality` possible values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheType {
+    Bool,
+    U8 { max: u8 },
+    U16 { max: u16 },
+    Enum(Vec<String>),
+}
+
+impl CacheType {
+    fn cardinality(&self) -> u32 {
+        match self {
+            Self::Bool => 2,
+            Self::U8 { max } => u32::from(*max) + 1,
+            Self::U16 { max } => u32::from(*max) + 1,
+            Self::Enum(values) => values.len() as u32,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::U8 { .. } => "u8",
+            Self::U16 { .. } => "u16",
+            Self::Enum(_) => "enum",
+        }
+    }
+
+    fn index_of(&self, value: &CacheValue) -> Option<u32> {
+        match (self, value) {
+            (Self::Bool, CacheValue::Flag(flag)) => Some(u32::from(*flag)),
+            (Self::U8 { .. } | Self::U16 { .. }, CacheValue::Number(number)) => {
+                (*number < self.cardinality()).then_some(*number)
+            }
+            (Self::Enum(values), CacheValue::Choice(choice)) => values
+                .iter()
+                .position(|value| value == choice)
+                .map(|i| i as u32),
+            _ => None,
+        }
+    }
+
+    fn index_of_text(&self, text: &str) -> Option<u32> {
+        let index = match self {
+            Self::Bool => match text {
+                "true" => 1,
+                "false" => 0,
+                _ => return None,
+            },
+            Self::U8 { .. } | Self::U16 { .. } => text.parse().ok()?,
+            Self::Enum(values) => values.iter().position(|value| value == text)? as u32,
+        };
+        (index < self.cardinality()).then_some(index)
+    }
+
+    fn text(&self, index: u32) -> String {
+        match self {
+            Self::Bool => (index == 1).to_string(),
+            Self::U8 { .. } | Self::U16 { .. } => index.to_string(),
+            Self::Enum(values) => values[index as usize].clone(),
+        }
+    }
+}
+
+/// A value a mod computes for one cache field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "host",
+    derive(
+        wasmtime::component::ComponentType,
+        wasmtime::component::Lift,
+        wasmtime::component::Lower
+    ),
+    component(variant)
+)]
+pub enum CacheValue {
+    #[cfg_attr(feature = "host", component(name = "flag"))]
+    Flag(bool),
+    #[cfg_attr(feature = "host", component(name = "number"))]
+    Number(u32),
+    #[cfg_attr(feature = "host", component(name = "choice"))]
+    Choice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheField {
+    pub name: String,
+    pub ty: CacheType,
+    /// The index of the value a position has until the mod computes it.
+    pub default: u32,
+}
+
+/// What makes a position's cache stale besides its own block changing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Invalidation {
+    Neighbour,
+    BlockEntity,
+}
+
+/// The values the mesher reads for a block, declared in its file. A position
+/// holds one combination of them, numbered with the first field most
+/// significant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCache {
+    pub fields: Vec<CacheField>,
+    pub invalidate_on: Vec<Invalidation>,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum CacheError {
+    #[error("the block declares {expected} cached values, the mod returned {got}")]
+    Count { expected: usize, got: usize },
+    #[error("{value:?} is not a valid {ty} for the cached value {field:?}")]
+    Value {
+        field: String,
+        ty: &'static str,
+        value: CacheValue,
+    },
+}
+
+impl BlockCache {
+    /// How many different value combinations a position can hold.
+    #[must_use]
+    pub fn combinations(&self) -> u32 {
+        self.fields.iter().map(|f| f.ty.cardinality()).product()
+    }
+
+    /// The combination a position has before the mod computes it.
+    #[must_use]
+    pub fn default_combination(&self) -> u32 {
+        self.fields
+            .iter()
+            .fold(0, |combo, f| combo * f.ty.cardinality() + f.default)
+    }
+
+    /// The combination of `values`, one per field in declaration order.
+    pub fn encode(&self, values: &[CacheValue]) -> Result<u32, CacheError> {
+        if values.len() != self.fields.len() {
+            return Err(CacheError::Count {
+                expected: self.fields.len(),
+                got: values.len(),
+            });
+        }
+        self.fields
+            .iter()
+            .zip(values)
+            .try_fold(0u32, |combo, (field, value)| {
+                let index = field.ty.index_of(value).ok_or_else(|| CacheError::Value {
+                    field: field.name.clone(),
+                    ty: field.ty.label(),
+                    value: value.clone(),
+                })?;
+                Ok(combo * field.ty.cardinality() + index)
+            })
+    }
+
+    /// The combination that has the given fields at the given values, written
+    /// the way `properties` writes them, and every other field at its default.
+    pub fn combination_of<'a>(
+        &self,
+        texts: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<u32, String> {
+        let mut indices: Vec<u32> = self.fields.iter().map(|field| field.default).collect();
+        for (name, text) in texts {
+            let (slot, field) = self
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == name)
+                .ok_or_else(|| format!("no cached value {name:?}"))?;
+            indices[slot] = field
+                .ty
+                .index_of_text(text)
+                .ok_or_else(|| format!("{text:?} is not a {} for {name:?}", field.ty.label()))?;
+        }
+        Ok(self
+            .fields
+            .iter()
+            .zip(indices)
+            .fold(0, |combo, (field, index)| {
+                combo * field.ty.cardinality() + index
+            }))
+    }
+
+    /// Each field's name and value as text, the way a blockstate file matches
+    /// them: `true`, `12`, an enum value.
+    #[must_use]
+    pub fn properties(&self, combination: u32) -> Vec<(&str, String)> {
+        let mut rest = combination;
+        let mut texts: Vec<(&str, String)> = self
+            .fields
+            .iter()
+            .rev()
+            .map(|field| {
+                let cardinality = field.ty.cardinality();
+                let index = rest % cardinality;
+                rest /= cardinality;
+                (field.name.as_str(), field.ty.text(index))
+            })
+            .collect();
+        texts.reverse();
+        texts
+    }
+
+    #[must_use]
+    pub fn invalidates_on(&self, cause: Invalidation) -> bool {
+        self.invalidate_on.contains(&cause)
+    }
+}
+
+/// A collision and outline for the states whose properties match `when`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateShape {
+    /// Property and value pairs, all of which a state must have.
+    pub when: Vec<(String, String)>,
+    pub collision: Option<Vec<ShapeBox>>,
+    pub outline: Option<Vec<ShapeBox>>,
+}
+
 /// A box of a collision or outline shape in block units: `[min_x, min_y,
 /// min_z, max_x, max_y, max_z]`.
 pub type ShapeBox = [f64; 6];
@@ -56,6 +305,11 @@ pub struct BlockDef {
     /// `None` is the collision shape.
     pub outline: Option<Vec<ShapeBox>>,
     pub push_reaction: PushReaction,
+    /// Shapes of the states that differ from the block's own; the first rule
+    /// a state matches gives its collision and outline.
+    pub shapes: Vec<StateShape>,
+    pub tint: Option<BlockTint>,
+    pub cache: Option<BlockCache>,
 }
 
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -89,6 +343,28 @@ pub enum BlockError {
         min: f64,
         max: f64,
     },
+    #[error("invalid cached value {0:?}")]
+    InvalidCacheField(String),
+    #[error("the cached value {0:?} is declared twice or is a property of the block")]
+    DuplicateCacheField(String),
+    #[error("a cache has more than {MAX_CACHE_FIELDS} values")]
+    TooManyCacheFields,
+    #[error(
+        "the cache has more than {MAX_CACHE_COMBINATIONS} combinations of values, or more than {MAX_STATES} with the states"
+    )]
+    TooManyCombinations,
+    #[error("the cached value {field:?} has the invalid {what} {value}")]
+    InvalidCacheValue {
+        field: String,
+        what: &'static str,
+        value: String,
+    },
+    #[error("the cache invalidation {0:?} is listed twice")]
+    DuplicateInvalidation(String),
+    #[error("a shape names {property:?} = {value:?}, which the block does not have")]
+    UnknownShapeState { property: String, value: String },
+    #[error("a shape needs a collision or an outline")]
+    EmptyShape,
     #[error("{0} is larger than {MAX_BLOCK_FILE_BYTES} bytes")]
     TooLarge(String),
     #[error("more than {MAX_BLOCKS} blocks")]
@@ -130,6 +406,44 @@ struct RawBlock {
     outline: Option<Vec<[f64; 6]>>,
     #[serde(default)]
     push_reaction: PushReaction,
+    #[serde(default)]
+    shapes: Vec<RawStateShape>,
+    #[serde(default)]
+    tint: Option<BlockTint>,
+    #[serde(default)]
+    cache: Option<RawCache>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStateShape {
+    when: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    collision: Option<Vec<[f64; 6]>>,
+    #[serde(default)]
+    outline: Option<Vec<[f64; 6]>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCache {
+    fields: Vec<RawCacheField>,
+    #[serde(default)]
+    invalidate_on: Vec<Invalidation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCacheField {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+    #[serde(default)]
+    max: Option<u32>,
+    #[serde(default)]
+    values: Option<Vec<String>>,
+    #[serde(default)]
+    default: Option<serde_json::Value>,
 }
 
 fn default_hardness() -> f32 {
@@ -219,6 +533,162 @@ fn check_properties(raw: Vec<RawProperty>) -> Result<Vec<BlockProperty>, BlockEr
     Ok(properties)
 }
 
+fn cache_field_error(field: &str, what: &'static str, value: impl fmt::Display) -> BlockError {
+    BlockError::InvalidCacheValue {
+        field: field.to_owned(),
+        what,
+        value: value.to_string(),
+    }
+}
+
+fn check_cache_field(raw: RawCacheField) -> Result<CacheField, BlockError> {
+    let name = &raw.name;
+    let reject = |what: &'static str, present: bool| {
+        if present {
+            Err(cache_field_error(name, what, "not allowed for this type"))
+        } else {
+            Ok(())
+        }
+    };
+    let number_default = |max: u32| match &raw.default {
+        None => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n <= max)
+            .ok_or_else(|| cache_field_error(name, "default", value)),
+    };
+    let (ty, default) = match raw.ty.as_str() {
+        "bool" => {
+            reject("max", raw.max.is_some())?;
+            reject("values", raw.values.is_some())?;
+            let default = match &raw.default {
+                None => 0,
+                Some(serde_json::Value::Bool(flag)) => u32::from(*flag),
+                Some(value) => return Err(cache_field_error(name, "default", value)),
+            };
+            (CacheType::Bool, default)
+        }
+        "u8" | "u16" => {
+            reject("values", raw.values.is_some())?;
+            let limit = if raw.ty == "u8" {
+                u32::from(u8::MAX)
+            } else {
+                u32::from(u16::MAX)
+            };
+            let max = raw.max.unwrap_or(limit);
+            if max > limit {
+                return Err(cache_field_error(name, "max", max));
+            }
+            let default = number_default(max)?;
+            let ty = if raw.ty == "u8" {
+                CacheType::U8 { max: max as u8 }
+            } else {
+                CacheType::U16 { max: max as u16 }
+            };
+            (ty, default)
+        }
+        "enum" => {
+            reject("max", raw.max.is_some())?;
+            let values = raw.values.clone().unwrap_or_default();
+            let unique: HashSet<&String> = values.iter().collect();
+            if values.is_empty() || unique.len() != values.len() {
+                return Err(cache_field_error(name, "values", format!("{values:?}")));
+            }
+            if let Some(bad) = values.iter().find(|value| !is_name(value)) {
+                return Err(cache_field_error(name, "value", bad));
+            }
+            let default = match &raw.default {
+                None => 0,
+                Some(serde_json::Value::String(choice)) => values
+                    .iter()
+                    .position(|value| value == choice)
+                    .ok_or_else(|| cache_field_error(name, "default", choice))?
+                    as u32,
+                Some(value) => return Err(cache_field_error(name, "default", value)),
+            };
+            (CacheType::Enum(values), default)
+        }
+        other => return Err(cache_field_error(name, "type", other)),
+    };
+    Ok(CacheField {
+        name: raw.name,
+        ty,
+        default,
+    })
+}
+
+fn check_cache(raw: RawCache, properties: &[BlockProperty]) -> Result<BlockCache, BlockError> {
+    if raw.fields.len() > MAX_CACHE_FIELDS {
+        return Err(BlockError::TooManyCacheFields);
+    }
+    let mut names: HashSet<String> = properties.iter().map(|p| p.name.clone()).collect();
+    let mut fields = Vec::with_capacity(raw.fields.len());
+    for field in raw.fields {
+        if !is_name(&field.name) {
+            return Err(BlockError::InvalidCacheField(field.name));
+        }
+        if !names.insert(field.name.clone()) {
+            return Err(BlockError::DuplicateCacheField(field.name));
+        }
+        fields.push(check_cache_field(field)?);
+    }
+    let mut seen = Vec::new();
+    for cause in &raw.invalidate_on {
+        if seen.contains(cause) {
+            return Err(BlockError::DuplicateInvalidation(format!("{cause:?}")));
+        }
+        seen.push(*cause);
+    }
+    let cache = BlockCache {
+        fields,
+        invalidate_on: raw.invalidate_on,
+    };
+    let states: u64 = properties.iter().map(|p| p.values.len() as u64).product();
+    cache
+        .fields
+        .iter()
+        .try_fold(1u32, |all, f| all.checked_mul(f.ty.cardinality()))
+        .filter(|all| *all <= MAX_CACHE_COMBINATIONS && states * u64::from(*all) <= MAX_STATES)
+        .ok_or(BlockError::TooManyCombinations)?;
+    Ok(cache)
+}
+
+fn check_shapes(
+    raw: Vec<RawStateShape>,
+    properties: &[BlockProperty],
+) -> Result<Vec<StateShape>, BlockError> {
+    raw.into_iter()
+        .map(|shape| {
+            if shape.collision.is_none() && shape.outline.is_none() {
+                return Err(BlockError::EmptyShape);
+            }
+            for (property, value) in &shape.when {
+                let known = properties
+                    .iter()
+                    .any(|p| p.name == *property && p.values.contains(value));
+                if !known {
+                    return Err(BlockError::UnknownShapeState {
+                        property: property.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            Ok(StateShape {
+                when: shape.when.into_iter().collect(),
+                collision: shape
+                    .collision
+                    .map(|boxes| check_shape("collision", &boxes))
+                    .transpose()?,
+                outline: shape
+                    .outline
+                    .map(|boxes| check_shape("outline", &boxes))
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
 impl BlockDef {
     /// Reads and checks one block file.
     pub fn parse(json: &str) -> Result<Self, BlockError> {
@@ -253,8 +723,17 @@ impl BlockDef {
             .outline
             .map(|boxes| check_shape("outline", &boxes))
             .transpose()?;
+        let properties = check_properties(raw.properties)?;
+        let shapes = check_shapes(raw.shapes, &properties)?;
+        let cache = raw
+            .cache
+            .map(|cache| check_cache(cache, &properties))
+            .transpose()?;
         Ok(Self {
-            properties: check_properties(raw.properties)?,
+            properties,
+            shapes,
+            cache,
+            tint: raw.tint,
             id: raw.id,
             hardness: raw.hardness,
             requires_correct_tool: raw.requires_correct_tool,
@@ -414,6 +893,189 @@ mod tests {
             many = many.join(",")
         );
         assert_eq!(properties(&wide), BlockError::TooManyStates);
+    }
+
+    const PIPE: &str = r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y","z"]}],
+        "tint":"foliage",
+        "shapes":[{"when":{"axis":"x"},"collision":[[0,4,4,16,12,12]]},{"when":{"axis":"y"},"outline":[[4,0,4,12,16,12]]}],
+        "cache":{"fields":[{"name":"connected","type":"u8","max":63,"default":5},{"name":"powered","type":"bool"},
+        {"name":"mode","type":"enum","values":["plain","glow"],"default":"glow"}],
+        "invalidate_on":["neighbour","block_entity"]}}"#;
+
+    #[test]
+    fn a_block_declares_state_shapes_a_tint_and_a_cache() {
+        let block = parse(PIPE).unwrap();
+        assert_eq!(block.tint, Some(BlockTint::Foliage));
+        assert_eq!(block.shapes.len(), 2);
+        assert_eq!(block.shapes[0].when, [("axis".to_owned(), "x".to_owned())]);
+        assert_eq!(
+            block.shapes[0].collision,
+            Some(vec![[0.0, 0.25, 0.25, 1.0, 0.75, 0.75]])
+        );
+        assert_eq!(block.shapes[1].collision, None);
+        let cache = block.cache.unwrap();
+        assert_eq!(cache.fields.len(), 3);
+        assert_eq!(cache.combinations(), 64 * 2 * 2);
+        assert!(cache.invalidates_on(Invalidation::Neighbour));
+        assert!(cache.invalidates_on(Invalidation::BlockEntity));
+    }
+
+    #[test]
+    fn cache_values_encode_with_the_first_field_most_significant() {
+        let cache = parse(PIPE).unwrap().cache.unwrap();
+        let values = |connected, powered, mode: &str| {
+            [
+                CacheValue::Number(connected),
+                CacheValue::Flag(powered),
+                CacheValue::Choice(mode.to_owned()),
+            ]
+        };
+        assert_eq!(cache.default_combination(), 5 * 4 + 1);
+        assert_eq!(
+            cache.encode(&values(5, false, "glow")),
+            Ok(cache.default_combination())
+        );
+        assert_eq!(cache.encode(&values(0, false, "plain")), Ok(0));
+        assert_eq!(cache.encode(&values(63, true, "glow")), Ok(63 * 4 + 3));
+        let combo = cache.encode(&values(12, true, "plain")).unwrap();
+        assert_eq!(
+            cache.properties(combo),
+            [
+                ("connected", "12".to_owned()),
+                ("powered", "true".to_owned()),
+                ("mode", "plain".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_combination_is_found_from_the_text_of_its_values() {
+        let cache = parse(PIPE).unwrap().cache.unwrap();
+        let combination = cache
+            .combination_of([("connected", "12"), ("powered", "true")])
+            .unwrap();
+        assert_eq!(
+            cache.encode(&[
+                CacheValue::Number(12),
+                CacheValue::Flag(true),
+                CacheValue::Choice("glow".to_owned()),
+            ]),
+            Ok(combination)
+        );
+        assert_eq!(cache.combination_of([]), Ok(cache.default_combination()));
+        assert!(cache.combination_of([("connected", "64")]).is_err());
+        assert!(
+            cache
+                .combination_of([("mode", "plain"), ("nope", "1")])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cache_values_that_do_not_fit_the_declaration_are_refused() {
+        let cache = parse(PIPE).unwrap().cache.unwrap();
+        let wrong = cache.encode(&[CacheValue::Number(1)]);
+        assert_eq!(
+            wrong,
+            Err(CacheError::Count {
+                expected: 3,
+                got: 1
+            })
+        );
+        let too_big = cache.encode(&[
+            CacheValue::Number(64),
+            CacheValue::Flag(false),
+            CacheValue::Choice("plain".to_owned()),
+        ]);
+        assert!(
+            matches!(too_big, Err(CacheError::Value { ref field, .. }) if field == "connected")
+        );
+        let wrong_type = cache.encode(&[
+            CacheValue::Number(1),
+            CacheValue::Number(1),
+            CacheValue::Choice("plain".to_owned()),
+        ]);
+        assert!(
+            matches!(wrong_type, Err(CacheError::Value { ref field, .. }) if field == "powered")
+        );
+        let unknown = cache.encode(&[
+            CacheValue::Number(1),
+            CacheValue::Flag(true),
+            CacheValue::Choice("dark".to_owned()),
+        ]);
+        assert!(matches!(unknown, Err(CacheError::Value { ref field, .. }) if field == "mode"));
+    }
+
+    #[test]
+    fn bad_caches_shapes_and_tints_say_what_is_wrong() {
+        let bad = |extra: &str| parse(&format!(r#"{{"id":"a",{extra}}}"#)).unwrap_err();
+        let cache = |fields: &str| bad(&format!(r#""cache":{{"fields":[{fields}]}}"#));
+        assert!(matches!(
+            cache(r#"{"name":"X","type":"bool"}"#),
+            BlockError::InvalidCacheField(_)
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"bool"},{"name":"a","type":"bool"}"#),
+            BlockError::DuplicateCacheField(_)
+        ));
+        assert!(matches!(
+            bad(
+                r#""properties":[{"name":"a","values":["x"]}],"cache":{"fields":[{"name":"a","type":"bool"}]}"#
+            ),
+            BlockError::DuplicateCacheField(_)
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"float"}"#),
+            BlockError::InvalidCacheValue { what: "type", .. }
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"u8","max":300}"#),
+            BlockError::InvalidCacheValue { what: "max", .. }
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"u8","max":3,"default":4}"#),
+            BlockError::InvalidCacheValue {
+                what: "default",
+                ..
+            }
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"bool","default":1}"#),
+            BlockError::InvalidCacheValue {
+                what: "default",
+                ..
+            }
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"enum","values":["x","x"]}"#),
+            BlockError::InvalidCacheValue { what: "values", .. }
+        ));
+        assert!(matches!(
+            cache(r#"{"name":"a","type":"bool","max":2}"#),
+            BlockError::InvalidCacheValue { what: "max", .. }
+        ));
+        assert_eq!(
+            cache(r#"{"name":"a","type":"u16"}"#),
+            BlockError::TooManyCombinations
+        );
+        let many: Vec<String> = (0..9)
+            .map(|n| format!(r#"{{"name":"f{n}","type":"bool"}}"#))
+            .collect();
+        assert_eq!(cache(&many.join(",")), BlockError::TooManyCacheFields);
+        assert!(matches!(
+            bad(r#""cache":{"fields":[],"invalidate_on":["neighbour","neighbour"]}"#),
+            BlockError::DuplicateInvalidation(_)
+        ));
+        assert!(matches!(
+            bad(r#""cache":{"fields":[],"invalidate_on":["sometimes"]}"#),
+            BlockError::Json(_)
+        ));
+        assert!(matches!(
+            bad(r#""shapes":[{"when":{"axis":"x"},"collision":[]}]"#),
+            BlockError::UnknownShapeState { .. }
+        ));
+        assert_eq!(bad(r#""shapes":[{"when":{}}]"#), BlockError::EmptyShape);
+        assert!(matches!(bad(r#""tint":"purple""#), BlockError::Json(_)));
     }
 
     #[test]

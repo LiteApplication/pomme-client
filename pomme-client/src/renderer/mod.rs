@@ -77,7 +77,7 @@ use crate::resources::ResourceManager;
 use crate::ui::font::{FontOptions, FontSources};
 use crate::world::block::item_model::{DisplayContext, ItemContext, ItemHolder, ItemUse};
 use crate::world::block::render_assets::{
-    BlockRenderAssets, BlockRenderView, LoadProgress, LoadStage,
+    BlockCacheMode, BlockRenderAssets, BlockRenderView, LoadProgress, LoadStage,
 };
 
 /// CPU data prepared against a candidate view before it is published, so the
@@ -507,7 +507,7 @@ impl Renderer {
         window: &Window,
         resources: &dyn ResourceManager,
         font_sources: FontSources<'_>,
-        use_vanilla_cache: bool,
+        cache_mode: BlockCacheMode,
         cache_dir: &Path,
         vsync: bool,
     ) -> Result<RendererBoot, RendererError> {
@@ -530,7 +530,7 @@ impl Renderer {
                 let render_assets = BlockRenderAssets::load(
                     &model_inputs,
                     Some(&cache_dir),
-                    use_vanilla_cache,
+                    cache_mode,
                     Some(&progress),
                 );
                 let (texture_names, generated_item_textures) =
@@ -1972,7 +1972,7 @@ impl Renderer {
         let atlas_inputs = chunk::atlas::AtlasInputs::prepare(resources).map_err(|error| {
             std::io::Error::other(format!("prepare texture resources: {error}"))
         })?;
-        let render_assets = BlockRenderAssets::load(&model_inputs, None, false, None);
+        let render_assets = BlockRenderAssets::load(&model_inputs, None, BlockCacheMode::Off, None);
         let (texture_names, generated_item_textures) =
             chunk::atlas::atlas_texture_names(&render_assets);
         let atlas = TextureAtlas::build_cpu(

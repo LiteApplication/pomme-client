@@ -211,6 +211,7 @@ pub struct GameState {
     /// Set by [`Self::update_light`] when chunk-load light marked columns
     /// dirty; consumed by the visibility refresh as its new-loads signal.
     pub pending_load_rescan: bool,
+    pub(crate) mod_block_cache: crate::app::mod_block_cache::BlockCacheQueue,
     pub entity_store: EntityStore,
     /// Last server position for every spawned entity, including entity kinds
     /// Pomme does not otherwise render. Used by packet-driven entity-bound
@@ -618,6 +619,7 @@ impl GameState {
                 block_registry.block_state_table(),
             ),
             pending_load_rescan: false,
+            mod_block_cache: Default::default(),
             chunk_store,
             entity_store: EntityStore::new(),
             entity_positions: HashMap::new(),

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::protocol::{self, Command, CreativeSetSlot};
 use crate::app::core::{AppCore, set_block_and_remesh};
 use crate::app::input::{Action, InputKey};
+use crate::app::mod_block_cache::store;
 use crate::app::phases::AppPhase;
 use crate::app::phases::in_game::GameState;
 use crate::position::BlockPos;
@@ -305,8 +306,38 @@ fn set_mod_block(
             .ok_or_else(|| format!("{} has no {key}={value}", block.name))?;
     }
     let [x, y, z] = block.at;
-    set_block_and_remesh(game, BlockPos::new(x, y, z), state);
+    let pos = BlockPos::new(x, y, z);
+    set_block_and_remesh(game, pos, state);
+    if !block.cache.is_empty() {
+        set_block_cache(game, pos, &block.cache)?;
+    }
     Ok(Value::Null)
+}
+
+fn set_block_cache(
+    game: &mut GameState,
+    pos: BlockPos,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+    let (cache, name) = game
+        .block_registry
+        .cached_block(state)
+        .ok_or("the block declares no cache")?;
+    let default = cache.default_combination();
+    let combination = cache
+        .combination_of(
+            values
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str())),
+        )
+        .map_err(|error| format!("{name}: {error}"))?;
+    let mut remesh = Vec::new();
+    store(game, &mut remesh, pos, combination, default);
+    for (column, section) in remesh {
+        game.enqueue_section_edit(column, section);
+    }
+    Ok(())
 }
 
 fn bind_keys(core: &mut AppCore, bind: &protocol::Bind) -> Result<Value, String> {

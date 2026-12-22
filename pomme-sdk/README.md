@@ -464,11 +464,48 @@ just mod-sdk-test
 ```
 
 runs the compile-fail tests for the macros and integration tests that build the examples
-(`freecam`, `appleskin`, `capabilities`, `payloads`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
+(`freecam`, `appleskin`, `capabilities`, `payloads`, `pipes`, `counter`, `reader`, and `events` with feature-gated broken registrations) for `wasm32-wasip2` and
 load them into the real mod host, plus `cargo pomme`'s tests: `new`, `pack` with a key, and loading the zip
 with its signature checked, the `run` loop against a fake client, and `tests/reload.rs`, which reloads the counter and freecam examples.
 
+## Blocks
+
+A block that needs code declares `cache` in its `blocks/<id>.json` and the `block_cache`
+hook in the manifest. The cache lists the values the renderer reads for each position
+and what makes them stale:
+
+```json
+"cache": {
+  "fields": [
+    { "name": "arms", "type": "u8", "max": 63 },
+    { "name": "glow", "type": "bool" },
+    { "name": "mode", "type": "enum", "values": ["plain", "ribbed"], "default": "plain" }
+  ],
+  "invalidate_on": ["neighbour"]
+}
+```
+
+`mod_main!` reads the folder next to the manifest and generates `blocks::<id>::State`, a
+struct with those fields (an enum per `enum` field), so a handler cannot return values the
+block does not declare. `#[block(<id>)]` marks the handler. It runs on the game thread
+when the block is placed, its chunk loads, or a neighbour or the block entity changes, as
+`invalidate_on` says:
+
+```rust,ignore
+#[block(pipe)]
+fn pipe(query: &BlockQuery) -> State {
+    let above = query.neighbour(Face::Up);
+    State { glow: above.is_some_and(|b| b.is("redstone_lamp")), ..State::default() }
+}
+```
+
+`BlockQuery` gives the position, the block's properties, the six neighbours (`None` where
+the column is not loaded) and the block entity's data as JSON. Until the answer arrives the
+block draws with the defaults of the block file, and its chunk is remeshed when a value
+differs. A block with a cache and no handler fails the load; a cache without the hook is
+a build error. The cache only changes how the block is drawn: collision, light and
+interaction read the block's own state. Limits: 8 fields, 4096 combinations per block.
+
 ## Not yet
 
-`#[block]`, a
-host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.
+A host import for blocks, real microphone, camera and file dialog backends, text widths for the HUD (estimate them), and changing the player.

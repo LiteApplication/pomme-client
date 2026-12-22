@@ -7,7 +7,7 @@
 //! against 0.4 s warm. The first start reads them on every core, later ones
 //! read the bundle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,11 @@ impl JsonBundle {
             save_cache(path, &bundle);
         }
         bundle
+    }
+
+    /// The bundle of `inputs` alone, never cached.
+    pub(super) fn read_uncached(inputs: &ModelInputs, progress: Option<&LoadProgress>) -> Self {
+        Self::read_assets(inputs, progress)
     }
 
     fn read_assets(inputs: &ModelInputs, progress: Option<&LoadProgress>) -> Self {
@@ -113,6 +118,29 @@ impl JsonBundle {
         }
     }
 
+    /// Adds what `other` holds that this does not.
+    pub(super) fn absorb(&mut self, other: Self) {
+        let known: HashSet<String> = self
+            .blockstates
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.blockstates.extend(
+            other
+                .blockstates
+                .into_iter()
+                .filter(|(name, _)| !known.contains(name)),
+        );
+        self.blockstates.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let items: HashSet<String> = self.items.iter().cloned().collect();
+        self.items
+            .extend(other.items.into_iter().filter(|name| !items.contains(name)));
+        self.items.sort();
+        for (key, text) in other.files {
+            self.files.entry(key).or_insert(text);
+        }
+    }
+
     pub(super) fn blockstates(&self) -> &[(String, String)] {
         &self.blockstates
     }
@@ -129,6 +157,38 @@ impl JsonBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absorbing_a_bundle_adds_only_what_the_first_lacks() {
+        let bundle = |states: &[&str], files: &[(&str, &str)]| JsonBundle {
+            blockstates: states
+                .iter()
+                .map(|name| ((*name).to_owned(), format!("{name} state")))
+                .collect(),
+            items: states.iter().map(|name| (*name).to_owned()).collect(),
+            files: files
+                .iter()
+                .map(|(key, text)| ((*key).to_owned(), (*text).to_owned()))
+                .collect(),
+        };
+        let mut base = bundle(&["stone"], &[("minecraft/models/a.json", "stock")]);
+        base.absorb(bundle(
+            &["mod:pipe", "stone"],
+            &[
+                ("minecraft/models/a.json", "other"),
+                ("mod/models/b.json", "b"),
+            ],
+        ));
+        let names: Vec<_> = base
+            .blockstates()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["mod:pipe", "stone"]);
+        assert_eq!(base.item_names(), ["mod:pipe", "stone"]);
+        assert_eq!(base.get("minecraft/models/a.json"), Some("stock"));
+        assert_eq!(base.get("mod/models/b.json"), Some("b"));
+    }
 
     #[test]
     fn bundle_holds_blockstates_models_and_items_by_key() {

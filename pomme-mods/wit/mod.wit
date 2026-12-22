@@ -281,6 +281,31 @@ interface tooltip {
     item-tooltip: func(stack: item-stack, advanced: bool) -> list<line>;
 }
 
+interface block-handler {
+    record neighbour {
+        block: string,
+        properties: list<tuple<string, string>>,
+    }
+
+    variant cache-value {
+        flag(bool),
+        number(u32),
+        choice(string),
+    }
+
+    record cache-query {
+        block: string,
+        x: s32,
+        y: s32,
+        z: s32,
+        properties: list<tuple<string, string>>,
+        neighbours: list<option<neighbour>>,
+        block-entity: option<string>,
+    }
+
+    compute-cache: func(query: cache-query) -> result<list<cache-value>, string>;
+}
+
 interface capability {
     enum error {
         denied,
@@ -427,6 +452,7 @@ world mod-world {
     export input;
     export hud;
     export tooltip;
+    export block-handler;
     export payload-handler;
     export worker-handler;
 }

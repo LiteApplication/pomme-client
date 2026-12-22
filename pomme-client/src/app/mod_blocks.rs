@@ -2,15 +2,21 @@
 //! blocks, with their assets served to the resource manager as a pack.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use pomme_mods::{BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction};
+use pomme_mods::{
+    BlockCache, BlockDef, ModHost, ModPackage, PushReaction as ModPushReaction,
+    StateShape as ModStateShape,
+};
 
 use crate::app::core::AppCore;
 use crate::physics::block_shape::LocalBox;
 use crate::resources::packs::{ModAssets, ModRepositorySource};
-use crate::world::block::dynamic_blocks::{BlockDefinition, BlockReload, DynamicBlockData};
+use crate::world::block::dynamic_blocks::{
+    BlockDefinition, BlockReload, DynamicBlockData, StateShape,
+};
+use crate::world::block::model::BLOCK_TINTS_FILE;
 use crate::world::block::{BlockData, BlockDefinitions, PushReaction};
 
 const BLOCKSTATES_DIR: &str = "blockstates";
@@ -23,6 +29,8 @@ pub struct ModBlocks {
     assets: Option<u64>,
     shapes: HashMap<String, &'static [LocalBox]>,
     sounds: HashMap<String, &'static str>,
+    state_shapes: HashMap<String, &'static [StateShape]>,
+    caches: HashMap<String, &'static BlockCache>,
 }
 
 /// What a sync changed.
@@ -62,6 +70,22 @@ fn model_blockstate(model: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The pack file that gives the blocks' tints to the model loader, by name.
+fn tints_file(package: &ModPackage) -> Option<Vec<u8>> {
+    let tints: BTreeMap<String, &str> = package
+        .blocks
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let name = format!("{}:{}", package.manifest.id, block.id);
+            Some((name, block.tint?.name()))
+        })
+        .collect();
+    serde_json::to_vec(&tints)
+        .ok()
+        .filter(|_| !tints.is_empty())
+}
+
 fn assets_of(package: &ModPackage) -> ModAssets {
     let mut files = package.read_namespace_assets();
     for block in &package.blocks.blocks {
@@ -71,6 +95,9 @@ fn assets_of(package: &ModPackage) -> ModAssets {
         {
             files.push((path, model_blockstate(model)));
         }
+    }
+    if let Some(tints) = tints_file(package) {
+        files.push((BLOCK_TINTS_FILE.to_owned(), tints));
     }
     ModAssets {
         mod_id: package.manifest.id.clone(),
@@ -130,6 +157,43 @@ impl ModBlocks {
         leaked
     }
 
+    fn state_shapes(&mut self, shapes: &[ModStateShape]) -> &'static [StateShape] {
+        let key = format!("{shapes:?}");
+        if let Some(known) = self.state_shapes.get(&key) {
+            return known;
+        }
+        let built: Vec<StateShape> = shapes
+            .iter()
+            .map(|shape| StateShape {
+                when: Box::leak(
+                    shape
+                        .when
+                        .iter()
+                        .map(|(property, value)| {
+                            let leak = |text: &str| -> &'static str {
+                                Box::leak(text.to_owned().into_boxed_str())
+                            };
+                            (leak(property), leak(value))
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ),
+                collision: shape.collision.as_deref().map(|boxes| self.shape(boxes)),
+                outline: shape.outline.as_deref().map(|boxes| self.shape(boxes)),
+            })
+            .collect();
+        let leaked: &'static [StateShape] = Box::leak(built.into_boxed_slice());
+        self.state_shapes.insert(key, leaked);
+        leaked
+    }
+
+    fn cache(&mut self, cache: &BlockCache) -> &'static BlockCache {
+        let key = format!("{cache:?}");
+        self.caches
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(cache.clone())))
+    }
+
     fn data(&mut self, block: &BlockDef) -> DynamicBlockData {
         DynamicBlockData {
             block: BlockData {
@@ -143,6 +207,8 @@ impl ModBlocks {
             outline: block.outline.as_deref().map(|boxes| self.shape(boxes)),
             push_reaction: push_reaction(block.push_reaction),
             sounds: block.sounds.as_deref().map(|name| self.sound_source(name)),
+            state_shapes: self.state_shapes(&block.shapes),
+            cache: block.cache.as_ref().map(|cache| self.cache(cache)),
         }
     }
 
@@ -335,6 +401,44 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&blockstate.1).unwrap();
         assert_eq!(json["variants"][""]["model"], "minecraft:block/stone");
+    }
+
+    #[test]
+    fn a_blocks_tint_goes_to_the_pack_and_its_shapes_and_cache_to_its_data() {
+        let root = tempfile::tempdir().unwrap();
+        write_mod(
+            &root.path().join("mods"),
+            "pipes",
+            &[("leafy", r#"{"id":"leafy","tint":"foliage"}"#)],
+        );
+        let host = host(root.path());
+        let assets = host.enabled_packages().map(assets_of).next().unwrap();
+        let tints = assets
+            .files
+            .iter()
+            .find(|(path, _)| path == BLOCK_TINTS_FILE)
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&tints.1).unwrap();
+        assert_eq!(json["pipes:leafy"], "foliage");
+
+        let block = BlockDef::parse(
+            r#"{"id":"pipe","properties":[{"name":"axis","values":["x","y"]}],
+            "shapes":[{"when":{"axis":"x"},"collision":[[0,0,0,16,8,16]]}],
+            "cache":{"fields":[{"name":"arms","type":"u8","max":3}]}}"#,
+        )
+        .unwrap();
+        let mut blocks = ModBlocks::default();
+        let data = blocks.data(&block);
+        assert_eq!(data.state_shapes.len(), 1);
+        assert_eq!(data.state_shapes[0].when, [("axis", "x")]);
+        assert_eq!(
+            data.state_shapes[0].collision,
+            Some(&[[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]][..])
+        );
+        assert_eq!(data.cache.map(|cache| cache.combinations()), Some(4));
+        let again = blocks.data(&block);
+        assert!(std::ptr::eq(data.cache.unwrap(), again.cache.unwrap()));
+        assert!(std::ptr::eq(data.state_shapes, again.state_shapes));
     }
 
     #[test]
