@@ -15,6 +15,7 @@ pub mod death;
 pub mod debug_entries;
 pub mod effects_in_inventory;
 pub mod enchantment;
+pub mod focus_nav;
 pub mod font;
 pub mod friends;
 pub mod furnace;

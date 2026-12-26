@@ -16,6 +16,7 @@ use crate::ui::common::{
     rgb,
 };
 use crate::ui::container::push_transparent_background;
+use crate::ui::focus_nav::{Direction, arrow_target};
 use crate::ui::menu::helpers::{focus_cursor, push_scrollbar};
 use crate::ui::structure_block_edit::ScreenInput;
 use crate::ui::text::{TextSpan, format_component_spans};
@@ -111,6 +112,8 @@ pub struct TestInstanceEditState {
     /// The info widget's message and how far it is scrolled, in GUI units.
     info: Vec<TextSpan>,
     scroll: f32,
+    /// How far the last drawn message could scroll.
+    max_scroll: f32,
     /// Where on the scroller a drag holds it.
     dragging: Option<f32>,
     focus: Option<Widget>,
@@ -147,6 +150,7 @@ impl TestInstanceEditState {
             include_entities: !test.ignore_entities,
             info: Vec::new(),
             scroll: 0.0,
+            max_scroll: 0.0,
             dragging: None,
             focus: None,
             outbox: Vec::new(),
@@ -263,6 +267,7 @@ impl TestInstanceEditState {
     pub fn handle_text_input(
         &mut self,
         events: &[TextInputEvent],
+        screen: [f32; 2],
         gs: f32,
         width: &dyn Fn(&str) -> f32,
     ) -> Option<Closed> {
@@ -273,6 +278,13 @@ impl TestInstanceEditState {
             };
             if let Some((KeyCode::Tab, shift)) = key {
                 self.step_focus(shift);
+                continue;
+            }
+            // The focused widget takes its own arrows first.
+            if let Some(direction) = key.and_then(|(code, _)| Direction::of_key(code))
+                && !self.takes_arrow(direction)
+            {
+                self.step_focus_towards(direction, screen, gs);
                 continue;
             }
             let Some(focus) = self.focus else {
@@ -293,10 +305,10 @@ impl TestInstanceEditState {
             }
             match key {
                 Some((KeyCode::ArrowUp, _)) if focus == Widget::Info => {
-                    self.scroll -= LINE_HEIGHT;
+                    self.scroll = (self.scroll - LINE_HEIGHT).max(0.0);
                 }
                 Some((KeyCode::ArrowDown, _)) if focus == Widget::Info => {
-                    self.scroll += LINE_HEIGHT;
+                    self.scroll = (self.scroll + LINE_HEIGHT).min(self.max_scroll);
                 }
                 Some((KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space, shift))
                     if focus != Widget::Info && self.active(focus) =>
@@ -326,6 +338,36 @@ impl TestInstanceEditState {
             .find(|&widget| self.active(widget));
         if let Some(next) = next {
             self.set_focus(next);
+        }
+    }
+
+    /// Whether the focused widget uses up the arrow: an `EditBox` moves its
+    /// cursor sideways, the info widget scrolls while it can.
+    fn takes_arrow(&self, direction: Direction) -> bool {
+        match (self.focus, direction) {
+            (Some(Widget::Info), Direction::Up) => self.scroll > 0.0,
+            (Some(Widget::Info), Direction::Down) => self.scroll < self.max_scroll,
+            (Some(widget), Direction::Left | Direction::Right) => widget.field().is_some(),
+            _ => false,
+        }
+    }
+
+    /// `screen` is its size in GUI units.
+    fn step_focus_towards(&mut self, direction: Direction, screen: [f32; 2], gs: f32) {
+        let mid = gui_half_width(screen[0] * gs, gs) / gs;
+        let rects = Widget::ALL.map(|widget| widget.rect(mid).map(|v| v as i32));
+        let focused = self
+            .focus
+            .and_then(|focus| Widget::ALL.iter().position(|&w| w == focus));
+        let next = arrow_target(
+            &rects,
+            focused,
+            screen.map(|v| v.ceil() as i32),
+            direction,
+            |index| self.active(Widget::ALL[index]),
+        );
+        if let Some(next) = next {
+            self.set_focus(Widget::ALL[next]);
         }
     }
 
@@ -420,6 +462,7 @@ impl TestInstanceEditState {
                 _ => {}
             }
         }
+        self.max_scroll = max_scroll;
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
         push_transparent_background(elements, screen_w, screen_h);
@@ -556,6 +599,7 @@ fn parse_size(value: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::text_edit::KeyMods;
 
     fn measure(s: &str) -> f32 {
         6.0 * s.len() as f32
@@ -601,6 +645,35 @@ mod tests {
         let shown: String = screen.info.iter().map(|span| span.text.as_str()).collect();
         assert!(shown.contains("\n\nType: x"));
         assert_eq!(screen.fields[3].value(), "6");
+    }
+
+    fn arrow(screen: &mut TestInstanceEditState, code: KeyCode) -> Option<Widget> {
+        let key = TextInputEvent::Key {
+            code,
+            mods: KeyMods {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                super_key: false,
+            },
+        };
+        screen.handle_text_input(&[key], [640.0, 360.0], 1.0, &measure);
+        screen.focus
+    }
+
+    #[test]
+    fn arrows_move_the_focus_unless_the_widget_takes_them() {
+        let mut screen = open(TestInstance::default(), Rotation::None);
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowDown), Some(Widget::Id));
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowRight), Some(Widget::Id));
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowDown), Some(Widget::Info));
+        screen.max_scroll = LINE_HEIGHT;
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowDown), Some(Widget::Info));
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowDown), Some(Widget::SizeX));
+        screen.set_focus(Widget::Save);
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowUp), Some(Widget::SizeZ));
+        screen.set_focus(Widget::Run);
+        assert_eq!(arrow(&mut screen, KeyCode::ArrowRight), Some(Widget::Done));
     }
 
     #[test]

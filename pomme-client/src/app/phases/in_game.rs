@@ -5424,7 +5424,8 @@ pub fn update_game(
         core.apply_cursor_grab(&gfx.window, Some(game));
     }
     if let Some(editor) = game.test_instance_editor.as_mut() {
-        let mut closed = editor.handle_text_input(&text_events, gs, &menu_width);
+        let screen = [sw / gs, sh / gs];
+        let mut closed = editor.handle_text_input(&text_events, screen, gs, &menu_width);
         if closed.is_none() {
             let input = ScreenInput {
                 clicked: core.input.left_just_pressed(),

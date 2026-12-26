@@ -90,6 +90,29 @@ wait_ms = 200
 [[step]]
 screenshot = "scrolled"
 
+# To the id, the message, a size field, Reset, Save, then Done.
+
+[[step]]
+press = { key = "key.keyboard.down" }
+
+[[step]]
+press = { key = "key.keyboard.down" }
+
+[[step]]
+press = { key = "key.keyboard.down" }
+
+[[step]]
+press = { key = "key.keyboard.down" }
+
+[[step]]
+press = { key = "key.keyboard.right" }
+
+[[step]]
+press = { key = "key.keyboard.down" }
+
+[[step]]
+screenshot = "focus"
+
 [[step]]
 cursor_to_button = "Reset and Load"
 
