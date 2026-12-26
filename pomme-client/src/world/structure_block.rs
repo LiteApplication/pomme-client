@@ -94,6 +94,32 @@ impl Rotation {
         Self::Counterclockwise90,
     ];
 
+    /// `getSerializedName`.
+    pub fn from_serialized_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::None,
+            "clockwise_90" => Self::Clockwise90,
+            "180" => Self::Clockwise180,
+            "counterclockwise_90" => Self::Counterclockwise90,
+            _ => return None,
+        })
+    }
+
+    /// `getRotated`.
+    pub fn rotated(self, by: Self) -> Self {
+        Self::ALL[(self as usize + by as usize) % Self::ALL.len()]
+    }
+
+    /// The label of the edit screens' rotation buttons.
+    pub fn degrees(self) -> &'static str {
+        match self {
+            Self::None => "0",
+            Self::Clockwise90 => "90",
+            Self::Clockwise180 => "180",
+            Self::Counterclockwise90 => "270",
+        }
+    }
+
     fn legacy_name(self) -> &'static str {
         match self {
             Self::None => "NONE",
@@ -281,13 +307,7 @@ impl StructureBlock {
             return;
         }
         let origin = IVec3::new(block_pos.x, block_pos.y, block_pos.z) + local;
-        gizmo::cuboid(
-            out,
-            origin.as_dvec3(),
-            (origin + size).as_dvec3(),
-            gizmo::color_from_float(1.0, 0.9, 0.9, 0.9),
-            true,
-        );
+        push_bounding_box(out, origin, size);
         if mode != RenderMode::BoxAndInvisibleBlocks {
             return;
         }
@@ -307,6 +327,21 @@ impl StructureBlock {
             }
         }
     }
+}
+
+/// `BlockEntityWithBoundingBoxRenderer.submit`'s box outline, from its world
+/// corner `origin`.
+pub fn push_bounding_box(out: &mut Vec<GizmoLine>, origin: IVec3, size: IVec3) {
+    if size.min_element() < 1 {
+        return;
+    }
+    gizmo::cuboid(
+        out,
+        origin.as_dvec3(),
+        (origin + size).as_dvec3(),
+        gizmo::color_from_float(1.0, 0.9, 0.9, 0.9),
+        true,
+    );
 }
 
 /// A numeric tag, as `TagValueInput.getNumericTag` reads any of them, with

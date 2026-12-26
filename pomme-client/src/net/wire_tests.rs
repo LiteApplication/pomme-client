@@ -4337,6 +4337,13 @@ fn lowers_26_3_serverbound_layouts_to_the_games_26_2_bytes() {
         sent("set_structure_block"),
         [old("set_structure_block", &structure)]
     );
+    // Unchanged since it arrived (1.21.5).
+    let test_instance =
+        pomme_protocol::vanilla_fixtures::case("serverbound/test_instance_block_action");
+    assert_eq!(
+        sent("test_instance_block_action"),
+        [old("test_instance_block_action", &test_instance)]
+    );
     // An attack's punch is a main-hand swing.
     assert_eq!(sent("punch"), [old("swing", &[0])]);
 

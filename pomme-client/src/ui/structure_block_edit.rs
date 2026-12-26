@@ -602,13 +602,7 @@ impl StructureBlockEditState {
             Widget::ShowAir => on_off(s.show_air).to_owned(),
             Widget::ShowBoundingBox => on_off(s.show_bounding_box).to_owned(),
             Widget::Mirror => tr(s.mirror.symbol_key()).to_owned(),
-            Widget::Rotation(rotation) => match rotation {
-                Rotation::None => "0",
-                Rotation::Clockwise90 => "90",
-                Rotation::Clockwise180 => "180",
-                Rotation::Counterclockwise90 => "270",
-            }
-            .to_owned(),
+            Widget::Rotation(rotation) => rotation.degrees().to_owned(),
             Widget::Field(_) => String::new(),
         }
     }

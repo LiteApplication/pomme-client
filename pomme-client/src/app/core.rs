@@ -44,7 +44,7 @@ use crate::resources::packs::{
     PackLocationInfo, PackPosition, PackRepository, PhysicalPack, RegisteredRepositorySource,
     ServerPackRequest, SymlinkPolicy, ThemeSpecification, download_server_pack, pack_url,
 };
-use crate::ui::common::HeadProfile;
+use crate::ui::common::{FONT_SIZE, HeadProfile};
 use crate::ui::menu::{
     CREDITS_KEY_CTRL_L, CREDITS_KEY_CTRL_R, CREDITS_KEY_SPACE, CREDITS_KEY_UP, MainMenu, MenuInput,
     PanoramaTheme,
@@ -1807,6 +1807,7 @@ impl AppCore {
         self.input.screen_opened();
         game.close_sign_editor(&connection.packet_tx);
         game.structure_block_editor = None;
+        game.test_instance_editor = None;
         game.paused = false;
         self.menu
             .screen_removed(game.options_from_game, &self.input.key_bindings);
@@ -2995,6 +2996,14 @@ impl AppCore {
                 NetworkEvent::DialogRegistry(registry) => {
                     game.dialog_registry = registry;
                 }
+                NetworkEvent::TestInstanceStatus { status, size } => {
+                    let gs = self.menu.gui_scale(
+                        renderer.screen_width() as f32,
+                        renderer.screen_height() as f32,
+                    );
+                    let width = |s: &str| renderer.menu_text_width(s, FONT_SIZE * gs);
+                    game.set_test_instance_status(&status, size, gs, &width);
+                }
                 NetworkEvent::ItemTags(tags) => {
                     game.recipe_book.set_item_tags(tags);
                 }
@@ -3173,6 +3182,7 @@ impl AppCore {
                     tracing::info!("The server closed the open menu");
                     game.close_sign_editor(&connection.packet_tx);
                     game.structure_block_editor = None;
+                    game.test_instance_editor = None;
                     game.close_menu();
                     // The server initiated the close; don't echo one back.
                     game.container_was_open = None;

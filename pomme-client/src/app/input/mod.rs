@@ -335,6 +335,10 @@ impl InputState {
                     } else if game.structure_block_editor.is_some() {
                         game.close_structure_block_editor(Close::Cancel, &connection.packet_tx);
                         should_apply_cursor_grab = true;
+                    } else if game.test_instance_editor.is_some() {
+                        // `Screen.onClose`: nothing is sent.
+                        game.test_instance_editor = None;
+                        should_apply_cursor_grab = true;
                     } else if game.chunk_load_bench.is_some() {
                         // Cancel a running benchmark instead of opening the
                         // menu; update_game restores the render distance next

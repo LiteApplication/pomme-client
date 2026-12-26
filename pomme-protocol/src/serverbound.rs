@@ -69,6 +69,49 @@ impl StructureBlockUpdate {
     }
 }
 
+/// `ServerboundTestInstanceBlockActionPacket.Action`, by id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestInstanceAction {
+    Init,
+    Query,
+    Set,
+    Reset,
+    Save,
+    Export,
+    Run,
+}
+
+/// `ServerboundTestInstanceBlockActionPacket`: the edit screen's action with
+/// its settings, the status always cleared and without an error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestInstanceUpdate {
+    pub pos: (i32, i32, i32),
+    pub action: TestInstanceAction,
+    pub test: Option<String>,
+    pub size: [i32; 3],
+    /// `Rotation`.
+    pub rotation: u32,
+    pub ignore_entities: bool,
+}
+
+impl TestInstanceUpdate {
+    fn write(&self, buf: &mut Vec<u8>) {
+        write_block_pos(buf, self.pos);
+        write_varint(buf, self.action as u32);
+        buf.push(u8::from(self.test.is_some()));
+        if let Some(test) = &self.test {
+            write_utf(buf, test);
+        }
+        for axis in self.size {
+            write_varint(buf, axis as u32);
+        }
+        write_varint(buf, self.rotation);
+        buf.push(u8::from(self.ignore_entities));
+        write_varint(buf, 0);
+        buf.push(0);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GamePacket {
     /// The teleport's id and the pose the client took from it.
@@ -175,6 +218,7 @@ pub enum GamePacket {
         stack: Option<ItemStack>,
     },
     SetStructureBlock(StructureBlockUpdate),
+    TestInstanceBlockAction(TestInstanceUpdate),
     SignUpdate {
         pos: (i32, i32, i32),
         lines: [String; 4],
@@ -392,6 +436,7 @@ impl GamePacket {
             Self::SetCarriedItem { .. } => "set_carried_item",
             Self::SetCreativeModeSlot { .. } => "set_creative_mode_slot",
             Self::SetStructureBlock(_) => "set_structure_block",
+            Self::TestInstanceBlockAction(_) => "test_instance_block_action",
             Self::SignUpdate { .. } => "sign_update",
             Self::Punch => "punch",
             Self::TeleportToEntity { .. } => "teleport_to_entity",
@@ -567,6 +612,7 @@ impl GamePacket {
                 crate::item::write_stack(buf, stack.as_ref(), true);
             }
             Self::SetStructureBlock(update) => update.write(buf),
+            Self::TestInstanceBlockAction(update) => update.write(buf),
             // ServerboundSignUpdatePacket.java:23: the four lines without a
             // count, then the `SignTextSlot` id, 0 for the back.
             Self::SignUpdate {
@@ -815,6 +861,14 @@ mod tests {
                 show_bounding_box: false,
                 integrity: 0.25,
                 seed: -300,
+            }),
+            GamePacket::TestInstanceBlockAction(TestInstanceUpdate {
+                pos: POS,
+                action: TestInstanceAction::Run,
+                test: Some("minecraft:always_pass".into()),
+                size: [48, 1, 300],
+                rotation: 3,
+                ignore_entities: true,
             }),
             GamePacket::SignUpdate {
                 pos: POS,

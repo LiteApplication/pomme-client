@@ -741,6 +741,15 @@ public final class CodecOracle {
                         net.minecraft.world.level.block.Mirror.FRONT_BACK,
                         net.minecraft.world.level.block.Rotation.COUNTERCLOCKWISE_90, "chest",
                         false, true, true, false, 0.25f, -300L));
+        encode("serverbound/test_instance_block_action",
+                net.minecraft.network.protocol.game.ServerboundTestInstanceBlockActionPacket.STREAM_CODEC::encode,
+                new net.minecraft.network.protocol.game.ServerboundTestInstanceBlockActionPacket(pos,
+                        net.minecraft.network.protocol.game.ServerboundTestInstanceBlockActionPacket.Action.RUN,
+                        java.util.Optional.of(net.minecraft.resources.ResourceKey.create(
+                                net.minecraft.core.registries.Registries.TEST_INSTANCE,
+                                net.minecraft.resources.Identifier.parse("minecraft:always_pass"))),
+                        new net.minecraft.core.Vec3i(48, 1, 300),
+                        net.minecraft.world.level.block.Rotation.COUNTERCLOCKWISE_90, true));
         encode("serverbound/sign_update",
                 ServerboundSignUpdatePacket.STREAM_CODEC::encode,
                 new ServerboundSignUpdatePacket(pos, List.of("one", "", "thrée", "4"), SignTextSlot.BACK));

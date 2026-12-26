@@ -259,7 +259,7 @@ pub struct InteractionState {
     pending_predictions: HashMap<BlockPos, ServerVerifiedState>,
     fuel_clicks: Vec<FuelClick>,
     /// A structure block whose screen the last use opened.
-    structure_block_opened: Option<BlockPos>,
+    block_screen_opened: Option<BlockPos>,
     leads_cut: Vec<i32>,
     is_destroying: bool,
     destroy_pos: BlockPos,
@@ -299,7 +299,7 @@ impl InteractionState {
             last_teleport_seq: 0,
             pending_predictions: HashMap::new(),
             fuel_clicks: Vec::new(),
-            structure_block_opened: None,
+            block_screen_opened: None,
             leads_cut: Vec::new(),
             is_destroying: false,
             destroy_pos: BlockPos {
@@ -1121,9 +1121,11 @@ impl InteractionState {
                 return result;
             }
             let main_hand = hand == InteractionHand::MainHand;
-            // `StructureBlockEntity.usedBy`: anyone else's click passes on.
-            if main_hand && id == "structure_block" && game_master {
-                self.structure_block_opened = Some(hit.block_pos);
+            // `StructureBlockEntity.usedBy` and
+            // `TestInstanceBlock.useWithoutItem`: anyone else's click passes
+            // on.
+            if main_hand && matches!(id, "structure_block" | "test_instance_block") && game_master {
+                self.block_screen_opened = Some(hit.block_pos);
                 return UseResult::Success { swing: true };
             }
             if main_hand && use_succeeds(id) {
@@ -1216,8 +1218,8 @@ impl InteractionState {
         std::mem::take(&mut self.fuel_clicks)
     }
 
-    pub fn take_structure_block_opened(&mut self) -> Option<BlockPos> {
-        self.structure_block_opened.take()
+    pub fn take_block_screen_opened(&mut self) -> Option<BlockPos> {
+        self.block_screen_opened.take()
     }
 
     /// The entities whose leads were cut since the last call.

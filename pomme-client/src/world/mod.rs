@@ -11,6 +11,7 @@ pub mod light;
 pub mod piston;
 pub mod spawner;
 pub mod structure_block;
+pub mod test_instance;
 pub mod tick_rate;
 pub mod waypoints;
 

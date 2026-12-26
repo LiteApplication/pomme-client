@@ -22,6 +22,7 @@ use crate::benchmark::{
     BenchMode, Benchmark, BenchmarkResult, ChunkLoadBench, ChunkLoadResult, ChunkLoadStep,
     UploadHandle, UploadStatus, upload_result,
 };
+use crate::chat_component::Component;
 use crate::entity::components::{LookDirection, Position};
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::entity_light;
@@ -48,7 +49,7 @@ use crate::renderer::chunk::mesher::{BiomeClimate, ChunkMeshData, MeshDispatcher
 use crate::renderer::chunk::occlusion_graph::{self, section_mask};
 use crate::renderer::distant::gpu::View as DistantView;
 use crate::renderer::entity_model::{lerp, triangle_wave};
-use crate::renderer::gizmo::GizmoLine;
+use crate::renderer::gizmo::{GizmoLine, Gizmos};
 use crate::renderer::pipelines::block_entity;
 use crate::renderer::pipelines::block_entity::PotRender;
 use crate::renderer::pipelines::entity_renderer::{
@@ -68,6 +69,8 @@ use crate::ui::death::{self, DeathAction};
 use crate::ui::debug_entries::{self, DebugColumns, DebugEntryInput};
 use crate::ui::pause::{self, PauseAction, PauseScreen};
 use crate::ui::structure_block_edit::{Close, ScreenInput, StructureBlockEditState};
+use crate::ui::test_instance_edit::TestInstanceEditState;
+use crate::ui::text::TextSpan;
 use crate::ui::{common, hud};
 use crate::world::block::BedDirection;
 use crate::world::block::block_registry::{BlockDefinitions, BlockRegistry};
@@ -314,6 +317,7 @@ pub struct GameState {
     pub pack_prompt: Option<crate::ui::pack_prompt::PackPrompt>,
     pub sign_editor: Option<crate::ui::sign_edit::SignEditState>,
     pub structure_block_editor: Option<StructureBlockEditState>,
+    pub test_instance_editor: Option<TestInstanceEditState>,
     pub server_links: Vec<crate::ui::server_dialog::ServerLink>,
     pub dialog_registry: Arc<crate::ui::server_dialog::DialogRegistry>,
     /// The connection is in the configuration phase (the join, or a
@@ -703,6 +707,7 @@ impl GameState {
             pack_prompt: None,
             sign_editor: None,
             structure_block_editor: None,
+            test_instance_editor: None,
             server_links: Vec::new(),
             dialog_registry: Arc::default(),
             configuring: true,
@@ -1201,6 +1206,7 @@ impl GameState {
             || self.open_container.is_some()
             || self.sign_editor.is_some()
             || self.structure_block_editor.is_some()
+            || self.test_instance_editor.is_some()
     }
 
     /// The sign block at `pos`, if that's what is there.
@@ -1248,9 +1254,6 @@ impl GameState {
     /// `LocalPlayer.openStructureBlock`, with the entity the client's level
     /// holds there (its defaults until the server's data arrives).
     fn open_structure_block_editor(&mut self, pos: BlockPos, gs: f32, width: &dyn Fn(&str) -> f32) {
-        if block_state_data_at(self, pos).id() != "structure_block" {
-            return;
-        }
         let structure = self
             .chunk_store
             .block_entities
@@ -1310,6 +1313,41 @@ impl GameState {
         }
         self.write_structure_block_edit(&before);
         self.structure_block_editor = None;
+    }
+
+    /// `LocalPlayer.openTestInstanceBlock`.
+    fn open_test_instance_editor(&mut self, pos: BlockPos, gs: f32, width: &dyn Fn(&str) -> f32) {
+        let test = self
+            .chunk_store
+            .block_entities
+            .get(&pos)
+            .and_then(|be| be.test_instance.as_deref())
+            .cloned()
+            .unwrap_or_default();
+        let rotation = test.total_rotation(test.info(&self.registries));
+        self.test_instance_editor =
+            Some(TestInstanceEditState::new(pos, &test, rotation, gs, width));
+    }
+
+    /// `ClientPacketListener.handleTestInstanceBlockStatus`, for the open
+    /// screen only.
+    pub fn set_test_instance_status(
+        &mut self,
+        status: &Component,
+        size: Option<[i32; 3]>,
+        gs: f32,
+        width: &dyn Fn(&str) -> f32,
+    ) {
+        let Some(editor) = &mut self.test_instance_editor else {
+            return;
+        };
+        let error = self
+            .chunk_store
+            .block_entities
+            .get(&editor.pos)
+            .and_then(|be| be.test_instance.as_deref())
+            .and_then(|test| test.error_message.as_ref());
+        editor.set_status(status, size, error, gs, width);
     }
 
     /// `AbstractSignEditScreen.setMessage`: the sign shows the lines as
@@ -1556,7 +1594,10 @@ impl GameState {
     /// hotkeys. The anvil field is editable only while its input slot is
     /// filled, matching vanilla.
     pub fn wants_text_input(&self) -> bool {
-        if self.sign_editor.is_some() || self.structure_block_editor.is_some() {
+        if self.sign_editor.is_some()
+            || self.structure_block_editor.is_some()
+            || self.test_instance_editor.is_some()
+        {
             return true;
         }
         if self
@@ -3236,7 +3277,7 @@ fn camera_target(game: &GameState) -> Option<HitResult> {
         .then_some(game.interaction.target)?
 }
 
-fn block_state_data_at(
+pub(super) fn block_state_data_at(
     game: &GameState,
     pos: crate::position::BlockPos,
 ) -> &crate::world::block::BlockStateData {
@@ -5374,9 +5415,50 @@ pub fn update_game(
     }
 
     let menu_width = |s: &str| gfx.renderer.menu_text_width(s, common::FONT_SIZE * gs);
-    if let Some(pos) = game.interaction.take_structure_block_opened() {
-        game.open_structure_block_editor(pos, gs, &menu_width);
+    if let Some(pos) = game.interaction.take_block_screen_opened() {
+        match block_state_data_at(game, pos).id() {
+            "structure_block" => game.open_structure_block_editor(pos, gs, &menu_width),
+            "test_instance_block" => game.open_test_instance_editor(pos, gs, &menu_width),
+            _ => {}
+        }
         core.apply_cursor_grab(&gfx.window, Some(game));
+    }
+    if let Some(editor) = game.test_instance_editor.as_mut() {
+        let mut closed = editor.handle_text_input(&text_events, gs, &menu_width);
+        if closed.is_none() {
+            let input = ScreenInput {
+                clicked: core.input.left_just_pressed(),
+                shift: core.input.shift_held(),
+                alt: core.input.alt_held(),
+                scroll: core.input.consume_menu_scroll(),
+            };
+            let spans_width =
+                |spans: &[TextSpan]| gfx.renderer.menu_spans_width(spans, common::FONT_SIZE);
+            closed = editor.build(
+                &mut elements,
+                sw,
+                sh,
+                gs,
+                core.input.cursor_pos(),
+                input,
+                core.input.left_held(),
+                &menu_width,
+                &spans_width,
+            );
+        }
+        if std::mem::take(&mut editor.click_sound) {
+            core.audio.play_ui_click();
+        }
+        for update in editor.outbox.drain(..) {
+            connection
+                .packet_tx
+                .send(GamePacket::TestInstanceBlockAction(update));
+        }
+        if closed.is_some() {
+            game.test_instance_editor = None;
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
+        core.input.clear_just_pressed_actions();
     }
     game.refresh_structure_block_editor();
     if let Some(editor) = game.structure_block_editor.as_mut() {
@@ -5470,7 +5552,12 @@ pub fn update_game(
         (pos, stage, state)
     });
     let block_outline = block_outline(game, core.input.selected_slot());
-    let gizmo_lines = structure_block_gizmos(game, gfx.renderer.camera_render_position());
+    let camera_pos = gfx.renderer.camera_render_position();
+    let mut gizmos = Gizmos {
+        lines: structure_block_gizmos(game, camera_pos),
+        texts: Vec::new(),
+    };
+    super::test_instance::push_gizmos(game, camera_pos, &mut gizmos);
 
     use crate::entity::glowing::{appears_glowing, outline_color, scoreboard_name};
     use crate::renderer::pipelines::entity_renderer::Visibility;
@@ -6211,6 +6298,7 @@ pub fn update_game(
         core.request_head(owner);
     }
     if !benchmark_running {
+        super::test_instance::push_quads(game, eye, anchor, partial_tick, &mut custom_quads);
         for (pos, be) in game.chunk_store.block_entities.near(eye, 256.0) {
             let Some(view_distance) = super::end_portal::view_distance(be.kind) else {
                 continue;
@@ -6437,7 +6525,7 @@ pub fn update_game(
         renders_first_person_hand(game),
         destroy_info,
         block_outline,
-        &gizmo_lines,
+        &gizmos,
         game.show_chunk_borders,
         sky,
         ShadowScene {

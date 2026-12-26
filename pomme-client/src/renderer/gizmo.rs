@@ -1,9 +1,16 @@
-//! Vanilla `Gizmos`: debug shapes built of lines, drawn by
-//! `GizmoFeatureRenderer`.
+//! Vanilla `Gizmos`: debug shapes built of lines and billboarded text, drawn
+//! by `GizmoFeatureRenderer`.
 
 use glam::{DVec3, Vec3};
 
+use crate::renderer::camera::Camera;
+use crate::renderer::chunk::block_lighter::LightLevels;
 use crate::renderer::pipelines::lines::Line;
+use crate::renderer::pipelines::world_text::{
+    MAX_WORLD_TEXT_VERTS, WorldTextVertices, push_spans, spans_width,
+};
+use crate::ui::font::GlyphMap;
+use crate::ui::text::{TextSpan, font_spans};
 
 /// `GizmoStyle.DEFAULT_WIDTH`.
 pub const DEFAULT_STROKE_WIDTH: f32 = 2.5;
@@ -19,6 +26,54 @@ pub struct GizmoLine {
     /// ARGB.
     pub color: u32,
     pub width: f32,
+}
+
+/// A `TextGizmo` centred on `pos` and always on top, `scale` sixteenths of
+/// a block to the font pixel.
+#[derive(Clone, Debug)]
+pub struct GizmoText {
+    pub pos: DVec3,
+    pub text: String,
+    pub scale: f32,
+}
+
+/// The frame's gizmos.
+#[derive(Debug, Default)]
+pub struct Gizmos {
+    pub lines: Vec<GizmoLine>,
+    pub texts: Vec<GizmoText>,
+}
+
+/// `GizmoFeatureRenderer.buildTexts`.
+pub fn push_texts(
+    verts: &mut WorldTextVertices,
+    camera: &Camera,
+    anchor: DVec3,
+    glyph_map: &GlyphMap,
+    texts: &[GizmoText],
+) {
+    let (right, up) = camera.billboard_axes();
+    for text in texts {
+        if verts.len() + 128 > MAX_WORLD_TEXT_VERTS {
+            break;
+        }
+        let line = [TextSpan::new(text.text.clone(), [1.0; 4])];
+        let spans = font_spans(&line);
+        let width = spans_width(&spans, glyph_map);
+        let center = (text.pos - anchor).as_vec3();
+        let scale = text.scale / 16.0;
+        let at = |x: f32, y: f32| center + (right * x - up * y) * scale;
+        push_spans(
+            &mut verts.see_through,
+            glyph_map,
+            &spans,
+            -width / 2.0,
+            &at,
+            &|span| span.color,
+            LightLevels::FULL_BRIGHT.lane(),
+            false,
+        );
+    }
 }
 
 /// `ARGB.colorFromFloat`.

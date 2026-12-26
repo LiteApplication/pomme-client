@@ -297,7 +297,7 @@ enum RenderMode<'a> {
         destroy_info: Option<(BlockPos, u32, BlockState)>,
         /// The targeted block's outline shape and where it sits.
         block_outline: Option<(glam::DVec3, &'static [LocalBox])>,
-        gizmo_lines: &'a [gizmo::GizmoLine],
+        gizmos: &'a gizmo::Gizmos,
         show_chunk_borders: bool,
         sky: SkyState,
         shadows: ShadowScene<'a>,
@@ -1895,7 +1895,7 @@ impl Renderer {
         render_first_person_hand: bool,
         destroy_info: Option<(BlockPos, u32, BlockState)>,
         block_outline: Option<(glam::DVec3, &'static [LocalBox])>,
-        gizmo_lines: &[gizmo::GizmoLine],
+        gizmos: &gizmo::Gizmos,
         show_chunk_borders: bool,
         mut sky: SkyState,
         shadows: ShadowScene<'_>,
@@ -1958,7 +1958,7 @@ impl Renderer {
                 render_first_person_hand,
                 destroy_info,
                 block_outline,
-                gizmo_lines,
+                gizmos,
                 show_chunk_borders,
                 sky,
                 shadows,
@@ -2914,6 +2914,7 @@ impl Renderer {
             particles,
             nameplates,
             signs,
+            gizmos,
             ..
         } = &mode
         {
@@ -2940,6 +2941,7 @@ impl Renderer {
                     nameplates,
                 );
                 pipelines::sign_text::push_signs(&mut text, anchor, glyph_map, signs);
+                gizmo::push_texts(&mut text, &self.camera, anchor, glyph_map, &gizmos.texts);
                 pipelines::text_display::push_text_displays(
                     &mut text,
                     camera,
@@ -3002,7 +3004,7 @@ impl Renderer {
                 render_first_person_hand,
                 destroy_info,
                 block_outline,
-                gizmo_lines,
+                gizmos,
                 show_chunk_borders,
                 sky,
                 shadows,
@@ -3194,7 +3196,7 @@ impl Renderer {
                         (false, &mut self.translucent_gizmo_line_pipeline),
                     ];
                     for (opaque, pipeline) in groups {
-                        let lines = gizmo::group_lines(gizmo_lines, opaque, eye, forward, anchor);
+                        let lines = gizmo::group_lines(&gizmos.lines, opaque, eye, forward, anchor);
                         pipeline.draw(&self.ctx.device, &mut pass, frame, &lines, screen);
                     }
 
