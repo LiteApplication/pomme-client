@@ -3468,6 +3468,13 @@ impl AppCore {
                         .and_then(|entity| entity.spawner.as_mut())
                     {
                         spawner.trigger_event(action_id);
+                    } else if let Some(bell) = game
+                        .chunk_store
+                        .block_entities
+                        .get_mut(&pos)
+                        .and_then(|entity| entity.bell.as_mut())
+                    {
+                        bell.trigger_event(action_id, action_parameter);
                     } else if let Some(entity) = game
                         .chunk_store
                         .block_entities

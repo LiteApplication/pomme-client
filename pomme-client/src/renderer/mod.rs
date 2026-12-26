@@ -3113,10 +3113,11 @@ impl Renderer {
                     );
 
                     if let Some((block_pos, stage, state)) = destroy_info {
-                        let block_entity_vertices = block_entities
+                        let block_entity = block_entities
                             .camera()
                             .iter()
-                            .find(|info| info.pos == *block_pos)
+                            .find(|info| info.pos == *block_pos);
+                        let block_entity_vertices = block_entity
                             .map(|info| pipelines::block_entity::crumbling(info, anchor))
                             .unwrap_or_default();
                         self.block_overlay_pipeline.draw(
@@ -3128,6 +3129,7 @@ impl Renderer {
                             anchor,
                             *stage,
                             block_entity_vertices,
+                            block_entity.is_some_and(pipelines::block_entity::has_block_model),
                         );
                     }
 

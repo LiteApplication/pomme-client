@@ -1116,7 +1116,8 @@ impl InteractionState {
                 return result;
             }
             let main_hand = hand == InteractionHand::MainHand;
-            if main_hand && use_succeeds(id) {
+            let click_y = hit.hit_point.y - f64::from(hit.block_pos.y);
+            if main_hand && (use_succeeds(id) || bell_rings(data, hit.face, click_y)) {
                 return UseResult::Success { swing: true };
             }
             if main_hand
@@ -2146,6 +2147,24 @@ fn lectern_use(
         return Some(UseResult::Success { swing: true });
     }
     main_hand.then_some(UseResult::Success { swing: false })
+}
+
+/// Vanilla `BellBlock.isProperHit`: whether a hit rings the bell, which the
+/// use swings on; the ring itself is the server's.
+fn bell_rings(data: &BlockStateData, face: Direction, click_y: f64) -> bool {
+    if data.id() != "bell" || face.axis() == 1 || click_y > f64::from(0.8124_f32) {
+        return false;
+    }
+    let props = data.properties();
+    let Some(facing) = props.get("facing").and_then(Direction::from_str) else {
+        return false;
+    };
+    match props.get("attachment") {
+        Some("floor") => facing.axis() == face.axis(),
+        Some("single_wall" | "double_wall") => facing.axis() != face.axis(),
+        Some("ceiling") => true,
+        _ => false,
+    }
 }
 
 /// The blocks with a `getMenuProvider` whatever their state: every one but
@@ -3391,6 +3410,26 @@ mod tests {
             &mut Vec::new(),
         );
         (result, rx)
+    }
+
+    #[test]
+    fn a_bell_rings_only_from_its_swinging_sides() {
+        let swung = UseResult::Success { swing: true };
+        let on = |attachment, face| {
+            let props = [("attachment", attachment), ("facing", "north")];
+            use_on_face("bell", &props, None, face).0
+        };
+        assert_eq!(on("floor", Direction::South), swung);
+        assert_eq!(on("floor", Direction::East), UseResult::Pass);
+        assert_eq!(on("floor", Direction::Up), UseResult::Pass);
+        assert_eq!(on("single_wall", Direction::East), swung);
+        assert_eq!(on("double_wall", Direction::North), UseResult::Pass);
+        assert_eq!(on("ceiling", Direction::West), swung);
+
+        let table = BlockRegistry::native().block_state_table();
+        let bell = table.state_with("bell", &[("attachment", "ceiling")]);
+        let data = table.block_state_data(bell.expect("block state"));
+        assert!(!bell_rings(data, Direction::North, 0.82));
     }
 
     #[test]
