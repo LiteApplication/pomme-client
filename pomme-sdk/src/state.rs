@@ -7,7 +7,19 @@
 pub use pomme_sdk_macros::state;
 
 use crate::bindings::pomme::mods::state;
-pub use crate::bindings::pomme::mods::state::StateError;
+use crate::convert::Cross;
+
+mirror_error! {
+    state::StateError =>
+    pub enum StateError {
+        Absent = "absent",
+        NoAccess = "no-access",
+        NotDeclared = "not-declared",
+        LayoutMismatch = "layout-mismatch",
+        Conflict = "conflict",
+        BadData = "bad-data",
+    }
+}
 
 const CONFLICT_RETRIES: usize = 16;
 
@@ -86,7 +98,7 @@ pub trait Segment: Sized {
 }
 
 fn read_with_revision<S: Segment>() -> Result<(u64, S), StateError> {
-    let snapshot = state::read(S::OWNER, S::NAME, S::LAYOUT)?;
+    let snapshot = state::read(S::OWNER, S::NAME, S::LAYOUT).map_err(Cross::cross)?;
     let value = S::decode(&snapshot.data).ok_or(StateError::BadData)?;
     Ok((snapshot.revision, value))
 }
@@ -103,7 +115,8 @@ pub fn update<S: Segment, R>(mut change: impl FnMut(&mut S) -> R) -> Result<R, S
     for _ in 0..CONFLICT_RETRIES {
         let (revision, mut value) = read_with_revision::<S>()?;
         let result = change(&mut value);
-        match state::write(S::OWNER, S::NAME, S::LAYOUT, revision, &value.encode()) {
+        let written = state::write(S::OWNER, S::NAME, S::LAYOUT, revision, &value.encode());
+        match written.cross() {
             Ok(()) => return Ok(result),
             Err(StateError::Conflict) => {}
             Err(error) => return Err(error),

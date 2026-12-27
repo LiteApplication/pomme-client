@@ -5,8 +5,17 @@
 //! block file lists under `invalidate_on` changes, and draws the block with
 //! the answer. Needs the `block_cache` hook.
 
-pub use crate::bindings::exports::pomme::mods::block_handler::CacheValue;
 use crate::bindings::exports::pomme::mods::block_handler::{CacheQuery, Neighbour};
+
+mirror! {
+    crate::bindings::exports::pomme::mods::block_handler::CacheValue =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum CacheValue {
+        Flag(value: bool),
+        Number(value: u32),
+        Choice(value: String),
+    }
+}
 
 /// A side of a block, in the order the game lists a block's neighbours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +107,7 @@ pub struct BlockQuery {
 }
 
 impl BlockQuery {
-    #[doc(hidden)]
-    #[must_use]
-    pub fn new(query: CacheQuery) -> Self {
+    pub(crate) fn new(query: CacheQuery) -> Self {
         Self { query }
     }
 

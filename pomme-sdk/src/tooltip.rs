@@ -5,10 +5,41 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::tooltip::{Block, Line, Span};
-pub use crate::bindings::pomme::mods::item::{Food, FoodEffect, ItemStack};
-use crate::bindings::pomme::mods::tooltip_control as host;
+use crate::bindings::pomme::mods::{item, tooltip_control as host};
 use crate::canvas::Canvas;
 use crate::events;
+
+mirror! {
+    item::FoodEffect =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct FoodEffect {
+        pub id: String,
+        pub amplifier: i32,
+        pub duration: i32,
+        pub harmful: bool,
+    }
+}
+
+mirror! {
+    item::Food =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Food {
+        pub nutrition: i32,
+        pub saturation: f32,
+        pub can_always_eat: bool,
+        pub effects: Vec<FoodEffect>,
+    }
+}
+
+mirror! {
+    item::ItemStack =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ItemStack {
+        pub id: String,
+        pub count: i32,
+        pub food: Option<Food>,
+    }
+}
 
 const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
 
@@ -59,14 +90,12 @@ impl Component {
     }
 }
 
-impl From<Component> for Span {
-    fn from(component: Component) -> Self {
-        Self {
-            text: component.text,
-            color: component.color,
-            bold: component.bold,
-            italic: component.italic,
-        }
+fn span(component: Component) -> Span {
+    Span {
+        text: component.text,
+        color: component.color,
+        bold: component.bold,
+        italic: component.italic,
     }
 }
 
@@ -76,12 +105,12 @@ pub struct TooltipLines(Vec<Line>);
 
 impl TooltipLines {
     pub fn add(&mut self, component: Component) {
-        self.0.push(Line::Text(vec![component.into()]));
+        self.0.push(Line::Text(vec![span(component)]));
     }
 
     pub fn add_all(&mut self, components: impl IntoIterator<Item = Component>) {
         self.0
-            .push(Line::Text(components.into_iter().map(Span::from).collect()));
+            .push(Line::Text(components.into_iter().map(span).collect()));
     }
 
     /// A `width` by `height` area of gui units, filled by `draw` the way a
@@ -137,9 +166,7 @@ impl ItemTooltipCallback {
     }
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn lines(stack: &ItemStack, advanced: bool) -> Vec<Line> {
+pub(crate) fn lines(stack: &ItemStack, advanced: bool) -> Vec<Line> {
     let mut lines = TooltipLines::default();
     LISTENERS.with_borrow(|listeners| {
         for listener in listeners {

@@ -4,7 +4,15 @@
 //! them. Until a block is bound it is unavailable.
 
 use crate::bindings::pomme::mods::registry;
-pub use crate::bindings::pomme::mods::registry::BindError;
+use crate::convert::Cross;
+
+mirror_error! {
+    registry::BindError =>
+    pub enum BindError {
+        NotABridge = "not-a-bridge",
+        Full = "full",
+    }
+}
 
 /// One property of a server's block: its name and its values in the order
 /// the server numbers its states.
@@ -29,7 +37,7 @@ pub fn bind_block(
             )
         })
         .collect();
-    registry::bind_block(block, first_state, &properties)
+    registry::bind_block(block, first_state, &properties).cross()
 }
 
 /// Binds the menu type of a content mod, `menu` (`<mod id>:<name>` of one of
@@ -37,7 +45,7 @@ pub fn bind_block(
 /// its open-screen packet carries it. A menu no installed mod has a layout for
 /// is ignored. Bindings last until the connection ends.
 pub fn bind_menu(menu: &str, id: u32) -> Result<(), BindError> {
-    registry::bind_menu(menu, id)
+    registry::bind_menu(menu, id).cross()
 }
 
 /// Declares how many block states the server numbers (its highest state id
@@ -46,7 +54,7 @@ pub fn bind_menu(menu: &str, id: u32) -> Result<(), BindError> {
 /// registry sync, before or after the bindings. Without it the client assumes
 /// the server has the states of the vanilla blocks and those it bound.
 pub fn declare_state_count(count: u32) -> Result<(), BindError> {
-    registry::declare_state_count(count)
+    registry::declare_state_count(count).cross()
 }
 
 /// The state count this mod declared on this connection.
@@ -70,7 +78,7 @@ pub fn bound_blocks() -> Vec<(String, u32)> {
 /// so), and ignores an item no installed mod declares. A mod item is
 /// unavailable until it is bound; bindings last until the connection ends.
 pub fn bind_item(item: &str, id: u32) -> Result<(), BindError> {
-    registry::bind_item(item, id)
+    registry::bind_item(item, id).cross()
 }
 
 /// The items this mod bound that the client took up on this connection, as

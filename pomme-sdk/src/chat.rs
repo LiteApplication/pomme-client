@@ -9,11 +9,48 @@
 use std::cell::RefCell;
 
 use crate::ActionResult;
-pub use crate::bindings::exports::pomme::mods::chat::{
-    ChatKind, CommandCall, Received, ReceivedCall, SendKind, Sent, SentCall, Verdict,
-};
+use crate::bindings::exports::pomme::mods::chat as wire;
 use crate::bindings::pomme::mods::chat_control;
 use crate::events::{ClientReceiveMessageEvents, HOOK_CHAT, allow_listener, cancellable, fail};
+
+mirror! {
+    wire::ChatKind =>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum ChatKind {
+        Game,
+        Chat,
+    }
+}
+
+mirror! {
+    wire::SendKind =>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum SendKind {
+        Message,
+        Command,
+    }
+}
+
+mirror! {
+    wire::Received =>
+    /// A line that arrived.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Received {
+        pub text: String,
+        pub sender: Option<String>,
+        pub kind: ChatKind,
+    }
+}
+
+mirror! {
+    wire::Sent =>
+    /// A line the player is sending; a command is without its slash.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Sent {
+        pub text: String,
+        pub kind: SendKind,
+    }
+}
 
 pub struct ClientSendMessageEvents;
 pub struct ClientCommandRegistrationCallback;
@@ -126,10 +163,8 @@ impl CommandRegistration {
     }
 }
 
-/// Runs the registration listeners, which `#[mod_main]` does once the
-/// mod's own `register` has run.
-#[doc(hidden)]
-pub fn register_commands() {
+/// Runs the registration listeners, once the mod's own `register` has run.
+pub(crate) fn register_commands() {
     let mut registry = CommandRegistry::default();
     LISTENERS.with_borrow(|listeners| {
         listeners
@@ -150,12 +185,8 @@ pub fn feedback(text: &str) {
     chat_control::feedback(text);
 }
 
-#[doc(hidden)]
-pub fn run_command(call: CommandCall) -> Result<(), String> {
-    let context = CommandContext {
-        name: call.name,
-        args: call.args,
-    };
+pub(crate) fn run_command(name: String, args: String) -> Result<(), String> {
+    let context = CommandContext { name, args };
     COMMANDS.with_borrow(|commands| {
         commands
             .iter()
@@ -167,24 +198,18 @@ pub fn run_command(call: CommandCall) -> Result<(), String> {
     })
 }
 
+/// The answer for a line and, when a mod changed it, its new text.
+type Verdict = (ActionResult, Option<String>);
+
 fn pass(text: Option<String>) -> Verdict {
-    Verdict {
-        result: ActionResult::Pass,
-        text,
-    }
+    (ActionResult::Pass, text)
 }
 
 fn changed(original: &str, text: String) -> Option<String> {
     (text != original).then_some(text)
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch_send(call: SentCall) -> Verdict {
-    let SentCall {
-        message: mut sent,
-        cancelled_by,
-    } = call;
+pub(crate) fn dispatch_send(mut sent: Sent, cancelled_by: Option<String>) -> Verdict {
     let command = sent.kind == SendKind::Command;
     if let Some(by) = cancelled_by {
         if command {
@@ -200,10 +225,7 @@ pub fn dispatch_send(call: SentCall) -> Verdict {
         ClientSendMessageEvents::allow_chat().invoke(&sent)
     };
     if !allowed {
-        return Verdict {
-            result: ActionResult::Fail,
-            text: None,
-        };
+        return (ActionResult::Fail, None);
     }
     let original = sent.text.clone();
     if command {
@@ -214,13 +236,7 @@ pub fn dispatch_send(call: SentCall) -> Verdict {
     pass(changed(&original, sent.text))
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch_received(call: ReceivedCall) -> Verdict {
-    let ReceivedCall {
-        message: mut received,
-        cancelled_by,
-    } = call;
+pub(crate) fn dispatch_received(mut received: Received, cancelled_by: Option<String>) -> Verdict {
     let game = received.kind == ChatKind::Game;
     if let Some(by) = cancelled_by {
         if game {
@@ -236,10 +252,7 @@ pub fn dispatch_received(call: ReceivedCall) -> Verdict {
         ClientReceiveMessageEvents::allow_chat().invoke(&received)
     };
     if !allowed {
-        return Verdict {
-            result: ActionResult::Fail,
-            text: None,
-        };
+        return (ActionResult::Fail, None);
     }
     let original = received.text.clone();
     if game {
@@ -255,36 +268,32 @@ mod tests {
     use super::*;
     use crate::events::begin;
 
-    fn sent(text: &str, kind: SendKind) -> SentCall {
-        SentCall {
-            message: Sent {
-                text: text.to_owned(),
-                kind,
-            },
-            cancelled_by: None,
+    fn send(text: &str, kind: SendKind) -> Verdict {
+        let text = text.to_owned();
+        dispatch_send(Sent { text, kind }, None)
+    }
+
+    fn received(text: &str, kind: ChatKind) -> Received {
+        Received {
+            text: text.to_owned(),
+            sender: None,
+            kind,
         }
     }
 
-    fn received(text: &str, kind: ChatKind) -> ReceivedCall {
-        ReceivedCall {
-            message: Received {
-                text: text.to_owned(),
-                sender: None,
-                kind,
-            },
-            cancelled_by: None,
-        }
+    fn receive(text: &str, kind: ChatKind) -> Verdict {
+        dispatch_received(received(text, kind), None)
     }
 
     #[test]
     fn an_allow_listener_that_says_no_cancels_without_a_text() {
         begin("demo", &["chat"], &[]);
         ClientSendMessageEvents::allow_chat().register(|message| !message.text.contains("bad"));
-        let verdict = dispatch_send(sent("a bad word", SendKind::Message));
-        assert_eq!(verdict.result, ActionResult::Fail);
-        assert_eq!(verdict.text, None);
-        let verdict = dispatch_send(sent("fine", SendKind::Message));
-        assert_eq!((verdict.result, verdict.text), (ActionResult::Pass, None));
+        assert_eq!(
+            send("a bad word", SendKind::Message),
+            (ActionResult::Fail, None)
+        );
+        assert_eq!(send("fine", SendKind::Message), (ActionResult::Pass, None));
     }
 
     #[test]
@@ -292,13 +301,11 @@ mod tests {
         begin("demo", &["chat"], &[]);
         ClientSendMessageEvents::allow_chat().register(|_| false);
         ClientSendMessageEvents::modify_command().register(|message| message.text.push_str(" now"));
+        assert_eq!(send("home", SendKind::Message).0, ActionResult::Fail);
         assert_eq!(
-            dispatch_send(sent("home", SendKind::Message)).result,
-            ActionResult::Fail
+            send("home", SendKind::Command),
+            (ActionResult::Pass, Some("home now".to_owned()))
         );
-        let verdict = dispatch_send(sent("home", SendKind::Command));
-        assert_eq!(verdict.result, ActionResult::Pass);
-        assert_eq!(verdict.text.as_deref(), Some("home now"));
     }
 
     #[test]
@@ -307,9 +314,8 @@ mod tests {
         let event = ClientReceiveMessageEvents::modify_game();
         event.register(|message| message.text.make_ascii_uppercase());
         event.register(|message| message.text.push('!'));
-        let verdict = dispatch_received(received("hi", ChatKind::Game));
-        assert_eq!(verdict.text.as_deref(), Some("HI!"));
-        assert_eq!(dispatch_received(received("hi", ChatKind::Chat)).text, None);
+        assert_eq!(receive("hi", ChatKind::Game).1.as_deref(), Some("HI!"));
+        assert_eq!(receive("hi", ChatKind::Chat).1, None);
     }
 
     #[test]
@@ -325,10 +331,9 @@ mod tests {
         event.register_cancelled(move |message, by| {
             told.borrow_mut().push(format!("{by}: {}", message.text));
         });
-        let mut call = received("hi", ChatKind::Game);
-        call.cancelled_by = Some("guard".to_owned());
-        let verdict = dispatch_received(call);
-        assert_eq!(verdict.result, ActionResult::Pass);
+        let line = received("hi", ChatKind::Game);
+        let verdict = dispatch_received(line, Some("guard".to_owned()));
+        assert_eq!(verdict.0, ActionResult::Pass);
         assert_eq!(*seen.borrow(), ["guard: hi"]);
     }
 }
