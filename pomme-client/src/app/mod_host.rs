@@ -3,8 +3,10 @@ use std::borrow::Cow;
 use pomme_block::BlockState;
 use pomme_mods::{
     BlockChange, ChatMessage, EntitySpawn, Hook, KeyState, KeybindDecl, Manifest, ModEvent,
-    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth,
+    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth, REGISTER_CHANNEL, UNREGISTER_CHANNEL,
+    decode_channels,
 };
+use pomme_protocol::serverbound::GamePacket;
 
 use crate::app::core::AppCore;
 use crate::app::input::{
@@ -13,6 +15,7 @@ use crate::app::input::{
 use crate::audio::AudioEngine;
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
+use crate::net::sender::PacketSender;
 use crate::position::BlockPos;
 use crate::ui::menu::{HookOrder, ModRequest, ModRow, ModStatus, ModsView};
 
@@ -177,10 +180,11 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         id: entry.manifest.id.clone(),
         name: mod_name(entry.manifest),
         version: Some(entry.manifest.version.to_string()),
-        status: match (entry.turned_off, entry.blocked_by) {
-            (true, _) => ModStatus::TurnedOff,
-            (false, Some(dependency)) => ModStatus::Waiting(dependency.to_owned()),
-            (false, None) => ModStatus::TurnedOff,
+        status: match (entry.turned_off, entry.refused, entry.blocked_by) {
+            (true, _, _) => ModStatus::TurnedOff,
+            (false, Some(check), _) => ModStatus::Refused(check.to_owned()),
+            (false, None, Some(dependency)) => ModStatus::Waiting(dependency.to_owned()),
+            (false, None, None) => ModStatus::TurnedOff,
         },
         verification: Some(entry.verification.clone()),
         settings: Vec::new(),
@@ -338,6 +342,42 @@ pub fn restart_mod(core: &mut AppCore, mod_id: &str, restart: bool) {
     if restart {
         unload_mod(&mut core.input, &mut core.mods, mod_id);
         load_enabled(&mut core.input, &mut core.mods);
+    }
+}
+
+/// Hands a custom payload to the mods, or applies a channel list the server
+/// sent, then writes what the mods answered.
+pub fn apply_payload(mods: &mut ModHost, sender: &PacketSender, id: &str, data: &[u8]) {
+    match id {
+        REGISTER_CHANNEL => mods.server_registered(decode_channels(data)),
+        UNREGISTER_CHANNEL => mods.server_unregistered(&decode_channels(data)),
+        _ => mods.receive_payload(id, data),
+    }
+    send_payloads(mods, sender);
+}
+
+/// Writes the payloads the mods sent since the last call.
+pub fn send_payloads(mods: &mut ModHost, sender: &PacketSender) {
+    for payload in mods.take_payloads() {
+        sender.send(GamePacket::CustomPayload {
+            id: payload.channel,
+            data: payload.data,
+        });
+    }
+}
+
+/// Turns away the mods that need a companion server this connection lacks, and
+/// removes their keybinds.
+pub fn refuse_for_server(input: &mut InputState, mods: &mut ModHost, integrated: bool) {
+    for id in mods.refuse_for_server(integrated) {
+        input.unregister_dynamic_namespace(&id);
+    }
+}
+
+/// Ends the connection's hold on the mods: the refused ones start again.
+pub fn end_connection(input: &mut InputState, mods: &mut ModHost) {
+    if mods.end_connection() {
+        load_enabled(input, mods);
     }
 }
 
@@ -720,10 +760,42 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mod.wasm"), EMPTY_COMPONENT).unwrap();
         let manifest = format!(
-            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm",{requires}
+            r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","wasm":"mod.wasm","depends":{{{requires}"pomme-api":"1.*"}},
                 "keybinds":[{{"id":"go","default":"{key}","category":"c"}}]}}"#
         );
         std::fs::write(dir.join("pomme.mod.json"), manifest).unwrap();
+    }
+
+    #[test]
+    fn a_mod_that_needs_a_companion_server_is_refused_in_singleplayer_and_returns_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        mod_with_key(&mods_dir, "copperworks", "F6", "");
+        std::fs::write(
+            mods_dir.join("copperworks/pomme.mod.json"),
+            r#"{"schemaVersion":1,"id":"copperworks","version":"1.0.0","wasm":"mod.wasm",
+                "depends":{"pomme-api":"1.*"},
+                "server":{"requires":true,"namespace":"copperworks"},
+                "keybinds":[{"id":"go","default":"F6","category":"c"}]}"#,
+        )
+        .unwrap();
+        let storage = ModStorage::new(dir.path().join("data"), dir.path().join("config"));
+        let mut mods = ModHost::new(pomme_mods::discover(&mods_dir).mods, &storage);
+        let mut input = InputState::released();
+        register_keybinds(&mut input.key_bindings, &mods);
+        let id = ModActionId::new("copperworks", "go").unwrap();
+        let held = |input: &mut InputState| {
+            input.tap_dynamic_action(&id);
+            input.dynamic_action_held(&id)
+        };
+        assert!(held(&mut input));
+        refuse_for_server(&mut input, &mut mods, true);
+        assert!(!held(&mut input));
+        let status = |mods: &ModHost| mod_list_view(mods).rows[0].status.clone();
+        assert!(matches!(status(&mods), ModStatus::Refused(_)));
+        end_connection(&mut input, &mut mods);
+        assert!(held(&mut input));
+        assert!(matches!(status(&mods), ModStatus::Running));
     }
 
     #[test]
@@ -731,7 +803,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mods_dir = dir.path().join("mods");
         mod_with_key(&mods_dir, "base_mod", "F6", "");
-        mod_with_key(&mods_dir, "addon", "F7", r#""depends":{"base_mod":"*"},"#);
+        mod_with_key(&mods_dir, "addon", "F7", r#""base_mod":"*","#);
         mod_with_key(&mods_dir, "alone", "F8", "");
         let storage = ModStorage::new(dir.path().join("data"), dir.path().join("config"));
         let mut mods = ModHost::new(pomme_mods::discover(&mods_dir).mods, &storage);

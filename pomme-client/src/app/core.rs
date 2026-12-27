@@ -11,6 +11,7 @@ use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey,
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
+use pomme_protocol::{Direction, PacketTable, Phase};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind, ItemKind};
 use winit::keyboard::KeyCode;
 use winit::monitor::MonitorHandle;
@@ -172,6 +173,20 @@ enum InlineObjectContent {
 }
 
 /// Vanilla `PlayerSkinRenderCache.CACHE_DURATION`.
+/// What a server with no configuration phase gets to announce its payload
+/// channels after the join.
+const COMPANION_WAIT_TICKS: u32 = 100;
+
+/// Whether the connection's wire version has a configuration phase, which is
+/// where a server announces its channels before the join.
+fn session_has_configuration() -> bool {
+    PacketTable::for_protocol(crate::version::session_protocol()).is_none_or(|table| {
+        table
+            .name_of(Phase::Configuration, Direction::Clientbound, 0)
+            .is_some()
+    })
+}
+
 const GLYPH_CACHE_DURATION: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// How long a frame spends on chunk packets before the rest wait for the
 /// next.
@@ -1135,6 +1150,9 @@ pub struct AppCore {
     pub(crate) mods: ModHost,
     pub(crate) mod_sprites: ModSprites,
     pub(crate) mod_world: Option<WorldKey>,
+    /// Ticks until a server with no configuration phase has had time to
+    /// announce its channels.
+    companion_check: Option<u32>,
     pending_pack_download: Option<PendingPackDownload>,
     server_pack_queue: VecDeque<ServerPackRequest>,
     /// Vanilla `ClientCommonPacketListenerImpl.serverData`; `None` in a world.
@@ -1327,6 +1345,7 @@ impl AppCore {
             mods,
             mod_sprites: ModSprites::default(),
             mod_world: None,
+            companion_check: None,
             pending_pack_download: None,
             server_pack_queue: VecDeque::new(),
             joined_server: None,
@@ -2651,6 +2670,7 @@ impl AppCore {
                     }));
                 }
                 NetworkEvent::LoggedIn => {
+                    self.mods.connection_started();
                     if let Some(state) = connect_phase.as_deref_mut() {
                         state.login_finished();
                     }
@@ -4290,8 +4310,12 @@ impl AppCore {
                 }
                 // A server may pop an id it already popped, or never pushed.
                 NetworkEvent::ResourcePackPop { id } => self.pop_server_packs(id, game, renderer),
+                NetworkEvent::ModPayload { id, data } => {
+                    mod_host::apply_payload(&mut self.mods, &connection.packet_tx, &id, &data);
+                }
                 NetworkEvent::Reconfiguring => {
                     tracing::info!("Server re-entered configuration");
+                    self.mods.forget_server_channels();
                     game.set_block_tags(None);
                     self.audio.stop_all_sounds();
                     game.clear_entities();
@@ -4485,6 +4509,32 @@ impl AppCore {
     /// including the ones spent on the loading screen.
     pub fn send_client_tick_end(connection: &ConnectionHandle) {
         connection.packet_tx.send(GamePacket::ClientTickEnd);
+    }
+
+    /// Checks the mods that need a companion server once the connection has
+    /// joined. A server before the configuration phase announces its channels
+    /// in play, so it gets `COMPANION_WAIT_TICKS` to do so.
+    pub fn check_companions(&mut self, integrated: bool) {
+        if integrated || session_has_configuration() {
+            mod_host::refuse_for_server(&mut self.input, &mut self.mods, integrated);
+        } else {
+            self.companion_check = Some(COMPANION_WAIT_TICKS);
+        }
+    }
+
+    pub fn forget_companion_check(&mut self) {
+        self.companion_check = None;
+    }
+
+    pub fn tick_companion_check(&mut self) {
+        match self.companion_check {
+            Some(0) => {
+                self.companion_check = None;
+                mod_host::refuse_for_server(&mut self.input, &mut self.mods, false);
+            }
+            Some(ticks) => self.companion_check = Some(ticks - 1),
+            None => {}
+        }
     }
 
     pub fn tick_physics(
