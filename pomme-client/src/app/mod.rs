@@ -8,6 +8,7 @@ pub mod input;
 mod install;
 pub mod level_load;
 pub(crate) mod mod_block_cache;
+pub(crate) mod mod_block_models;
 pub(crate) mod mod_blocks;
 pub(crate) mod mod_chat;
 pub(crate) mod mod_devices;

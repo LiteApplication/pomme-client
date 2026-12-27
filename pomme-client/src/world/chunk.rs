@@ -7,7 +7,7 @@ use pomme_protocol::section::{BitStorage, PalettedContainer, Section, Strategy, 
 use thiserror::Error;
 
 use super::block_entity::BlockEntities;
-use crate::position::ChunkPos;
+use crate::position::{BlockPos, ChunkPos};
 use crate::world::block::BlockStateTable;
 use crate::world::light::DataLayer;
 
@@ -366,6 +366,23 @@ impl Chunk {
             z.rem_euclid(16) as u32,
             min_y,
         )
+    }
+
+    /// The state the light engines read at a position: the cache variant the
+    /// mod chose for it, whose light rules may differ from the block's.
+    pub(crate) fn light_state(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        min_y: i32,
+        blocks: BlockStateTable,
+    ) -> BlockState {
+        let state = self.block_state(x, y, z, min_y);
+        match self.cache_combination(x, y, z) {
+            Some(combination) => blocks.cache_variant(state, combination),
+            None => state,
+        }
     }
 
     /// Vanilla `LevelChunk.setBlockState`'s storage half: the section write,
@@ -742,6 +759,43 @@ impl ChunkStore {
         );
         let is_empty = chunk.sections[section].block_count == 0;
         (old, (was_empty != is_empty).then_some(is_empty))
+    }
+
+    /// The cache combination stored for the block at a position.
+    pub(crate) fn block_cache_combination(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        self.get_chunk(&ChunkPos::new(x.div_euclid(16), z.div_euclid(16)))?
+            .read()
+            .cache_combination(x, y, z)
+    }
+
+    /// The blocks with a stored cache combination in the columns within
+    /// `blocks` of `center` on X and Z: a superset of those within `blocks`.
+    pub(crate) fn cached_blocks_near(
+        &self,
+        center: glam::DVec3,
+        blocks: f64,
+    ) -> Vec<(BlockPos, u32)> {
+        let columns =
+            |at: f64| ((at - blocks).floor() as i32 >> 4)..=((at + blocks).floor() as i32 >> 4);
+        columns(center.x)
+            .flat_map(|x| columns(center.z).map(move |z| ChunkPos::new(x, z)))
+            .filter_map(|column| Some((column, self.get_chunk(&column)?)))
+            .flat_map(|(column, chunk)| {
+                chunk
+                    .read()
+                    .cache_entries()
+                    .iter()
+                    .map(|entry| {
+                        let pos = BlockPos::new(
+                            column.x * 16 + i32::from(entry.x),
+                            entry.y,
+                            column.z * 16 + i32::from(entry.z),
+                        );
+                        (pos, entry.combination)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Stores or removes the cache combination of the block at a position;

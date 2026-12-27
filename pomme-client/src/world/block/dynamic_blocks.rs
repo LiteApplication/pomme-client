@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use pomme_block::BlockState;
-use pomme_mods::BlockCache;
+use pomme_mods::{BlockCache, BlockEntityModel};
 
 use super::render_assets::StateRender;
 use super::{
@@ -20,13 +20,15 @@ const CLEAR_DAMPENING: u8 = 0;
 const FULL_SHAPE_DAMPENING: u8 = 1;
 const VARIANT_SPACE_END: u32 = 1 << 16;
 
-/// A collision and outline for the states of a block whose properties match
-/// `when`; a shape left out is the block's own.
+/// A collision, outline and light for the states of a block whose properties
+/// match `when`; a value left out is the block's own.
 #[derive(Clone, Copy, Debug)]
 pub struct StateShape {
     pub when: &'static [(&'static str, &'static str)],
     pub collision: Option<&'static [LocalBox]>,
     pub outline: Option<&'static [LocalBox]>,
+    pub light: Option<u8>,
+    pub light_dampening: Option<u8>,
 }
 
 /// The sound events and levels a block makes of its own, over the ones of the
@@ -63,6 +65,8 @@ pub struct DynamicBlockData {
     pub state_shapes: &'static [StateShape],
     /// The values the mesher reads for each position of the block.
     pub cache: Option<&'static BlockCache>,
+    /// The animated model that draws the block, driven by the cache.
+    pub entity_model: Option<&'static BlockEntityModel>,
 }
 
 impl Default for DynamicBlockData {
@@ -80,6 +84,7 @@ impl Default for DynamicBlockData {
             tags: &[],
             state_shapes: &[],
             cache: None,
+            entity_model: None,
         }
     }
 }
@@ -111,6 +116,8 @@ impl DynamicBlockData {
             Some(rule) => Self {
                 collision: rule.collision.or(self.collision),
                 outline: rule.outline.or(self.outline),
+                light_emission: rule.light.unwrap_or(self.light_emission),
+                light_dampening: rule.light_dampening.or(self.light_dampening),
                 ..self
             },
             None => self,
@@ -363,6 +370,8 @@ impl DynamicBlocks {
                     sound_events: data.sound_events,
                     render: OnceLock::new(),
                     cache: data.cache,
+                    name: entry.name,
+                    entity_model: data.entity_model,
                     variants: Box::default(),
                     variant_first: 0,
                     variant_render: OnceLock::new(),
@@ -464,9 +473,8 @@ fn build_states(entry: &Entry, data: DynamicBlockData) -> Box<[BlockStateData]> 
     (0..entry.state_count())
         .map(|offset| {
             let mut pairs = state_pairs(entry, offset);
-            let data = data.for_state(&pairs);
             pairs.extend(&defaults);
-            state_data(entry, data, pairs)
+            state_data(entry, data.for_state(&pairs), pairs)
         })
         .collect()
 }
@@ -482,11 +490,10 @@ fn build_variants(
     (0..entry.state_count())
         .flat_map(|offset| {
             let base = state_pairs(entry, offset);
-            let data = data.for_state(&base);
             combinations.iter().map(move |extra| {
                 let mut pairs = base.clone();
                 pairs.extend(extra);
-                state_data(entry, data, pairs)
+                state_data(entry, data.for_state(&pairs), pairs)
             })
         })
         .collect()
@@ -552,6 +559,8 @@ struct DynamicBlockStates {
     sound_events: Option<&'static SoundOverrides>,
     render: OnceLock<Box<[StateRender]>>,
     cache: Option<&'static BlockCache>,
+    name: &'static str,
+    entity_model: Option<&'static BlockEntityModel>,
     /// One state per (state, cache combination), numbered from `variant_first`
     /// in the top of the id space, past every state a server can send.
     variants: Box<[BlockStateData]>,
@@ -567,6 +576,15 @@ impl DynamicBlockStates {
     fn variant_end(&self) -> u32 {
         self.variant_first + self.variants.len() as u32
     }
+}
+
+/// A block drawn by an animated model, with the cache that animates it.
+#[derive(Clone, Copy)]
+pub(crate) struct EntityModelBlock {
+    /// The block's registry name, `mod:block`.
+    pub name: &'static str,
+    pub model: &'static BlockEntityModel,
+    pub cache: &'static BlockCache,
 }
 
 /// Immutable, published states of the bound dynamic blocks, in state-id order.
@@ -614,6 +632,16 @@ impl DynamicStates {
     pub(crate) fn cache_of(&self, state: BlockState) -> Option<(&'static BlockCache, usize)> {
         let (block, _) = self.locate(state)?;
         Some((block.cache?, block.entry))
+    }
+
+    /// The animated model of the block `state` belongs to.
+    pub(crate) fn entity_model(&self, state: BlockState) -> Option<EntityModelBlock> {
+        let (block, _) = self.locate(state)?;
+        Some(EntityModelBlock {
+            name: block.name,
+            model: block.entity_model?,
+            cache: block.cache?,
+        })
     }
 
     /// The state that draws `state` with the cache combination
@@ -767,11 +795,22 @@ mod tests {
     }
 
     fn pipe_data() -> DynamicBlockData {
-        const RULES: &[StateShape] = &[StateShape {
-            when: &[("facing", "south")],
-            collision: Some(NARROW_SHAPE),
-            outline: None,
-        }];
+        const RULES: &[StateShape] = &[
+            StateShape {
+                when: &[("facing", "south")],
+                collision: Some(NARROW_SHAPE),
+                outline: None,
+                light: None,
+                light_dampening: None,
+            },
+            StateShape {
+                when: &[("glow", "1")],
+                collision: None,
+                outline: None,
+                light: Some(9),
+                light_dampening: Some(0),
+            },
+        ];
         DynamicBlockData {
             collision: Some(FULL_SHAPE),
             state_shapes: RULES,
@@ -820,6 +859,22 @@ mod tests {
             Some(2)
         );
         assert!(states.cache_of(variant).is_none());
+    }
+
+    #[test]
+    fn a_cached_value_can_change_the_light_of_a_variant() {
+        let states = published_pipe(100, 100);
+        let base = state(101);
+        let light = |combination| {
+            let props = states
+                .data_or_variant(states.variant(base, combination))
+                .unwrap()
+                .light_props();
+            (props.emission, props.dampening)
+        };
+        assert_eq!(light(4).0, 0);
+        assert_eq!(light(5), (9, 0));
+        assert_eq!(states.data(base).unwrap().light_props().emission, 0);
     }
 
     #[test]

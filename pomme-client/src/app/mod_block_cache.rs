@@ -258,6 +258,18 @@ fn compute(
     store(game, remesh, pos, combination, default);
 }
 
+/// Whether the cache variants of `state` for two combinations give off or let
+/// through different light.
+fn light_differs(table: BlockStateTable, state: BlockState, before: u32, after: u32) -> bool {
+    let light = |combination| {
+        let props = table
+            .block_state_data(table.cache_variant(state, combination))
+            .light_props();
+        (props.emission, props.dampening)
+    };
+    light(before) != light(after)
+}
+
 /// Keeps the combination at `pos` unless it is the default, which a position
 /// without an entry already has, and marks the sections it draws in for a
 /// remesh when that changed what is stored.
@@ -269,10 +281,19 @@ pub(crate) fn store(
     default: u32,
 ) {
     let stored = (combination != default).then_some(combination);
+    let table = game.block_registry.block_state_table();
+    let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+    let before = game
+        .chunk_store
+        .block_cache_combination(pos.x, pos.y, pos.z)
+        .unwrap_or(default);
     if game
         .chunk_store
         .set_block_cache(pos.x, pos.y, pos.z, stored)
     {
+        if light_differs(table, state, before, combination) {
+            game.light_engine.block_dirty(pos.x, pos.y, pos.z);
+        }
         dirty_sections_for_block(
             remesh,
             pos.x,

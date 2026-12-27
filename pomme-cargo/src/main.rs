@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::error::CliError;
-use crate::package::{keygen, pack};
+use crate::package::{keygen, loot_zip, pack};
 use crate::project::ModProject;
 use crate::run::{RunOptions, run};
 use crate::template::{default_sdk, scaffold};
@@ -92,6 +92,9 @@ fn execute(command: Command) -> Result<ExitCode, CliError> {
             let project = ModProject::load(&dir)?;
             let (zip, key_id) = pack(&project, key.as_deref(), out, debug)?;
             println!("Wrote {}", zip.display());
+            if let Some(loot) = loot_zip(&project, &zip)? {
+                println!("Wrote {}, the loot tables for a server", loot.display());
+            }
             match key_id {
                 Some(id) => println!("Signed with key {id}"),
                 None => println!("Unsigned; pass --key to sign"),

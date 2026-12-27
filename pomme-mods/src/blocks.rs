@@ -10,6 +10,10 @@ pub const BLOCKS_DIR: &str = "blocks";
 pub const MAX_BLOCK_FILE_BYTES: u64 = 256 << 10;
 pub const MAX_BLOCKS: usize = 1024;
 const MAX_STATES: u64 = 1 << 16;
+const MAX_ANIMATIONS: usize = 32;
+const MAX_DROPS: usize = 8;
+const MAX_DROP_COUNT: u32 = 64;
+const MAX_ANIMATION_STEP: f32 = 1000.0;
 const MAX_LIGHT: u8 = 15;
 const SHAPE_RANGE: std::ops::RangeInclusive<f64> = -16.0..=32.0;
 const PIXELS_PER_BLOCK: f64 = 16.0;
@@ -267,19 +271,98 @@ impl BlockCache {
         texts
     }
 
+    /// Each field's value as a number: a flag is 0 or 1, an enum its position
+    /// in the declared values.
+    #[must_use]
+    pub fn indices(&self, combination: u32) -> Vec<u32> {
+        let mut rest = combination;
+        let mut indices: Vec<u32> = self
+            .fields
+            .iter()
+            .rev()
+            .map(|field| {
+                let cardinality = field.ty.cardinality();
+                let index = rest % cardinality;
+                rest /= cardinality;
+                index
+            })
+            .collect();
+        indices.reverse();
+        indices
+    }
+
     #[must_use]
     pub fn invalidates_on(&self, cause: Invalidation) -> bool {
         self.invalidate_on.contains(&cause)
     }
 }
 
-/// A collision and outline for the states whose properties match `when`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAxis {
+    X,
+    Y,
+    Z,
+}
+
+/// How a cached value moves a part of a block's model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelMotion {
+    /// The part turns by `per_value` degrees for each step of the value.
+    Angle,
+    /// The part turns by `per_value` degrees per second for each step of the
+    /// value.
+    Spin,
+    /// The part moves by `per_value` pixels along the axis for each step of
+    /// the value.
+    Offset,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelAnimation {
+    pub part: String,
+    pub motion: ModelMotion,
+    pub axis: ModelAxis,
+    /// The cached value that drives the part, and its place among the cache's
+    /// fields.
+    pub field: String,
+    pub field_index: usize,
+    pub per_value: f32,
+}
+
+/// A block drawn by an animated model from an entity model file instead of
+/// a block model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockEntityModel {
+    /// The model file's name under `assets/<mod id>/entity_models/`, without
+    /// `.json`.
+    pub model: String,
+    pub animations: Vec<ModelAnimation>,
+}
+
+/// An item a block drops when it is broken: `count` of it, or a number from
+/// `min` to `max` of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockDrop {
+    /// A `namespace:path` item, or a bare name for an item of the same mod.
+    pub item: String,
+    pub min: u32,
+    pub max: u32,
+}
+
+/// A collision, outline and light for the states whose properties, or cached
+/// values, match `when`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateShape {
     /// Property and value pairs, all of which a state must have.
     pub when: Vec<(String, String)>,
     pub collision: Option<Vec<ShapeBox>>,
     pub outline: Option<Vec<ShapeBox>>,
+    /// The light the matching states give off, over the block's.
+    pub light: Option<u8>,
+    /// How much light the matching states take, over the block's.
+    pub light_dampening: Option<u8>,
 }
 
 /// A box of a collision or outline shape in block units: `[min_x, min_y,
@@ -362,6 +445,10 @@ pub struct BlockDef {
     pub shapes: Vec<StateShape>,
     pub tint: Option<BlockTint>,
     pub cache: Option<BlockCache>,
+    /// The animated model that draws the block, driven by its cached values.
+    pub entity_model: Option<BlockEntityModel>,
+    /// What the block drops when broken, for the loot table a server needs.
+    pub drops: Vec<BlockDrop>,
     /// Whether the block has a block item (`item`, true by default).
     pub item: bool,
 }
@@ -423,6 +510,28 @@ pub enum BlockError {
     UnknownShapeState { property: String, value: String },
     #[error("a shape needs a collision or an outline")]
     EmptyShape,
+    #[error("an entity model needs the block to have a cache, whose values animate it")]
+    EntityModelWithoutCache,
+    #[error("invalid entity model {0:?}")]
+    InvalidEntityModel(String),
+    #[error(
+        "an animation of {part:?} names the cached value {field:?}, which the block does not have"
+    )]
+    UnknownAnimationField { part: String, field: String },
+    #[error(
+        "an animation of {part:?} moves by {value} per value, which is not a number within {MAX_ANIMATION_STEP}"
+    )]
+    InvalidAnimationStep { part: String, value: f32 },
+    #[error("an entity model has more than {MAX_ANIMATIONS} animations")]
+    TooManyAnimations,
+    #[error("the drops are \"self\" or a list of at most {MAX_DROPS} items")]
+    InvalidDrops,
+    #[error("a block without an item cannot drop itself")]
+    SelfDropWithoutItem,
+    #[error(
+        "the drop {item:?} is not an item name or its count is not from 1 to {MAX_DROP_COUNT}, smallest first"
+    )]
+    InvalidDrop { item: String },
     #[error("{0} is larger than {MAX_BLOCK_FILE_BYTES} bytes")]
     TooLarge(String),
     #[error("more than {MAX_BLOCKS} blocks")]
@@ -474,6 +583,10 @@ struct RawBlock {
     tint: Option<BlockTint>,
     #[serde(default)]
     cache: Option<RawCache>,
+    #[serde(default)]
+    entity_model: Option<RawEntityModel>,
+    #[serde(default)]
+    drops: Option<RawDrops>,
     #[serde(default = "default_item")]
     item: bool,
 }
@@ -486,6 +599,56 @@ struct RawStateShape {
     collision: Option<Vec<[f64; 6]>>,
     #[serde(default)]
     outline: Option<Vec<[f64; 6]>>,
+    #[serde(default)]
+    light: Option<u8>,
+    #[serde(default)]
+    light_dampening: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDrops {
+    Own(String),
+    List(Vec<RawDrop>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDrop {
+    item: String,
+    #[serde(default)]
+    count: RawCount,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCount {
+    Fixed(u32),
+    Range([u32; 2]),
+}
+
+impl Default for RawCount {
+    fn default() -> Self {
+        Self::Fixed(1)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntityModel {
+    model: String,
+    #[serde(default)]
+    animations: Vec<RawAnimation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAnimation {
+    part: String,
+    motion: ModelMotion,
+    axis: ModelAxis,
+    field: String,
+    per_value: f32,
 }
 
 #[derive(Deserialize)]
@@ -526,7 +689,7 @@ pub(crate) fn is_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(is_name_byte)
 }
 
-fn is_path(text: &str) -> bool {
+pub(crate) fn is_path(text: &str) -> bool {
     let allowed = |b: u8| is_name_byte(b) || matches!(b, b'.' | b'-');
     !text.is_empty()
         && text
@@ -722,19 +885,128 @@ fn check_cache(raw: RawCache, properties: &[BlockProperty]) -> Result<BlockCache
     Ok(cache)
 }
 
+fn check_drops(
+    raw: Option<RawDrops>,
+    block: &str,
+    item: bool,
+) -> Result<Vec<BlockDrop>, BlockError> {
+    let drops = match raw {
+        None => return Ok(Vec::new()),
+        Some(RawDrops::Own(name)) if name == "self" => {
+            if !item {
+                return Err(BlockError::SelfDropWithoutItem);
+            }
+            return Ok(vec![BlockDrop {
+                item: block.to_owned(),
+                min: 1,
+                max: 1,
+            }]);
+        }
+        Some(RawDrops::Own(_)) => return Err(BlockError::InvalidDrops),
+        Some(RawDrops::List(drops)) => drops,
+    };
+    if drops.len() > MAX_DROPS {
+        return Err(BlockError::InvalidDrops);
+    }
+    drops
+        .into_iter()
+        .map(|drop| {
+            let (min, max) = match drop.count {
+                RawCount::Fixed(count) => (count, count),
+                RawCount::Range([min, max]) => (min, max),
+            };
+            if !is_resource_id(&drop.item) || min < 1 || min > max || max > MAX_DROP_COUNT {
+                return Err(BlockError::InvalidDrop { item: drop.item });
+            }
+            Ok(BlockDrop {
+                item: drop.item,
+                min,
+                max,
+            })
+        })
+        .collect()
+}
+
+fn check_entity_model(
+    raw: RawEntityModel,
+    cache: Option<&BlockCache>,
+) -> Result<BlockEntityModel, BlockError> {
+    let cache = cache.ok_or(BlockError::EntityModelWithoutCache)?;
+    if !is_name(&raw.model) {
+        return Err(BlockError::InvalidEntityModel(raw.model));
+    }
+    if raw.animations.len() > MAX_ANIMATIONS {
+        return Err(BlockError::TooManyAnimations);
+    }
+    let animations = raw
+        .animations
+        .into_iter()
+        .map(|animation| {
+            let field_index = cache
+                .fields
+                .iter()
+                .position(|field| field.name == animation.field)
+                .ok_or_else(|| BlockError::UnknownAnimationField {
+                    part: animation.part.clone(),
+                    field: animation.field.clone(),
+                })?;
+            if !is_name(&animation.part) {
+                return Err(BlockError::InvalidEntityModel(animation.part));
+            }
+            if !animation.per_value.is_finite() || animation.per_value.abs() > MAX_ANIMATION_STEP {
+                return Err(BlockError::InvalidAnimationStep {
+                    part: animation.part,
+                    value: animation.per_value,
+                });
+            }
+            Ok(ModelAnimation {
+                part: animation.part,
+                motion: animation.motion,
+                axis: animation.axis,
+                field: animation.field,
+                field_index,
+                per_value: animation.per_value,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(BlockEntityModel {
+        model: raw.model,
+        animations,
+    })
+}
+
 fn check_shapes(
     raw: Vec<RawStateShape>,
     properties: &[BlockProperty],
+    cache: Option<&BlockCache>,
 ) -> Result<Vec<StateShape>, BlockError> {
     raw.into_iter()
         .map(|shape| {
-            if shape.collision.is_none() && shape.outline.is_none() {
+            if shape.collision.is_none()
+                && shape.outline.is_none()
+                && shape.light.is_none()
+                && shape.light_dampening.is_none()
+            {
                 return Err(BlockError::EmptyShape);
+            }
+            if let Some(level) = shape
+                .light
+                .into_iter()
+                .chain(shape.light_dampening)
+                .find(|&level| level > MAX_LIGHT)
+            {
+                return Err(BlockError::InvalidLight(level));
             }
             for (property, value) in &shape.when {
                 let known = properties
                     .iter()
-                    .any(|p| p.name == *property && p.values.contains(value));
+                    .any(|p| p.name == *property && p.values.contains(value))
+                    || cache.is_some_and(|cache| {
+                        cache.fields.iter().any(|field| {
+                            field.name == *property
+                                && (0..field.ty.cardinality()).any(|i| field.ty.text(i) == *value)
+                        })
+                    });
                 if !known {
                     return Err(BlockError::UnknownShapeState {
                         property: property.clone(),
@@ -752,6 +1024,8 @@ fn check_shapes(
                     .outline
                     .map(|boxes| check_shape("outline", &boxes))
                     .transpose()?,
+                light: shape.light,
+                light_dampening: shape.light_dampening,
             })
         })
         .collect()
@@ -801,12 +1075,19 @@ impl BlockDef {
             .map(|boxes| check_shape("outline", &boxes))
             .transpose()?;
         let properties = check_properties(raw.properties)?;
-        let shapes = check_shapes(raw.shapes, &properties)?;
         let cache = raw
             .cache
             .map(|cache| check_cache(cache, &properties))
             .transpose()?;
+        let shapes = check_shapes(raw.shapes, &properties, cache.as_ref())?;
+        let entity_model = raw
+            .entity_model
+            .map(|model| check_entity_model(model, cache.as_ref()))
+            .transpose()?;
+        let drops = check_drops(raw.drops, &raw.id, raw.item)?;
         Ok(Self {
+            drops,
+            entity_model,
             properties,
             shapes,
             cache,
@@ -1202,5 +1483,100 @@ mod tests {
         assert_eq!(ids, ["one", "two"]);
         let files: Vec<_> = set.problems.iter().map(|p| p.file.as_str()).collect();
         assert_eq!(files, ["b.json", "c.json", "d.json"]);
+    }
+
+    #[test]
+    fn a_state_rule_gives_light_to_states_and_cached_values() {
+        let block = BlockDef::parse(
+            r#"{"id":"lamp","properties":[{"name":"lit","values":["true","false"]}],
+            "cache":{"fields":[{"name":"glow","type":"u8","max":3}]},
+            "shapes":[{"when":{"lit":"true"},"light":12},
+                      {"when":{"glow":"3"},"light":15,"light_dampening":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(block.shapes[0].light, Some(12));
+        assert_eq!(block.shapes[1].light_dampening, Some(0));
+        let bad = |shapes: &str| {
+            BlockDef::parse(&format!(
+                r#"{{"id":"lamp","cache":{{"fields":[{{"name":"glow","type":"u8","max":3}}]}},"shapes":{shapes}}}"#
+            ))
+            .unwrap_err()
+        };
+        assert_eq!(
+            bad(r#"[{"when":{"glow":"3"},"light":16}]"#),
+            BlockError::InvalidLight(16)
+        );
+        assert!(matches!(
+            bad(r#"[{"when":{"glow":"4"},"light":3}]"#),
+            BlockError::UnknownShapeState { .. }
+        ));
+    }
+
+    #[test]
+    fn drops_are_self_or_a_list_of_counted_items() {
+        let drops = |json: &str| parse(&format!(r#"{{"id":"ore",{json}}}"#));
+        assert_eq!(
+            drops(r#""drops":"self""#).unwrap().drops,
+            [BlockDrop {
+                item: "ore".into(),
+                min: 1,
+                max: 1
+            }]
+        );
+        let list = drops(r#""drops":[{"item":"ruby","count":[1,3]},{"item":"minecraft:stick"}]"#)
+            .unwrap()
+            .drops;
+        assert_eq!((list[0].min, list[0].max), (1, 3));
+        assert_eq!((list[1].item.as_str(), list[1].max), ("minecraft:stick", 1));
+        assert_eq!(drops(r#""drops":"ore""#), Err(BlockError::InvalidDrops));
+        assert_eq!(
+            drops(r#""drops":"self","item":false"#),
+            Err(BlockError::SelfDropWithoutItem)
+        );
+        for count in ["0", "[3,1]", "[1,65]"] {
+            assert!(matches!(
+                drops(&format!(r#""drops":[{{"item":"ruby","count":{count}}}]"#)),
+                Err(BlockError::InvalidDrop { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn an_entity_model_animates_with_cached_values() {
+        let block = |model: &str| {
+            BlockDef::parse(&format!(
+                r#"{{"id":"rotor","cache":{{"fields":[
+                {{"name":"lit","type":"bool"}},{{"name":"speed","type":"u8","max":7}}]}},
+                "entity_model":{model}}}"#
+            ))
+        };
+        let rotor = block(
+            r#"{"model":"rotor","animations":[
+            {"part":"blades","motion":"spin","axis":"y","field":"speed","per_value":90}]}"#,
+        )
+        .unwrap();
+        let model = rotor.entity_model.unwrap();
+        assert_eq!(model.model, "rotor");
+        assert_eq!(model.animations[0].field_index, 1);
+        assert_eq!(rotor.cache.unwrap().indices(0b1_011), [1, 3]);
+        assert_eq!(
+            block(
+                r#"{"model":"rotor","animations":[{"part":"blades","motion":"spin","axis":"y","field":"rpm","per_value":1}]}"#
+            ),
+            Err(BlockError::UnknownAnimationField {
+                part: "blades".into(),
+                field: "rpm".into()
+            })
+        );
+        assert!(matches!(
+            block(
+                r#"{"model":"rotor","animations":[{"part":"blades","motion":"angle","axis":"x","field":"lit","per_value":5000}]}"#
+            ),
+            Err(BlockError::InvalidAnimationStep { .. })
+        ));
+        assert_eq!(
+            BlockDef::parse(r#"{"id":"rotor","entity_model":{"model":"rotor"}}"#),
+            Err(BlockError::EntityModelWithoutCache)
+        );
     }
 }
