@@ -23,12 +23,15 @@ use crate::host::{
 };
 use crate::imports::ModKeys;
 use crate::manifest::{FRAMES_INSTANCE, MAIN_INSTANCE};
+use crate::overlay_control::OverlayControl;
 use crate::payload::ModPayloads;
+use crate::player_control::PlayerControl;
 use crate::registry::ModBindings;
 use crate::screen_ui::ScreenControl;
 use crate::segments::{Readable, Segments};
 use crate::settings::{ModSettings, SettingDecl};
 use crate::storage::Quota;
+use crate::text::TextMetrics;
 use crate::timing::{CallKind, CallStats, Timings};
 use crate::wasi::{ModWasi, Mounts};
 
@@ -165,6 +168,7 @@ pub(crate) struct WorkerSeed {
     pub(crate) world: Option<PathBuf>,
     pub(crate) settings: (Vec<SettingDecl>, PathBuf),
     pub(crate) segments: Arc<Segments>,
+    pub(crate) text: Arc<TextMetrics>,
     pub(crate) readable: Readable,
     pub(crate) keybinds: Vec<String>,
 }
@@ -211,6 +215,9 @@ impl WorkerSeed {
             segments: Arc::clone(&self.segments),
             readable: self.readable.clone(),
             worker: link,
+            text: Arc::clone(&self.text),
+            actions: PlayerControl::default(),
+            overlay: OverlayControl::default(),
         })
     }
 

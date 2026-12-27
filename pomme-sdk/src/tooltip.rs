@@ -6,10 +6,18 @@ use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::tooltip::{Block, Line, Span};
 pub use crate::bindings::pomme::mods::item::{Food, FoodEffect, ItemStack};
+use crate::bindings::pomme::mods::tooltip_control as host;
 use crate::canvas::Canvas;
 use crate::events;
 
 const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
+
+/// Adds a plain line to the tooltip being built, from anywhere inside the
+/// `item_tooltip` call; false past 32 lines. The same as `TooltipLines::add`
+/// without holding the lines.
+pub fn add_text(text: &str, color: Option<u32>) -> bool {
+    host::add_text(text, color)
+}
 
 /// A run of tooltip text, named after Minecraft's `Component`.
 #[derive(Debug, Clone, PartialEq, Eq)]

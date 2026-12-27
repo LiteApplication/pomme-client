@@ -17,6 +17,7 @@ pub mod blocks;
 pub mod canvas;
 pub mod capabilities;
 pub mod chat;
+pub mod control;
 pub mod events;
 pub mod frames;
 pub mod hud;
@@ -27,6 +28,7 @@ pub mod registry;
 pub mod screens;
 pub mod sound;
 pub mod state;
+pub mod text;
 pub mod tooltip;
 pub mod worker;
 
