@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "{{id}}",
+  "version": "0.1.0",
+  "name": "{{name}}",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["build_view"],
+  "keybinds": [
+    { "id": "raise", "name": "Raise the camera", "default": "F7", "category": "{{name}}" }
+  ],
+  "settings": [
+    {
+      "id": "height",
+      "type": "float",
+      "label": "Height",
+      "category": "{{name}}",
+      "default": 10,
+      "min": 0,
+      "max": 100
+    }
+  ]
+}

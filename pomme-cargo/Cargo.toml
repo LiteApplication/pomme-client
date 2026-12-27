@@ -1,0 +1,24 @@
+[package]
+name = "pomme-cargo"
+description = "cargo pomme: scaffold, build, sign, pack and run Pomme mods."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "cargo-pomme"
+path = "src/main.rs"
+
+[dependencies]
+pomme-dirs = { path = "../pomme-dirs" }
+pomme-mods = { path = "../pomme-mods", default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+notify = "9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pomme-mods = { path = "../pomme-mods" }
+tempfile = { workspace = true }
