@@ -10,9 +10,12 @@ mod host;
 #[cfg(feature = "host")]
 mod imports;
 mod manifest;
+mod order;
 mod settings;
 #[cfg(feature = "host")]
 mod storage;
+#[cfg(feature = "host")]
+mod timing;
 #[cfg(feature = "host")]
 mod wasi;
 
@@ -20,12 +23,16 @@ pub use discovery::{Discovery, DiscoveryFailure, LoadError, ModPackage, ModSourc
 #[cfg(feature = "host")]
 pub use events::{BlockChange, ChatMessage, EntitySpawn, ModEvent, PlayerExperience, PlayerHealth};
 #[cfg(feature = "host")]
-pub use host::{Lifecycle, LoadFailure, ModEntry, ModHost, ModInput, ModView};
+pub use host::{Lifecycle, ModEntry, ModHost, ModInput, ModView};
 #[cfg(feature = "host")]
 pub use imports::KeyState;
 pub use manifest::{
-    Capability, Hook, KeybindDecl, Manifest, ManifestError, ServerRequirement, VersionRange,
+    Capability, Hook, KeybindDecl, Manifest, ManifestError, Priority, ServerRequirement,
+    VersionRange,
 };
+pub use order::{HOST_API_ID, LoadFailure, ModOrder, ORDER_FILE, OrderError, Resolution, resolve};
 pub use settings::{ModSettings, SettingDecl, SettingError, SettingKind, SettingValue};
 #[cfg(feature = "host")]
 pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};
+#[cfg(feature = "host")]
+pub use timing::{CallKind, CallStats, ModTiming};
