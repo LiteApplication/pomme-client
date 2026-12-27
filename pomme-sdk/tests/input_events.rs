@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use pomme_mods::{
     ActionResult, BlockTarget, ChatKind, ClientCommand, EntityTarget, Hand, Hook, Interaction,
     MAX_FEEDBACK_PER_CALL, ModHost, RawEvent, ReceivedChat, SendKind, SentChat, SettingValue,
-    SoundEvent, UseBlockEvent, UseEntityEvent, UseItemEvent,
+    SoundEvent, TouchEvent, TouchPhase, UseBlockEvent, UseEntityEvent, UseItemEvent,
 };
 use tempfile::TempDir;
 
@@ -321,6 +321,24 @@ fn listeners_of_phases_run_in_the_order_the_mod_sets() {
         .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
         .collect();
     assert_eq!(order, ["use-item early", "use-item late"]);
+}
+
+#[test]
+#[ignore = "builds the examples for wasm32-wasip2"]
+fn a_finger_reaches_the_mods_and_can_be_consumed() {
+    let Pair { dir, mut host } = pair("", false);
+    let touch = RawEvent::Touch(TouchEvent {
+        id: 7,
+        phase: TouchPhase::Started,
+        x: 12.5,
+        y: 30.0,
+    });
+    assert!(!host.raw_input(&touch).consumed());
+    answer(&mut host, "consume");
+    assert!(host.raw_input(&touch).consumed());
+    let lines = seen(&dir, OBSERVER);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.contains("Touch")), "{lines:?}");
 }
 
 #[test]

@@ -15,6 +15,10 @@ pub const MAX_WORKERS: usize = 8;
 /// between a mod's instances.
 pub const MAIN_INSTANCE: &str = "main";
 
+/// The instance that serves the frames hooks, started for a mod that
+/// declares one; a mod may not name a worker so.
+pub const FRAMES_INSTANCE: &str = "frames";
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -354,6 +358,18 @@ impl Manifest {
         self.hooks.contains(&hook)
     }
 
+    /// The worker instances to start: the declared ones, and the `frames`
+    /// instance for a mod with a frames hook.
+    #[must_use]
+    pub fn worker_instances(&self) -> Vec<String> {
+        let frames = self.declares(Hook::FramesIn) || self.declares(Hook::FramesOut);
+        self.workers
+            .iter()
+            .cloned()
+            .chain(frames.then(|| FRAMES_INSTANCE.to_owned()))
+            .collect()
+    }
+
     #[must_use]
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
@@ -445,7 +461,10 @@ impl Manifest {
         let mut workers = HashSet::new();
         for worker in &self.workers {
             check_id(worker, false)?;
-            if worker == MAIN_INSTANCE || !workers.insert(worker.as_str()) {
+            if worker == MAIN_INSTANCE
+                || worker == FRAMES_INSTANCE
+                || !workers.insert(worker.as_str())
+            {
                 return Err(ManifestError::DuplicateWorker(worker.clone()));
             }
         }

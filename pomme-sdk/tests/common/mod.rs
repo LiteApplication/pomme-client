@@ -32,6 +32,7 @@ pub fn build(example: &str, features: &str) -> PathBuf {
 }
 
 pub struct Installed {
+    #[allow(dead_code, reason = "only the tests that read the profile use it")]
     pub dir: TempDir,
     pub host: ModHost,
 }

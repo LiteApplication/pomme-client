@@ -15,6 +15,7 @@ use pomme_registry::HolderSet;
 use pomme_registry::builtin::{DataComponentKind, EntityKind, ItemKind};
 
 use crate::app::input::{self, InputState};
+use crate::app::mod_host::namespaced;
 use crate::attribute::{AttributeKind, AttributeMap};
 use crate::audio::{AudioEngine, CATEGORY_BLOCKS, CATEGORY_PLAYERS, SoundRef};
 use crate::entity::components::{LookDirection, Position};
@@ -69,6 +70,8 @@ pub struct BlockHitResult {
     pub block_pos: BlockPos,
     pub face: Direction,
     pub hit_point: DVec3,
+    /// Vanilla `BlockHitResult.inside`: the ray started inside the shape.
+    pub inside: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1121,9 +1124,7 @@ impl InteractionState {
                 pos: hit.block_pos.into(),
                 direction: hit.face.into(),
                 location: hit.hit_point,
-                // TODO: true when the ray started inside the shape, which
-                // scaffolding placement reads.
-                inside: false,
+                inside: hit.inside,
                 world_border: false,
             },
             sequence: self.seq as i32,
@@ -1261,10 +1262,10 @@ impl InteractionState {
         if place_block.is_none() {
             return Ok(UseResult::Pass);
         }
+        let pos = placement_pos(hit, held.is_some_and(|stack| replaces_clicked(data, stack)));
         if let Some(stack) = held
-            && let Some(result) = mod_events::cancelled(mods, || {
-                mod_events::place_block(placement_pos(hit), hit, hand, stack)
-            })
+            && let Some(result) =
+                mod_events::cancelled(mods, || mod_events::place_block(pos, hit, hand, stack))
         {
             return Err(mod_events::use_result(result));
         }
@@ -1272,6 +1273,7 @@ impl InteractionState {
             block_registry.block_state_table(),
             audio,
             hit,
+            pos,
             place_block,
             chunks,
             player_pos,
@@ -1757,6 +1759,7 @@ impl InteractionState {
         block_state_table: BlockStateTable,
         audio: &AudioEngine,
         hit: BlockHitResult,
+        pos: BlockPos,
         place_block: Option<BlockState>,
         chunks: &ChunkStore,
         player_pos: DVec3,
@@ -1767,7 +1770,6 @@ impl InteractionState {
         let Some(mut state) = place_block else {
             return;
         };
-        let pos = placement_pos(hit);
         if let Some(wall) = wall_torch(block_state_table.block_state_data(state).id()) {
             let directions = nearest_looking_directions(look, hit.face);
             let Some(placed) =
@@ -2626,11 +2628,13 @@ pub fn raycast(
         let outline = block_shape::outline_shape_holding_data(block_state_data, held_item);
         let shape_offset =
             block_state_data.outline_shape_position(block_pos.x, block_pos.y, block_pos.z);
-        let (hit_point, face) = clip_shape(origin, reach_end, shape_offset, outline)?;
+        let (hit_point, face, inside) =
+            clip_shape_inside(origin, reach_end, shape_offset, outline)?;
         Some(BlockHitResult {
             block_pos,
             face,
             hit_point,
+            inside,
         })
     })
 }
@@ -2735,6 +2739,16 @@ pub(crate) fn clip_shape(
     offset: DVec3,
     boxes: &[LocalBox],
 ) -> Option<(DVec3, Direction)> {
+    clip_shape_inside(from, to, offset, boxes).map(|(point, face, _)| (point, face))
+}
+
+/// `clip_shape` that also says whether the ray started inside the shape.
+fn clip_shape_inside(
+    from: DVec3,
+    to: DVec3,
+    offset: DVec3,
+    boxes: &[LocalBox],
+) -> Option<(DVec3, Direction, bool)> {
     let ray = to - from;
     if boxes.is_empty() || ray.length_squared() < 1.0e-7 {
         return None;
@@ -2745,11 +2759,11 @@ pub(crate) fn clip_shape(
         .iter()
         .any(|&b| Aabb::from_local(b, offset).contains(probe));
     if starts_inside {
-        return Some((probe, Direction::approximate_nearest(ray).opposite()));
+        return Some((probe, Direction::approximate_nearest(ray).opposite(), true));
     }
 
     let (t, face) = aabb::clip_boxes(boxes, offset, from, to)?;
-    Some((from + ray * t, face_direction(face)))
+    Some((from + ray * t, face_direction(face), false))
 }
 
 /// Vanilla `AABB.getDirection`: a ray entering a box's min face on an axis is
@@ -2765,11 +2779,24 @@ fn face_direction(face: Face) -> Direction {
     }
 }
 
-/// Where a block placed on `hit` goes.
-// TODO: vanilla `BlockPlaceContext.getClickedPos` replaces a replaceable block
-// the click lands on (grass, snow layers) instead of going beside it.
-fn placement_pos(hit: BlockHitResult) -> BlockPos {
-    hit.block_pos.relative(hit.face)
+/// Vanilla `Block.canBeReplaced(state, context)` for the clicked block,
+/// which is `BlockPlaceContext.replaceClicked`.
+// TODO: the blocks that override it (candles, flower beds, growing plants,
+// multiface blocks, pitcher crops, leaf litter, segmentable blocks,
+// scaffolding, snow layers, sea pickles, turtle eggs, slabs and vines) with
+// their own rules, and a block whose item is not named as it is.
+fn replaces_clicked(clicked: &BlockStateData, held: &ItemStackData) -> bool {
+    clicked.is_replaceable() && namespaced(clicked.id()) != held.kind.to_str()
+}
+
+/// Vanilla `BlockPlaceContext.getClickedPos`: where a block placed on `hit`
+/// goes, the clicked block's own cell when that is replaced.
+fn placement_pos(hit: BlockHitResult, replaces_clicked: bool) -> BlockPos {
+    if replaces_clicked {
+        hit.block_pos
+    } else {
+        hit.block_pos.relative(hit.face)
+    }
 }
 
 fn send_action(
@@ -3442,6 +3469,7 @@ mod tests {
             block_pos: BlockPos::new(1, 64, 1),
             face,
             hit_point: dvec3(1.5, 64.5625, 1.5),
+            inside: false,
         };
         let entities = EntityStore::new();
         let non_living = NonLivingStore::new();
@@ -3635,6 +3663,7 @@ mod tests {
             block_pos: BlockPos::new(1, 64, 1),
             face: Direction::Up,
             hit_point: dvec3(1.5, 64.0625, 1.5),
+            inside: false,
         };
         let mut non_living = cart_over_the_target(64.1);
         let place = |non_living: &NonLivingStore| {
@@ -3974,6 +4003,7 @@ mod tests {
             block_pos: BlockPos::new(-1, 64, 3),
             face: Direction::North,
             hit_point: DVec3::ZERO,
+            inside: false,
         }));
         interaction.pick_block_or_entity(&sender, true);
         match rx.try_recv().expect("block pick packet") {
@@ -4023,6 +4053,25 @@ mod tests {
         assert_eq!(face, Direction::Up);
     }
 
+    #[test]
+    fn a_click_on_a_replaceable_block_places_into_its_cell() {
+        let registry = BlockRegistry::native();
+        let table = registry.block_state_table();
+        let stick = ItemStackData::new(ItemKind::Stick, 1);
+        let state_data =
+            |name| registry.block_state_data(table.state_with(name, &[]).expect("block state"));
+        let hit = BlockHitResult {
+            block_pos: BlockPos::new(1, 64, 1),
+            face: Direction::Up,
+            hit_point: dvec3(1.5, 65.0, 1.5),
+            inside: false,
+        };
+        assert!(replaces_clicked(state_data("short_grass"), &stick));
+        assert!(!replaces_clicked(state_data("stone"), &stick));
+        assert_eq!(placement_pos(hit, true), BlockPos::new(1, 64, 1));
+        assert_eq!(placement_pos(hit, false), BlockPos::new(1, 65, 1));
+    }
+
     /// Vanilla `VoxelShape.clip` reports the inside case at the probe point,
     /// not at the ray's origin.
     #[test]
@@ -4032,10 +4081,14 @@ mod tests {
         let inside_the_slab = dvec3(0.5, 0.25, 0.5);
         let ray = dvec3(0.0, -4.0, 0.0);
 
-        let (hit_point, face) =
-            clip_shape(inside_the_slab, inside_the_slab + ray, block, &bottom_slab).unwrap();
+        let (hit_point, face, inside) =
+            clip_shape_inside(inside_the_slab, inside_the_slab + ray, block, &bottom_slab).unwrap();
         assert_eq!(hit_point, inside_the_slab + ray * INSIDE_PROBE_FRACTION);
         assert_eq!(face, Direction::Up);
+        assert!(inside);
+        let outside = dvec3(0.5, 2.0, 0.5);
+        let (.., entered) = clip_shape_inside(outside, outside + ray, block, &bottom_slab).unwrap();
+        assert!(!entered);
     }
 
     /// A ray starting on a face it travels into stops there (the probe is

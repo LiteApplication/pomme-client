@@ -270,6 +270,13 @@ pub fn report_screen_changes(mods: &mut ModHost, game: &mut GameState) {
     }
 }
 
+/// Tells the mods the screen that was open closed, as the world is left.
+pub fn close_screens(mods: &mut ModHost, game: &mut GameState) {
+    if let Some(closed) = game.reported_screen.take() {
+        mods.screen_changed(None, Some(&closed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
