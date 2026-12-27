@@ -461,7 +461,7 @@ impl Manifest {
             }
             let mut channels = HashSet::new();
             for channel in &server.channels {
-                check_id(channel, false)?;
+                check_channel(channel)?;
                 if !channels.insert(channel.as_str()) {
                     return Err(ManifestError::DuplicateChannel(channel.clone()));
                 }
@@ -546,6 +546,23 @@ fn check_id(id: &str, allow_hyphen: bool) -> Result<(), ManifestError> {
     } else {
         Err(ManifestError::InvalidId(id.to_owned()))
     }
+}
+
+/// A channel path is an identifier path: slash separated ids, such as
+/// `registry/sync/direct`.
+fn check_channel(channel: &str) -> Result<(), ManifestError> {
+    if channel.split('/').all(is_channel_segment) {
+        check_id(&channel.replace('/', "_"), false)
+    } else {
+        Err(ManifestError::InvalidId(channel.to_owned()))
+    }
+}
+
+fn is_channel_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn is_field_name(name: &str) -> bool {
@@ -854,6 +871,19 @@ mod tests {
         assert!(matches!(dup, Err(ManifestError::DuplicateChannel(_))));
         let bad = with_extra(r#","server":{"requires":false,"namespace":"cw","channels":["A"]}"#);
         assert!(matches!(bad, Err(ManifestError::InvalidId(_))));
+        let nested = with_extra(
+            r#","server":{"requires":false,"namespace":"fabric","channels":["registry/sync/direct"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            nested.server.unwrap().channel_id("registry/sync/direct"),
+            "fabric:registry/sync/direct"
+        );
+        for path in ["/sync", "sync/", "a//b", "a/B", "a b"] {
+            let json =
+                format!(r#","server":{{"requires":false,"namespace":"cw","channels":["{path}"]}}"#);
+            assert!(with_extra(&json).is_err(), "{path}");
+        }
         let many: Vec<String> = (0..=MAX_CHANNELS).map(|n| format!("\"c{n}\"")).collect();
         let too_many = with_extra(&format!(
             r#","server":{{"requires":false,"namespace":"cw","channels":[{}]}}"#,

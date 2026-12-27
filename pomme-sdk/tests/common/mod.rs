@@ -30,7 +30,10 @@ pub fn build(example: &str, features: &str) -> PathBuf {
         .status()
         .expect("cargo runs");
     assert!(status.success(), "the {example} example builds");
-    target.join(format!("wasm32-wasip2/release/{example}.wasm"))
+    target.join(format!(
+        "wasm32-wasip2/release/{}.wasm",
+        example.replace('-', "_")
+    ))
 }
 
 pub struct Installed {

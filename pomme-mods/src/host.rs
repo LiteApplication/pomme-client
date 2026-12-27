@@ -36,7 +36,7 @@ use crate::order::{
 use crate::overlay_control::{self, OverlayControl};
 use crate::payload::{self, ModPayloads, OutgoingPayload};
 use crate::player_control::{self, PlayerAction, PlayerControl};
-use crate::registry::{self, BlockBinding, ItemBinding, MenuBinding, ModBindings};
+use crate::registry::{self, BlockBinding, BlockLayouts, ItemBinding, MenuBinding, ModBindings};
 use crate::screen_ui::{
     self, ScreenContribution, ScreenControl, ScreenFrame, ScreenRequest, ScreenUi, limit_screen,
 };
@@ -547,6 +547,7 @@ impl LoadedMod {
             segments,
             claims,
             text,
+            layouts,
         } = *env;
         let verification = verify(&package.source, trusted);
         match &verification {
@@ -594,7 +595,7 @@ impl LoadedMod {
             keys.declare(&keybind.id);
         }
         let (peers, queues) = WorkerSet::channels(&package.manifest.worker_instances());
-        let bindings = ModBindings::new(package.manifest.bridge);
+        let bindings = ModBindings::new(package.manifest.bridge, layouts);
         let seed = WorkerSeed {
             id: id.to_owned(),
             display_name: package.manifest.display_name().to_owned(),
@@ -1105,6 +1106,7 @@ struct LoadEnv<'a> {
     segments: &'a Arc<Segments>,
     claims: &'a Arc<CommandClaims>,
     text: &'a Arc<TextMetrics>,
+    layouts: &'a Arc<BlockLayouts>,
 }
 
 /// A mod that is installed but not running: turned off by the player,
@@ -1195,6 +1197,7 @@ pub struct ModHost {
     segments: Arc<Segments>,
     command_claims: Arc<CommandClaims>,
     text: Arc<TextMetrics>,
+    layouts: Arc<BlockLayouts>,
     ticks_since_flush: u32,
     connected: bool,
     reload_errors: HashMap<String, String>,
@@ -1265,6 +1268,7 @@ impl ModHost {
             segments: Arc::default(),
             command_claims: Arc::default(),
             text: Arc::default(),
+            layouts: Arc::default(),
             ticks_since_flush: 0,
             connected: false,
             reload_errors: HashMap::new(),
@@ -1274,6 +1278,7 @@ impl ModHost {
         for failure in &mut host.failures {
             Self::verify_failure(&host.trusted, failure);
         }
+        host.publish_layouts();
         if packages.is_empty() {
             return host;
         }
@@ -1432,6 +1437,7 @@ impl ModHost {
                 segments: &self.segments,
                 claims: &self.command_claims,
                 text: &self.text,
+                layouts: &self.layouts,
             };
             let component = compiled
                 .remove(&id)
@@ -1483,6 +1489,7 @@ impl ModHost {
 
     fn rebuild_chains(&mut self) {
         self.packages_revision += 1;
+        self.publish_layouts();
         self.chains = Hook::ALL
             .into_iter()
             .filter(|hook| self.mods.iter().any(|m| m.package.manifest.declares(*hook)))
@@ -1734,6 +1741,30 @@ impl ModHost {
     /// the frame holds exact widths.
     pub fn unmeasured_text(&self) -> Vec<String> {
         self.text.take_wanted()
+    }
+
+    /// Tells the mods how many states each vanilla block of the connection's
+    /// version has, in registry order, for a bridge to place the blocks of a
+    /// registry sync (`registry.state-counts`).
+    pub fn set_vanilla_state_counts(&self, counts: Vec<(String, u32)>) {
+        self.layouts.set_vanilla(counts);
+    }
+
+    fn publish_layouts(&self) {
+        let declared = self
+            .enabled_packages()
+            .flat_map(|package| {
+                package.blocks.blocks.iter().map(|block| {
+                    let layout = block
+                        .properties
+                        .iter()
+                        .map(|property| (property.name.clone(), property.values.clone()))
+                        .collect();
+                    (format!("{}:{}", package.manifest.id, block.id), layout)
+                })
+            })
+            .collect();
+        self.layouts.set_declared(declared);
     }
 
     /// Records the widths of strings, in gui units, for the mods' `text`
@@ -4578,6 +4609,8 @@ mod tests {
             [
                 "bind-block",
                 "bind-menu",
+                "state-counts",
+                "declared-layout",
                 "bound-blocks",
                 "declare-state-count",
                 "bound-state-count",

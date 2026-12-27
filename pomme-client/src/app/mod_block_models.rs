@@ -1,6 +1,8 @@
 //! The mods' blocks drawn by an animated model: each position holding a
 //! cached value of such a block is posed from them.
 
+use pomme_block::BlockState;
+
 use crate::position::BlockPos;
 use crate::renderer::ModModelRender;
 use crate::renderer::block_entity_model::mod_part_poses;
@@ -9,6 +11,19 @@ use crate::world::block::BlockStateTable;
 use crate::world::chunk::ChunkStore;
 
 const VIEW_DISTANCE: f64 = 64.0;
+const FACING: &str = "facing";
+
+/// The turn of a model drawn facing north: a block with a `facing` property is
+/// turned to it, clockwise seen from above, as a blockstate `y` rotation does;
+/// any other block is not.
+fn facing_yaw(table: BlockStateTable, state: BlockState) -> f32 {
+    match table.block_state_data(state).properties().get(FACING) {
+        Some("east") => 90.0,
+        Some("south") => 180.0,
+        Some("west") => 270.0,
+        _ => 0.0,
+    }
+}
 
 /// The animated models within view, the ones the camera sees first, and how
 /// many of those there are. `shown` says whether a position within a distance
@@ -36,6 +51,7 @@ pub(crate) fn renders(
                 camera,
                 ModModelRender {
                     pos,
+                    yaw: facing_yaw(table, state),
                     model: format!("{namespace}:{}", block.model.model),
                     light: light_at(&pos),
                     poses: mod_part_poses(
@@ -53,4 +69,25 @@ pub(crate) fn renders(
         renders.into_iter().map(|(_, render)| render).collect(),
         camera_len,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_without_a_facing_is_not_turned() {
+        let table = BlockStateTable::native();
+        assert_eq!(facing_yaw(table, BlockState::AIR), 0.0);
+    }
+
+    #[test]
+    fn a_facing_turns_clockwise_from_north() {
+        let table = BlockStateTable::native();
+        let yaw = |facing| facing_yaw(table, table.find_state("furnace", &[("facing", facing)]));
+        assert_eq!(
+            ["north", "east", "south", "west"].map(yaw),
+            [0.0, 90.0, 180.0, 270.0]
+        );
+    }
 }
