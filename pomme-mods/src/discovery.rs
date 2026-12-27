@@ -105,6 +105,7 @@ pub enum LoadError {
 #[derive(Debug)]
 pub struct DiscoveryFailure {
     pub path: PathBuf,
+    pub source: ModSource,
     pub error: LoadError,
 }
 
@@ -128,9 +129,13 @@ pub fn discover(dir: &Path) -> Discovery {
         let Some(source) = classify(&path) else {
             continue;
         };
-        match load(source).and_then(|package| claim_id(&mut ids, package)) {
+        match load(source.clone()).and_then(|package| claim_id(&mut ids, package)) {
             Ok(package) => discovery.mods.push(package),
-            Err(error) => discovery.failures.push(DiscoveryFailure { path, error }),
+            Err(error) => discovery.failures.push(DiscoveryFailure {
+                path,
+                source,
+                error,
+            }),
         }
     }
     discovery

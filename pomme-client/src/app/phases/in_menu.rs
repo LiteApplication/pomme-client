@@ -1,6 +1,6 @@
-use crate::app::QuickPlay;
 use crate::app::core::AppCore;
 use crate::app::phases::{Gfx, Panorama};
+use crate::app::{QuickPlay, mod_host};
 use crate::net::connection::{ConnectArgs, Transport};
 use crate::singleplayer::{self, World};
 use crate::ui::menu::{
@@ -112,6 +112,7 @@ pub fn update_menu(
 
     let menu_input = core.build_menu_input(dt);
     sync_resource_packs(core);
+    mod_host::sync_mod_list(core);
 
     let result = core
         .menu
@@ -155,6 +156,7 @@ pub fn update_menu(
     gfx.renderer.set_chunk_fade_ms(core.menu.chunk_fade_ms());
 
     apply_resource_pack_options(core, &mut gfx.renderer, None);
+    mod_host::apply_mod_requests(core);
     core.apply_font_options(&mut gfx.renderer);
 
     if result.clicked_button {

@@ -2,16 +2,18 @@ use std::borrow::Cow;
 
 use pomme_block::BlockState;
 use pomme_mods::{
-    BlockChange, ChatMessage, EntitySpawn, KeyState, KeybindDecl, ModEvent, ModHost,
-    PlayerExperience, PlayerHealth,
+    BlockChange, ChatMessage, EntitySpawn, Hook, KeyState, KeybindDecl, Manifest, ModEvent,
+    ModHost, PlayerExperience, PlayerHealth,
 };
 
+use crate::app::core::AppCore;
 use crate::app::input::{
     DisplayText, DynamicActionDef, InputKey, InputState, KeyBindings, KeybindCategory, ModActionId,
 };
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
 use crate::position::BlockPos;
+use crate::ui::menu::{HookOrder, ModRequest, ModRow, ModStatus, ModsView};
 
 const KEYBOARD_PREFIX: &str = "key.keyboard.";
 const DEFAULT_NAMESPACE: &str = "minecraft:";
@@ -91,6 +93,21 @@ pub fn shared_defaults<'a>(
 /// Mods that default to the same key are logged: both fire until the player
 /// rebinds one.
 pub fn register_keybinds(bindings: &mut KeyBindings, mods: &ModHost) {
+    register_keybinds_of(bindings, mods, |_| true);
+}
+
+/// Starts the installed mods that are neither turned off nor waiting on a
+/// mod that is not running, and registers their keybinds. Returns the ids
+/// that started.
+pub fn load_enabled(input: &mut InputState, mods: &mut ModHost) -> Vec<String> {
+    let started = mods.load_enabled();
+    register_keybinds_of(&mut input.key_bindings, mods, |id| {
+        started.iter().any(|started| started == id)
+    });
+    started
+}
+
+fn register_keybinds_of(bindings: &mut KeyBindings, mods: &ModHost, wanted: impl Fn(&str) -> bool) {
     for claim in &shared_defaults(mods.keybinds()) {
         let binds: Vec<String> = claim
             .binds
@@ -103,7 +120,7 @@ pub fn register_keybinds(bindings: &mut KeyBindings, mods: &ModHost) {
             claim.key
         );
     }
-    for (mod_id, keybind) in mods.keybinds() {
+    for (mod_id, keybind) in mods.keybinds().filter(|(mod_id, _)| wanted(mod_id)) {
         let registered = action_def(mod_id, keybind).and_then(|def| {
             bindings
                 .register(def)
@@ -117,6 +134,184 @@ pub fn register_keybinds(bindings: &mut KeyBindings, mods: &ModHost) {
             );
         }
     }
+}
+
+fn mod_name(manifest: &Manifest) -> String {
+    manifest.display_name().to_owned()
+}
+
+/// What the Mods screens show: every mod that loaded, every one that is
+/// installed but not running, and every one that failed to load, plus the run
+/// order of each hook.
+pub fn mod_list_view(mods: &ModHost) -> ModsView {
+    let depends = |manifest: &Manifest| manifest.depends.keys().cloned().collect();
+    let mut rows: Vec<ModRow> = mods
+        .entries()
+        .map(|entry| ModRow {
+            id: entry.manifest.id.clone(),
+            name: mod_name(entry.manifest),
+            version: Some(entry.manifest.version.to_string()),
+            status: entry.disabled.map_or(ModStatus::Running, |reason| {
+                ModStatus::Stopped(reason.to_owned())
+            }),
+            verification: Some(entry.verification.clone()),
+            settings: entry
+                .settings
+                .decls()
+                .iter()
+                .map(|decl| {
+                    let value = entry
+                        .settings
+                        .get(&decl.id)
+                        .cloned()
+                        .unwrap_or_else(|| decl.default_value());
+                    (decl.clone(), value)
+                })
+                .collect(),
+            depends: depends(entry.manifest),
+        })
+        .collect();
+    rows.extend(mods.inactive().map(|entry| ModRow {
+        id: entry.manifest.id.clone(),
+        name: mod_name(entry.manifest),
+        version: Some(entry.manifest.version.to_string()),
+        status: match (entry.turned_off, entry.blocked_by) {
+            (true, _) => ModStatus::TurnedOff,
+            (false, Some(dependency)) => ModStatus::Waiting(dependency.to_owned()),
+            (false, None) => ModStatus::TurnedOff,
+        },
+        verification: Some(entry.verification.clone()),
+        settings: Vec::new(),
+        depends: depends(entry.manifest),
+    }));
+    rows.extend(mods.load_failures().iter().map(|failure| ModRow {
+        id: failure.id.clone(),
+        name: failure.name.clone().unwrap_or_else(|| failure.id.clone()),
+        version: failure.version.clone(),
+        status: ModStatus::Failed(failure.error.clone()),
+        verification: failure.verification.clone(),
+        settings: Vec::new(),
+        depends: Vec::new(),
+    }));
+    rows.sort_by_key(|row| row.name.to_lowercase());
+
+    let name_of = |id: &str| {
+        rows.iter()
+            .find(|row| row.id == id)
+            .map_or_else(|| id.to_owned(), |row| row.name.clone())
+    };
+    let order = |hook: Option<Hook>, ids: Vec<&str>| HookOrder {
+        hook,
+        mods: ids
+            .into_iter()
+            .map(|id| (id.to_owned(), name_of(id)))
+            .collect(),
+        customised: mods.order().overrides(hook),
+    };
+    let orders = std::iter::once(order(None, mods.lifecycle_order().collect()))
+        .chain(
+            Hook::ALL
+                .into_iter()
+                .map(|hook| order(Some(hook), mods.chain(hook).collect())),
+        )
+        .collect();
+
+    let shared_keys = shared_defaults(mods.keybinds())
+        .into_iter()
+        .flat_map(|claim| {
+            claim
+                .binds
+                .iter()
+                .filter_map(|(mod_id, keybind)| {
+                    let id = ModActionId::new(mod_id, keybind).ok()?;
+                    let others: Vec<String> = claim
+                        .binds
+                        .iter()
+                        .filter(|(other, _)| other != mod_id)
+                        .map(|(other, _)| name_of(other))
+                        .collect();
+                    Some((id, others.join(", ")))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    ModsView {
+        rows,
+        orders,
+        shared_keys,
+    }
+}
+
+/// Hands the open Mods screens a fresh view of the mods.
+pub fn sync_mod_list(core: &mut AppCore) {
+    if !core.menu.wants_mod_view() {
+        return;
+    }
+    core.menu.set_mod_view(mod_list_view(&core.mods));
+    if let Some(id) = core.menu.mod_data_wanted() {
+        let size = core.mods.data_size(&id);
+        core.menu.set_mod_data(id, size);
+    }
+}
+
+/// Carries out what the Mods screens asked for.
+pub fn apply_mod_requests(core: &mut AppCore) {
+    let requests = core.menu.take_mod_requests();
+    if requests.is_empty() {
+        return;
+    }
+    let mut notice = None;
+    for request in requests {
+        let outcome = match request {
+            ModRequest::TurnOff(id) => core
+                .mods
+                .set_turned_off(&id, true)
+                .map(|()| {
+                    unload_mod(&mut core.input, &mut core.mods, &id);
+                })
+                .map_err(|error| error.to_string()),
+            ModRequest::TurnOn(id) => core
+                .mods
+                .set_turned_off(&id, false)
+                .map(|()| {
+                    load_enabled(&mut core.input, &mut core.mods);
+                })
+                .map_err(|error| error.to_string()),
+            ModRequest::Trust(key_id) => core
+                .mods
+                .trust_key(&key_id, None)
+                .map_err(|error| error.to_string()),
+            ModRequest::Untrust(key_id) => core
+                .mods
+                .untrust_key(&key_id)
+                .map(drop)
+                .map_err(|error| error.to_string()),
+            ModRequest::Set { id, setting, value } => core
+                .mods
+                .set_setting(&id, &setting, value)
+                .map_err(|error| error.to_string()),
+            ModRequest::ClearData(id) => core
+                .mods
+                .clear_data(&id)
+                .map_err(|error| format!("The data of {id} could not be cleared: {error}")),
+            ModRequest::Move { hook, id, earlier } => core
+                .mods
+                .move_in_order(hook, &id, earlier)
+                .map(drop)
+                .map_err(|error| error.to_string()),
+            ModRequest::ResetOrder(hook) => core
+                .mods
+                .reset_order(hook)
+                .map_err(|error| error.to_string()),
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(%error, "Mods screen request failed");
+            notice = Some(error);
+        }
+    }
+    core.menu.set_mod_notice(notice);
+    sync_mod_list(core);
 }
 
 /// Unloads a mod and the mods that require it, and removes their keybinds and
