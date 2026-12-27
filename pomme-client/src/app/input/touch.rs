@@ -24,6 +24,8 @@ const LOOK_SCALE: f32 = 2.5;
 /// The share of the screen width, from the left, where a press is the stick.
 const STICK_ZONE: f32 = 0.4;
 pub const BUTTON_RADIUS: f32 = 14.0;
+/// How many mod actions get a button; the rest stay on their keys.
+pub const MAX_MOD_BUTTONS: usize = 4;
 
 /// Where the controls sit on a `width` x `height` screen at GUI scale `gs`.
 #[derive(Clone, Copy)]
@@ -31,6 +33,8 @@ pub struct TouchLayout {
     pub width: f32,
     pub height: f32,
     pub gs: f32,
+    /// How many mod action buttons are shown, at most [`MAX_MOD_BUTTONS`].
+    pub mod_actions: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,12 @@ impl TouchLayout {
         }
     }
 
+    /// The centre of the `index`th mod action button, in a column under Pause.
+    pub fn mod_button_centre(&self, index: usize) -> Vec2 {
+        let inset = 2.0 * BUTTON_RADIUS * self.gs;
+        Vec2::new(self.width - inset, inset * (2.5 + 1.5 * index as f32))
+    }
+
     /// Where the stick rests until a press places it.
     pub fn stick_home(&self) -> Vec2 {
         let inset = 1.6 * STICK_RADIUS * self.gs;
@@ -86,6 +96,11 @@ impl TouchLayout {
         TouchButton::ALL
             .into_iter()
             .find(|&b| p.distance(self.button_centre(b)) <= BUTTON_RADIUS * self.gs)
+    }
+
+    fn mod_button_at(&self, p: Vec2) -> Option<usize> {
+        (0..self.mod_actions.min(MAX_MOD_BUTTONS))
+            .find(|&index| p.distance(self.mod_button_centre(index)) <= BUTTON_RADIUS * self.gs)
     }
 
     fn hotbar_slot_at(&self, p: Vec2) -> Option<u8> {
@@ -105,6 +120,8 @@ pub enum TouchOutput {
     Use,
     /// A tap of an action's key.
     Tap(Action),
+    /// A tap of the `index`th mod action button.
+    ModAction(usize),
     Hotbar(u8),
     PointerMove(Vec2),
     PointerDown,
@@ -182,6 +199,8 @@ impl TouchControls {
                 Some(action) => (Role::Spent, vec![TouchOutput::Tap(action)]),
                 None => (Role::Jump, Vec::new()),
             }
+        } else if let Some(index) = layout.mod_button_at(p) {
+            (Role::Spent, vec![TouchOutput::ModAction(index)])
         } else if let Some(slot) = layout.hotbar_slot_at(p) {
             (Role::Spent, vec![TouchOutput::Hotbar(slot)])
         } else if p.x < layout.width * STICK_ZONE {
@@ -316,6 +335,7 @@ mod tests {
         width: 1600.0,
         height: 900.0,
         gs: 2.0,
+        mod_actions: 2,
     };
     /// Right of the stick zone, above the hotbar, away from the buttons.
     const LOOK: Vec2 = Vec2::new(1000.0, 400.0);
@@ -429,6 +449,21 @@ mod tests {
         let look = touch(&mut c, 2, TouchPhase::Moved, LOOK + Vec2::new(8.0, 0.0), t);
         assert_eq!(look, [TouchOutput::Look(Vec2::new(10.0, 0.0))]);
         assert_eq!(c.stick(), Some(Vec2::new(1.0, 0.0)));
+    }
+
+    #[test]
+    fn mod_action_buttons_fire_on_press_and_only_as_many_as_are_shown() {
+        let (mut c, t) = (TouchControls::default(), Instant::now());
+        for index in 0..2 {
+            let centre = LAYOUT.mod_button_centre(index);
+            assert_eq!(
+                touch(&mut c, 1, TouchPhase::Started, centre, t),
+                [TouchOutput::ModAction(index)]
+            );
+            assert!(touch(&mut c, 1, TouchPhase::Ended, centre, t).is_empty());
+        }
+        let hidden = LAYOUT.mod_button_centre(2);
+        assert!(touch(&mut c, 1, TouchPhase::Started, hidden, t).is_empty());
     }
 
     #[test]
