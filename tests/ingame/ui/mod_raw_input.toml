@@ -1,0 +1,37 @@
+# The observer example's raw_input hook is told of keys, the mouse and touches the harness
+# drives, as it is for a window's events, and writes each to its data folder.
+pomme_only = true
+mods = ["observer"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+key_down = { key = "key.keyboard.g" }
+
+[[step]]
+key_up = { key = "key.keyboard.g" }
+
+[[step]]
+expect = { mod_file = { mod = "observer", file = "seen.txt", contains = "KeyG" } }
+timeout_ms = 15000
+
+[[step]]
+touch = { id = 7, phase = "started", at = [120.0, 80.0] }
+
+[[step]]
+touch = { id = 7, phase = "ended", at = [120.0, 80.0] }
+
+[[step]]
+expect = { mod_file = { mod = "observer", file = "seen.txt", contains = "Touch" } }
+timeout_ms = 15000
+
+[[step]]
+mouse_down = "left"
+
+[[step]]
+mouse_up = "left"
+
+[[step]]
+expect = { mod_file = { mod = "observer", file = "seen.txt", contains = "MouseButton" } }
+timeout_ms = 15000

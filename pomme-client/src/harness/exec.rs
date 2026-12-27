@@ -4,13 +4,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pomme_item::ItemStack;
+use pomme_mods::RawEvent;
 use pomme_registry::builtin::ItemKind;
 use serde_json::{Value, json};
+use winit::dpi::PhysicalPosition;
+use winit::event::{MouseScrollDelta, TouchPhase as WinitTouchPhase};
 
 use super::protocol::{self, Command, CreativeSetSlot};
 use crate::app::core::{AppCore, set_block_and_remesh};
 use crate::app::input::{Action, InputKey};
 use crate::app::mod_block_cache::store;
+use crate::app::mod_input::{
+    RawInput, cursor_input, key_input, mouse_button_input, scroll_input, touch_input,
+};
 use crate::app::phases::AppPhase;
 use crate::app::phases::in_game::GameState;
 use crate::net::connection::ConnectionHandle;
@@ -110,7 +116,10 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
         Command::Hover(target) => hover(core, gfx, game, target),
         Command::Scroll { y } => {
             if game.gui_open() || game.options_from_game {
-                core.input.on_menu_scroll_xy(0.0, *y);
+                let input = scroll_input(MouseScrollDelta::LineDelta(0.0, *y));
+                if delivered(core, &input) {
+                    core.input.on_menu_scroll_xy(0.0, *y);
+                }
                 Ok(Value::Null)
             } else {
                 Err("scroll needs a screen open".into())
@@ -146,6 +155,7 @@ pub fn runs_anywhere(command: &Command) -> bool {
             | Command::Text { .. }
             | Command::MouseDown { .. }
             | Command::MouseUp { .. }
+            | Command::Touch(_)
             | Command::Screenshot { .. }
     )
 }
@@ -159,17 +169,26 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
                 AppPhase::InGame { game, .. } => game.wants_text_input(),
                 _ => true,
             };
-            core.input.press_key(code, press.ctrl, to_screen);
+            let modifiers = core.input.modifiers_state();
+            let down = delivered(core, &key_input(code, true, false, modifiers));
+            delivered(core, &key_input(code, false, false, modifiers));
+            if down {
+                core.input.press_key(code, press.ctrl, to_screen);
+            }
             Value::Null
         }),
         Command::KeyDown(key) | Command::KeyUp(key) => {
             keyboard_key(&key.action, &key.key).map(|code| {
                 let down = matches!(command, Command::KeyDown(_));
-                core.input.hold_key(code, down, key.repeat);
+                let modifiers = core.input.modifiers_state();
+                if delivered(core, &key_input(code, down, key.repeat, modifiers)) {
+                    core.input.hold_key(code, down, key.repeat);
+                }
                 Value::Null
             })
         }
         Command::Focus { focused } => {
+            delivered(core, &RawInput::plain(RawEvent::Focus(*focused)));
             crate::app::focus_changed(core, phase, *focused);
             Ok(Value::Null)
         }
@@ -182,7 +201,10 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
             .ok_or_else(|| "no window yet".to_owned())
             .map(|gfx| {
                 let gs = gui_scale(core, gfx);
-                core.input.on_cursor_moved(at[0] * gs, at[1] * gs);
+                let (x, y) = (at[0] * gs, at[1] * gs);
+                if delivered(core, &cursor_input(f64::from(x), f64::from(y))) {
+                    core.input.on_cursor_moved(x, y);
+                }
                 Value::Null
             }),
         Command::CursorToButton { label } => super::buttons::find(label)
@@ -192,7 +214,20 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
                 Value::Null
             }),
         Command::Text { text } => {
-            core.input.type_text(text.clone());
+            if core.input.raw_gate.delivers_text(&mut core.mods, text) {
+                core.input.type_text(text.clone());
+            }
+            Ok(Value::Null)
+        }
+        Command::Touch(touch) => {
+            let phase = match touch.phase {
+                protocol::TouchPhase::Started => WinitTouchPhase::Started,
+                protocol::TouchPhase::Moved => WinitTouchPhase::Moved,
+                protocol::TouchPhase::Ended => WinitTouchPhase::Ended,
+                protocol::TouchPhase::Cancelled => WinitTouchPhase::Cancelled,
+            };
+            let at = PhysicalPosition::new(touch.at[0], touch.at[1]);
+            delivered(core, &touch_input(touch.id, phase, at));
             Ok(Value::Null)
         }
         Command::MouseDown { button } | Command::MouseUp { button } => {
@@ -201,7 +236,10 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
             } else {
                 winit::event::ElementState::Released
             };
-            core.input.harness_mouse_button((*button).into(), state);
+            let button = (*button).into();
+            if delivered(core, &mouse_button_input(button, state)) {
+                core.input.harness_mouse_button(button, state);
+            }
             Ok(Value::Null)
         }
         Command::Screenshot { path, keep_chat } => {
@@ -221,6 +259,12 @@ fn run_anywhere(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> 
         }
         _ => unreachable!("runs_anywhere lists the commands run here"),
     })
+}
+
+/// Whether the game handles `input` once the mods that want raw input have
+/// seen it, as for a window event.
+fn delivered(core: &mut AppCore, input: &RawInput) -> bool {
+    core.input.raw_gate.delivers(&mut core.mods, input)
 }
 
 fn to_value(value: impl serde::Serialize) -> Result<Value, String> {

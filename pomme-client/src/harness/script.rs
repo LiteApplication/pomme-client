@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pomme_dirs::MOD_DATA_DIR;
 use serde::{Deserialize, Serialize};
 
 use super::exec::{self, Outcome};
@@ -73,6 +74,7 @@ struct StepFile {
     modifiers: Option<protocol::Modifiers>,
     mouse_down: Option<Mouse>,
     mouse_up: Option<Mouse>,
+    touch: Option<protocol::Touch>,
     press: Option<protocol::Press>,
     key_down: Option<protocol::Key>,
     key_up: Option<protocol::Key>,
@@ -136,6 +138,7 @@ enum Expect {
     Chat(ChatExpect),
     ChatAbsent(ChatAbsentExpect),
     Recipes(RecipesExpect),
+    ModFile(ModFileExpect),
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -380,6 +383,22 @@ struct ChatExpect {
     chat: String,
 }
 
+/// A file in a mod's data folder, read as text, that holds `contains`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModFileExpect {
+    mod_file: ModFileFields,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModFileFields {
+    #[serde(rename = "mod")]
+    mod_id: String,
+    file: String,
+    contains: String,
+}
+
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatAbsentExpect {
@@ -427,7 +446,7 @@ impl Step {
             Step::Run(command) => exec::runs_anywhere(command),
             Step::Wait(_)
             | Step::Screenshot { .. }
-            | Step::Expect(Expect::Screen(_) | Expect::Button(_), _) => true,
+            | Step::Expect(Expect::Screen(_) | Expect::Button(_) | Expect::ModFile(_), _) => true,
             _ => false,
         }
     }
@@ -463,6 +482,9 @@ impl StepFile {
         }
         if let Some(button) = self.mouse_up {
             steps.push(Step::Run(Command::MouseUp { button }));
+        }
+        if let Some(touch) = self.touch {
+            steps.push(Step::Run(Command::Touch(touch)));
         }
         if let Some(press) = self.press {
             steps.push(Step::Run(Command::Press(press)));
@@ -931,6 +953,18 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             || format!("{} on {seen}, address {field:?}", exec::phase_name(phase)),
         );
     }
+    if let Expect::ModFile(ModFileExpect { mod_file }) = expect {
+        let path = core
+            .data_dirs
+            .game_dir
+            .join(MOD_DATA_DIR)
+            .join(&mod_file.mod_id)
+            .join(&mod_file.file);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        return ensure(text.contains(mod_file.contains.as_str()), || {
+            format!("{} holds {text:?}", path.display())
+        });
+    }
     if let Expect::Button(ButtonExpect { button }) = expect {
         return ensure(super::buttons::find(button).is_some(), || {
             format!("no button {button:?} on screen")
@@ -940,7 +974,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
         return Err(format!("not in game ({})", exec::phase_name(phase)));
     };
     match expect {
-        Expect::Screen(_) | Expect::Button(_) => {
+        Expect::Screen(_) | Expect::Button(_) | Expect::ModFile(_) => {
             unreachable!("checked before the in-game gate")
         }
         Expect::Slot(SlotExpect {
@@ -1463,6 +1497,27 @@ wait_ms = 1"
                 .unwrap()
                 .deterministic
         );
+    }
+
+    #[test]
+    fn a_touch_and_a_mod_file_check_parse_and_run_outside_a_world() {
+        let steps = parse(
+            "[[step]]
+touch = { id = 3, phase = \"started\", at = [10.0, 20.5] }
+[[step]]
+expect = { mod_file = { mod = \"observer\", file = \"seen.txt\", contains = \"Touch\" } }",
+        )
+        .unwrap()
+        .steps;
+        assert_eq!(
+            steps[0],
+            Step::Run(Command::Touch(protocol::Touch {
+                id: 3,
+                phase: protocol::TouchPhase::Started,
+                at: [10.0, 20.5],
+            }))
+        );
+        assert!(steps.iter().all(Step::runs_anywhere));
     }
 
     #[test]
