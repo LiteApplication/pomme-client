@@ -171,5 +171,10 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
             Ok((store.data().settings.get(&id).map(WireSetting::from),))
         },
     )?;
+    linker
+        .instance(&interface("player"))?
+        .func_wrap("get", |store: StoreContextMut<'_, ModState>, (): ()| {
+            Ok((store.data().player.clone(),))
+        })?;
     Ok(())
 }
