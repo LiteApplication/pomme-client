@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use pomme_mods::{
-    Access, Capability, CapabilityStatus, GrantState, Hook, InvalidSignature, SettingDecl,
-    SettingKind, SettingValue, Verification,
+    Access, CallStats, Capability, CapabilityStatus, GrantState, Hook, InvalidSignature,
+    SettingDecl, SettingKind, SettingValue, Verification,
 };
 
 use super::*;
@@ -22,12 +22,18 @@ const FIELD_H: f32 = 15.0;
 const REORDER_BTN_W: f32 = 40.0;
 const SCROLLBAR_OFFSET: f32 = 170.0;
 const DATA_REFRESH: Duration = Duration::from_secs(1);
+const KEY_LABEL: &str = "\u{0}key-label";
+const KEY_LABEL_LENGTH: usize = 64;
+const PIN_BTN_W: f32 = 50.0;
+const SHOWN_TIMINGS: usize = 8;
 const CLEAR_DATA: &str = "Clear data";
 const CONFIRM_CLEAR_DATA: &str = "Click again to clear data";
 
 const GREEN: [f32; 4] = common::rgb(0x55ff55);
 const YELLOW: [f32; 4] = common::rgb(0xffff55);
 const RED: [f32; 4] = common::rgb(0xff5555);
+const TRUST_TIP: &str =
+    "Marks every mod signed with this key as Trusted. Saved in trusted-keys.json.";
 pub(super) const SHARED_KEY_STRIPE: [f32; 4] = common::rgb(0xffaa00);
 
 #[derive(Clone, PartialEq)]
@@ -52,6 +58,7 @@ pub(crate) struct ModRow {
     pub capabilities: Vec<CapabilityStatus>,
     pub reload_error: Option<String>,
     pub block_problems: Vec<String>,
+    pub timings: Vec<(String, CallStats)>,
 }
 
 #[derive(Clone)]
@@ -66,6 +73,7 @@ pub(crate) struct ModsView {
     pub rows: Vec<ModRow>,
     pub orders: Vec<HookOrder>,
     pub shared_keys: Vec<(ModActionId, String)>,
+    pub pinned: Vec<String>,
     /// The mods that are on and need a companion server, which singleplayer
     /// does not have.
     pub needs_server: Vec<String>,
@@ -75,7 +83,10 @@ pub(crate) struct ModsView {
 pub(crate) enum ModRequest {
     TurnOff(String),
     TurnOn(String),
-    Trust(String),
+    Trust {
+        key_id: String,
+        label: Option<String>,
+    },
     Untrust(String),
     Set {
         id: String,
@@ -100,6 +111,10 @@ pub(crate) enum ModRequest {
         earlier: bool,
     },
     ResetOrder(Option<Hook>),
+    Pin {
+        id: String,
+        pinned: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -109,8 +124,21 @@ pub(super) enum ModAction {
     Order,
     Folder,
     Request(ModRequest),
-    Slide { id: String, setting: String },
-    EditText { id: String, setting: String },
+    Slide {
+        id: String,
+        setting: String,
+    },
+    EditText {
+        id: String,
+        setting: String,
+    },
+    EditKeyLabel(String),
+    SaveText {
+        id: String,
+        setting: String,
+        value: SettingValue,
+    },
+    StopEditing,
     ResetSettings(String),
     ArmClear(String),
 }
@@ -136,6 +164,8 @@ pub(super) enum FormRow {
         label: String,
         up: Option<ModAction>,
         down: Option<ModAction>,
+        pinned: bool,
+        pin: ModAction,
     },
 }
 
@@ -176,6 +206,12 @@ impl ModsUi {
         self.editing = None;
         self.armed_clear = None;
         self.notice = None;
+    }
+
+    fn editing_is(&self, id: &str, setting: &str) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|(editing, what)| editing == id && what == setting)
     }
 
     fn row(&self, id: &str) -> Option<&ModRow> {
@@ -331,6 +367,16 @@ fn status_label(status: &ModStatus) -> (String, [f32; 4]) {
         ModStatus::Refused(check) => (format!("Refused for this connection: {check}"), RED),
         ModStatus::Failed(error) => (format!("Failed to load: {error}"), RED),
     }
+}
+
+fn timing_label(label: &str, stats: &CallStats) -> String {
+    let millis = |duration: Duration| format!("{:.2} ms", duration.as_secs_f64() * 1000.0);
+    format!(
+        "{label}: {} calls, mean {}, max {}",
+        stats.calls,
+        millis(stats.mean()),
+        millis(stats.max)
+    )
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -496,7 +542,20 @@ impl MainMenu {
             }
             ModAction::Request(request) => {
                 self.mods.armed_clear = None;
+                if matches!(request, ModRequest::Trust { .. }) {
+                    self.stop_editing();
+                }
                 self.mods.requests.push(request);
+            }
+            ModAction::SaveText { id, setting, value } => {
+                self.stop_editing();
+                self.mods
+                    .requests
+                    .push(ModRequest::Set { id, setting, value });
+            }
+            ModAction::StopEditing => self.stop_editing(),
+            ModAction::EditKeyLabel(id) => {
+                self.start_editing(id, KEY_LABEL, KEY_LABEL_LENGTH, "", text_width_fn, gs);
             }
             ModAction::Slide { .. } => {}
             ModAction::EditText { id, setting } => {
@@ -511,15 +570,7 @@ impl MainMenu {
                         _ => None,
                     });
                 if let Some((max_length, text)) = current {
-                    self.unfocus_current_field();
-                    self.mods.text = TextFieldState::new(max_length);
-                    let inner_w = (ROW_W - 8.0) * gs;
-                    self.mods.text.set_value(&text, inner_w, &|s| {
-                        text_width_fn(s, common::FONT_SIZE * gs)
-                    });
-                    self.mods.text.set_focused(true);
-                    self.focused_field = Some(0);
-                    self.mods.editing = Some((id, setting));
+                    self.start_editing(id, &setting, max_length, &text, text_width_fn, gs);
                 }
             }
             ModAction::ResetSettings(id) => {
@@ -547,6 +598,32 @@ impl MainMenu {
                 }
             }
         }
+    }
+
+    fn start_editing(
+        &mut self,
+        id: String,
+        setting: &str,
+        max_length: usize,
+        text: &str,
+        text_width_fn: common::TextWidthFn,
+        gs: f32,
+    ) {
+        self.unfocus_current_field();
+        self.mods.text = TextFieldState::new(max_length);
+        let inner_w = (ROW_W - 8.0) * gs;
+        self.mods
+            .text
+            .set_value(text, inner_w, &|s| text_width_fn(s, common::FONT_SIZE * gs));
+        self.mods.text.set_focused(true);
+        self.focused_field = Some(0);
+        self.mods.editing = Some((id, setting.to_owned()));
+    }
+
+    fn stop_editing(&mut self) {
+        self.unfocus_current_field();
+        self.focused_field = None;
+        self.mods.editing = None;
     }
 
     fn slide_mod_setting(&mut self, id: &str, setting: &str, fraction: f32) {
@@ -724,28 +801,71 @@ impl MainMenu {
                     ModRequest::Untrust(key_id.to_owned()),
                 )
             } else {
-                ("Trust signing key", ModRequest::Trust(key_id.to_owned()))
+                (
+                    "Trust signing key",
+                    ModRequest::Trust {
+                        key_id: key_id.to_owned(),
+                        label: None,
+                    },
+                )
             };
             rows.push(FormRow::Text(format!("Signing key: {key_id}"), COL_DIM));
-            rows.push(FormRow::Button {
-                label: label.to_owned(),
-                enabled: true,
-                tip: Some(
-                    "Marks every mod signed with this key as Trusted. Saved in trusted-keys.json."
-                        .to_owned(),
-                ),
-                action: ModAction::Request(request),
-            });
+            let naming = !trusted && self.mods.editing_is(&id, KEY_LABEL);
+            if naming {
+                let typed = self.mods.text.value().trim().to_owned();
+                rows.push(FormRow::Text(
+                    "Name for this key (optional)".to_owned(),
+                    WHITE,
+                ));
+                rows.push(FormRow::Field);
+                rows.push(FormRow::Button {
+                    label: label.to_owned(),
+                    enabled: true,
+                    tip: Some(TRUST_TIP.to_owned()),
+                    action: ModAction::Request(ModRequest::Trust {
+                        key_id: key_id.to_owned(),
+                        label: Some(typed).filter(|typed| !typed.is_empty()),
+                    }),
+                });
+                rows.push(FormRow::Button {
+                    label: "Cancel".to_owned(),
+                    enabled: true,
+                    tip: None,
+                    action: ModAction::StopEditing,
+                });
+            } else {
+                rows.push(FormRow::Button {
+                    label: if trusted {
+                        label.to_owned()
+                    } else {
+                        format!("{label}...")
+                    },
+                    enabled: true,
+                    tip: Some(TRUST_TIP.to_owned()),
+                    action: if trusted {
+                        ModAction::Request(request)
+                    } else {
+                        ModAction::EditKeyLabel(id.clone())
+                    },
+                });
+            }
         }
 
         rows.extend(permission_rows(&id, &row.capabilities));
 
+        if !row.timings.is_empty() {
+            rows.push(FormRow::Heading("Calls since the game started".to_owned()));
+            for (label, stats) in row.timings.iter().take(SHOWN_TIMINGS) {
+                rows.push(FormRow::Text(timing_label(label, stats), COL_DIM));
+            }
+        }
+
         let has_settings = !row.settings.is_empty();
         rows.push(FormRow::Button {
             label: "Settings...".to_owned(),
-            enabled: has_settings && row.status == ModStatus::Running,
+            enabled: has_settings,
             tip: Some(if has_settings {
-                "Settings can be changed while the mod runs.".to_owned()
+                "Settings can be changed whether the mod runs or not.".to_owned()
             } else {
                 "This mod has no settings.".to_owned()
             }),
@@ -806,7 +926,7 @@ impl MainMenu {
             self.set_screen(Screen::OptionsMods, key_bindings);
             return empty_result();
         };
-        if row.status != ModStatus::Running {
+        if row.settings.is_empty() {
             self.set_screen(Screen::OptionsModDetail(id), key_bindings);
             return empty_result();
         }
@@ -867,6 +987,22 @@ impl MainMenu {
                     if editing.as_deref() == Some(decl.id.as_str()) {
                         rows.push(FormRow::Text(decl.label().to_owned(), WHITE));
                         rows.push(FormRow::Field);
+                        rows.push(FormRow::Button {
+                            label: "Save".to_owned(),
+                            enabled: true,
+                            tip: None,
+                            action: ModAction::SaveText {
+                                id: id.clone(),
+                                setting: decl.id.clone(),
+                                value: SettingValue::Text(self.mods.text.value().to_owned()),
+                            },
+                        });
+                        rows.push(FormRow::Button {
+                            label: "Cancel".to_owned(),
+                            enabled: true,
+                            tip: Some("Keeps the value the mod has now.".to_owned()),
+                            action: ModAction::StopEditing,
+                        });
                     } else {
                         rows.push(FormRow::Button {
                             label,
@@ -896,7 +1032,7 @@ impl MainMenu {
         }
 
         let title = format!("{} settings", row.name);
-        let result = self.mod_form(
+        self.mod_form(
             sw,
             sh,
             input,
@@ -904,25 +1040,9 @@ impl MainMenu {
             key_bindings,
             &title,
             rows,
-            Screen::OptionsModDetail(id.clone()),
+            Screen::OptionsModDetail(id),
             None,
-        );
-        if let Some(setting) = editing {
-            let typed = self.mods.text.value().to_owned();
-            let current = row
-                .settings
-                .iter()
-                .find(|(decl, _)| decl.id == setting)
-                .map(|(_, value)| value);
-            if current != Some(&SettingValue::Text(typed.clone())) {
-                self.mods.requests.push(ModRequest::Set {
-                    id,
-                    setting,
-                    value: SettingValue::Text(typed),
-                });
-            }
-        }
-        result
+        )
     }
 
     pub(super) fn build_mod_order(
@@ -951,7 +1071,13 @@ impl MainMenu {
                         earlier,
                     }))
                 };
+                let pinned = self.mods.view.pinned.contains(id);
                 rows.push(FormRow::Reorder {
+                    pinned,
+                    pin: ModAction::Request(ModRequest::Pin {
+                        id: id.clone(),
+                        pinned: !pinned,
+                    }),
                     label: format!("{}. {name}", at + 1),
                     up: request(true).filter(|_| at > 0),
                     down: request(false).filter(|_| at < last),
@@ -1243,7 +1369,13 @@ impl MainMenu {
                         text_width_fn,
                     );
                 }
-                FormRow::Reorder { label, up, down } => {
+                FormRow::Reorder {
+                    label,
+                    up,
+                    down,
+                    pinned,
+                    pin,
+                } => {
                     elements.push(MenuElement::Text {
                         x,
                         y: y + (h - fs) / 2.0,
@@ -1255,7 +1387,14 @@ impl MainMenu {
                     let button_w = REORDER_BTN_W * gs;
                     let down_x = x + w - button_w;
                     let up_x = down_x - ROW_GAP * gs - button_w;
-                    for (bx, text, action) in [(up_x, "Up", up), (down_x, "Down", down)] {
+                    let pin_w = PIN_BTN_W * gs;
+                    let pin_x = up_x - ROW_GAP * gs - pin_w;
+                    let pin_label = if pinned { "Pinned" } else { "Pin" };
+                    for (bx, bw, text, action) in [
+                        (pin_x, pin_w, pin_label, Some(pin)),
+                        (up_x, button_w, "Up", up),
+                        (down_x, button_w, "Down", down),
+                    ] {
                         if push_button_f(
                             &mut elements,
                             ctx,
@@ -1264,7 +1403,7 @@ impl MainMenu {
                             row_clicked,
                             bx,
                             y,
-                            button_w,
+                            bw,
                             h,
                             gs,
                             text,
@@ -1410,6 +1549,7 @@ mod tests {
             capabilities: Vec::new(),
             reload_error: None,
             block_problems: Vec::new(),
+            timings: Vec::new(),
         }
     }
 
@@ -1427,6 +1567,20 @@ mod tests {
             },
         };
         (decl, SettingValue::Int(value))
+    }
+
+    fn click_on(result: &MainMenuResult, label: &str) -> MenuInput {
+        let (x, y, scale) = result
+            .elements
+            .iter()
+            .find_map(|element| match element {
+                MenuElement::Text {
+                    x, y, text, scale, ..
+                } if text.starts_with(label) => Some((*x, *y, *scale)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text starting with {label:?}"));
+        click_at(x, y + scale / 2.0)
     }
 
     fn requests(menu: &mut MainMenu) -> Vec<ModRequest> {
@@ -1517,14 +1671,27 @@ mod tests {
             vec![ModRequest::Reload("alpha".to_owned())]
         );
 
+        let page = frame(&mut menu, &mut key_bindings, &MenuInput::default());
         frame(
             &mut menu,
             &mut key_bindings,
-            &click_at(400.0, WIDE_ROW_Y + 2.0 * (24.0 + 10.0)),
+            &click_on(&page, "Trust signing key"),
+        );
+        assert!(requests(&mut menu).is_empty());
+        let shown = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(texts(&shown).contains(&"Name for this key (optional)"));
+        assert!(menu.mods.editing_is("alpha", KEY_LABEL));
+        frame(
+            &mut menu,
+            &mut key_bindings,
+            &click_on(&shown, "Trust signing key"),
         );
         assert_eq!(
             requests(&mut menu),
-            vec![ModRequest::Trust("key1".to_owned())]
+            vec![ModRequest::Trust {
+                key_id: "key1".to_owned(),
+                label: None,
+            }]
         );
     }
 
@@ -1715,17 +1882,102 @@ mod tests {
     }
 
     #[test]
-    fn settings_of_a_mod_that_is_not_running_are_not_shown() {
+    fn settings_of_a_mod_that_is_turned_off_are_shown_and_a_mod_without_any_goes_back() {
         let mut row = mod_row("alpha", ModStatus::TurnedOff, Verification::Unsigned);
-        row.settings = vec![int_setting(0)];
+        row.settings = vec![int_setting(3)];
+        let view = ModsView {
+            rows: vec![
+                row,
+                mod_row("beta", ModStatus::Running, Verification::Unsigned),
+            ],
+            ..Default::default()
+        };
+        let (mut menu, mut key_bindings) =
+            menu_on(Screen::OptionsModSettings("alpha".to_owned()), view);
+        let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(matches!(&menu.screen, Screen::OptionsModSettings(id) if id == "alpha"));
+        assert!(texts(&result).iter().any(|text| text.starts_with("Range")));
+        menu.screen = Screen::OptionsModSettings("beta".to_owned());
+        frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(matches!(&menu.screen, Screen::OptionsModDetail(id) if id == "beta"));
+    }
+
+    #[test]
+    fn the_detail_screen_lists_the_calls_of_a_running_mod() {
+        let mut row = mod_row("alpha", ModStatus::Running, Verification::Unsigned);
+        row.timings = vec![(
+            "hud".to_owned(),
+            CallStats {
+                calls: 4,
+                total: Duration::from_millis(8),
+                max: Duration::from_millis(3),
+            },
+        )];
+        let view = ModsView {
+            rows: vec![row],
+            ..Default::default()
+        };
+        let (mut menu, mut key_bindings) =
+            menu_on(Screen::OptionsModDetail("alpha".to_owned()), view);
+        let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        assert!(texts(&result).contains(&"hud: 4 calls, mean 2.00 ms, max 3.00 ms"));
+    }
+
+    fn string_setting(value: &str) -> (SettingDecl, SettingValue) {
+        let decl = SettingDecl {
+            id: "name".to_owned(),
+            label: Some("Name".to_owned()),
+            category: None,
+            description: None,
+            kind: SettingKind::String {
+                default: String::new(),
+                max_length: 16,
+            },
+        };
+        (decl, SettingValue::Text(value.to_owned()))
+    }
+
+    #[test]
+    fn a_string_setting_is_saved_only_by_save_and_cancel_keeps_the_old_value() {
+        let mut row = mod_row("alpha", ModStatus::Running, Verification::Unsigned);
+        row.settings = vec![string_setting("old")];
         let view = ModsView {
             rows: vec![row],
             ..Default::default()
         };
         let (mut menu, mut key_bindings) =
             menu_on(Screen::OptionsModSettings("alpha".to_owned()), view);
+        let page = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+        frame(&mut menu, &mut key_bindings, &click_on(&page, "Name"));
+        assert!(menu.mods.editing_is("alpha", "name"));
         frame(&mut menu, &mut key_bindings, &MenuInput::default());
-        assert!(matches!(&menu.screen, Screen::OptionsModDetail(id) if id == "alpha"));
+        assert!(requests(&mut menu).is_empty());
+        menu.handle_mod_action(
+            ModAction::StopEditing,
+            &key_bindings,
+            &|_: &str, _: f32| 0.0,
+            1.0,
+        );
+        assert!(menu.mods.editing.is_none());
+        assert!(requests(&mut menu).is_empty());
+        menu.handle_mod_action(
+            ModAction::SaveText {
+                id: "alpha".to_owned(),
+                setting: "name".to_owned(),
+                value: SettingValue::Text("new".to_owned()),
+            },
+            &key_bindings,
+            &|_: &str, _: f32| 0.0,
+            1.0,
+        );
+        assert_eq!(
+            requests(&mut menu),
+            vec![ModRequest::Set {
+                id: "alpha".to_owned(),
+                setting: "name".to_owned(),
+                value: SettingValue::Text("new".to_owned()),
+            }]
+        );
     }
 
     #[test]
@@ -1756,6 +2008,33 @@ mod tests {
         assert_eq!(
             requests(&mut menu),
             vec![ModRequest::ResetOrder(Some(Hook::Hud))]
+        );
+    }
+
+    #[test]
+    fn the_order_screen_pins_and_unpins_a_mod() {
+        let order = HookOrder {
+            hook: Some(Hook::Hud),
+            mods: vec![
+                ("alpha".to_owned(), "ALPHA".to_owned()),
+                ("beta".to_owned(), "BETA".to_owned()),
+            ],
+            customised: false,
+        };
+        let view = ModsView {
+            orders: vec![order],
+            pinned: vec!["alpha".to_owned()],
+            ..Default::default()
+        };
+        let (mut menu, mut key_bindings) = menu_on(Screen::OptionsModOrder, view);
+        let result = frame(&mut menu, &mut key_bindings, &click_at(430.0, 70.0));
+        assert!(texts(&result).contains(&"Pinned"));
+        assert_eq!(
+            requests(&mut menu),
+            vec![ModRequest::Pin {
+                id: "alpha".to_owned(),
+                pinned: false,
+            }]
         );
     }
 
