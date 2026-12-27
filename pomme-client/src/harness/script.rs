@@ -122,6 +122,7 @@ enum Expect {
     Player(PlayerExpect),
     Hud(HudExpect),
     Sound(SoundExpect),
+    SoundAbsent(SoundAbsentExpect),
     Block(BlockExpect),
     Biome(BiomeExpect),
     Terrain(TerrainExpect),
@@ -133,6 +134,7 @@ enum Expect {
     List(ListExpect),
     Advancement(AdvancementExpect),
     Chat(ChatExpect),
+    ChatAbsent(ChatAbsentExpect),
     Recipes(RecipesExpect),
 }
 
@@ -201,6 +203,13 @@ struct PlayerExpect {
 #[serde(deny_unknown_fields)]
 struct SoundExpect {
     sound: String,
+}
+
+/// A sound event that is not among the ones played recently.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SoundAbsentExpect {
+    sound_absent: String,
 }
 
 /// The HUD text; each field is checked when given.
@@ -369,6 +378,12 @@ struct AdvancementExpect {
 #[serde(deny_unknown_fields)]
 struct ChatExpect {
     chat: String,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAbsentExpect {
+    chat_absent: String,
 }
 
 /// The recipe book; each field is checked when given.
@@ -1055,6 +1070,12 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
                 format!("{sound} not played; recent: {recent:?}")
             })
         }
+        Expect::SoundAbsent(SoundAbsentExpect { sound_absent }) => {
+            let recent = core.audio.recent_sounds();
+            ensure(!recent.contains(sound_absent), || {
+                format!("{sound_absent} was played; recent: {recent:?}")
+            })
+        }
         Expect::Hud(HudExpect { hud: want }) => {
             let seen = protocol::hud(game);
             let shown = |text: &Option<String>| text.as_deref().unwrap_or("").to_owned();
@@ -1187,6 +1208,13 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
                 .any(|line| line.contains(chat.as_str())),
             || format!("no chat line containing {chat:?}"),
         ),
+        Expect::ChatAbsent(ChatAbsentExpect { chat_absent }) => ensure(
+            !game
+                .chat
+                .message_texts()
+                .any(|line| line.contains(chat_absent.as_str())),
+            || format!("a chat line contains {chat_absent:?}"),
+        ),
         Expect::Recipes(RecipesExpect { recipes: want }) => {
             let known = game.recipe_book.known_in_vanilla_order().len();
             let highlighted = game.recipe_book.highlight.len();
@@ -1300,10 +1328,24 @@ wait_ms = 1"
             [[step]]
             screenshot = "chat"
             keep_chat = true
+            [[step]]
+            expect = { chat_absent = "forbidden" }
+            [[step]]
+            expect = { sound_absent = "block.note_block.harp" }
             "#,
         )
         .unwrap();
-        assert_eq!(steps.len(), 25);
+        assert_eq!(steps.len(), 27);
+        assert!(matches!(
+            &steps[25],
+            Step::Expect(Expect::ChatAbsent(ChatAbsentExpect { chat_absent }), _)
+                if chat_absent == "forbidden"
+        ));
+        assert!(matches!(
+            &steps[26],
+            Step::Expect(Expect::SoundAbsent(SoundAbsentExpect { sound_absent }), _)
+                if sound_absent == "block.note_block.harp"
+        ));
         assert_eq!(steps[23], Step::Run(Command::Focus { focused: false }));
         assert!(steps.contains(&Step::Screenshot {
             name: "inventory".into(),

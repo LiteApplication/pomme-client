@@ -1,3 +1,5 @@
+#![allow(dead_code, reason = "each test file uses part of this module")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +34,6 @@ pub fn build(example: &str, features: &str) -> PathBuf {
 }
 
 pub struct Installed {
-    #[allow(dead_code, reason = "only the tests that read the profile use it")]
     pub dir: TempDir,
     pub host: ModHost,
 }
