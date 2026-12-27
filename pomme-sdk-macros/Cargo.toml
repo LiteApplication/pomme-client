@@ -1,0 +1,16 @@
+[package]
+name = "pomme-sdk-macros"
+description = "Proc macros of the Pomme mod SDK: mod_main!, #[hook] and #[lifecycle]."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+pomme-mods = { path = "../pomme-mods", default-features = false }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "freecam",
+  "version": "1.0.0",
+  "name": "Freecam",
+  "depends": { "pomme-api": "1.*" },
+  "wasm": "mod.wasm",
+  "hooks": ["build_view", "filter_input"],
+  "keybinds": [
+    { "id": "toggle", "default": "F6", "category": "freecam" }
+  ]
+}

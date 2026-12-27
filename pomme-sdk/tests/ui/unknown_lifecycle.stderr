@@ -1,0 +1,5 @@
+error: unknown lifecycle event tick, expected one of register, unload, tick_start, tick_end, join, disconnect, resources_reloaded, config_changed
+ --> tests/ui/unknown_lifecycle.rs:5:13
+  |
+5 | #[lifecycle(tick)]
+  |             ^^^^
