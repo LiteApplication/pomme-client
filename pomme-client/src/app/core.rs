@@ -24,7 +24,7 @@ use crate::app::input::{
     Action, InputFrame, InputState, PlayerInputState, serverbound_player_input,
 };
 use crate::app::level_load::ReadyInputs;
-use crate::app::mod_blocks::ModBlocks;
+use crate::app::mod_blocks::{ModBlocks, apply_block_bindings};
 use crate::app::mod_host::ModReloads;
 use crate::app::mod_hud::ModSprites;
 use crate::app::phases::in_game::{GameState, root_vehicle};
@@ -4503,6 +4503,7 @@ impl AppCore {
             self.start_next_server_pack();
         }
 
+        apply_block_bindings(&mut self.mods, &self.block_definitions, game);
         crate::app::mod_block_cache::run(&mut self.mods, game, &mut priority_remesh);
         let player_chunk = game.player_chunk();
         enqueue_edits(game, &priority_remesh);

@@ -1,0 +1,188 @@
+//! The registry import of bridge mods: a bridge learns from its loader's own
+//! packets which state ids a server gave the blocks of a content mod, and
+//! binds them here. The host compares the server's property layout with the
+//! one the mod declared before the client uses the ids.
+
+use wasmtime::StoreContextMut;
+use wasmtime::component::{ComponentType, Lift, Linker, Lower};
+
+use crate::blocks::BlockProperty;
+use crate::host::{ModState, interface};
+
+const MAX_QUEUED_BINDINGS: usize = 8192;
+
+/// A block of a content mod and where a server numbers its states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockBinding {
+    /// `<mod id>:<block id>`.
+    pub block: String,
+    pub first_state: u32,
+    /// The server's properties of the block, with their values, in the
+    /// order its states are numbered.
+    pub properties: Vec<(String, Vec<String>)>,
+}
+
+#[derive(ComponentType, Lift, Lower, Debug, Clone, Copy, PartialEq, Eq)]
+#[component(enum)]
+#[repr(u8)]
+pub(crate) enum BindError {
+    #[component(name = "not-a-bridge")]
+    NotABridge,
+    #[component(name = "full")]
+    Full,
+}
+
+/// The bindings a bridge made since the client last took them.
+#[derive(Default)]
+pub(crate) struct ModBindings {
+    bridge: bool,
+    queued: Vec<BlockBinding>,
+}
+
+impl ModBindings {
+    pub(crate) fn new(bridge: bool) -> Self {
+        Self {
+            bridge,
+            queued: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, binding: BlockBinding) -> Result<(), BindError> {
+        if !self.bridge {
+            return Err(BindError::NotABridge);
+        }
+        if self.queued.len() >= MAX_QUEUED_BINDINGS {
+            return Err(BindError::Full);
+        }
+        self.queued.push(binding);
+        Ok(())
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<BlockBinding> {
+        std::mem::take(&mut self.queued)
+    }
+}
+
+/// How the server's properties differ from the declared ones, or none when
+/// they are the same names with the same values in the same order.
+#[must_use]
+pub fn layout_difference(
+    declared: &[BlockProperty],
+    server: &[(String, Vec<String>)],
+) -> Option<String> {
+    let same = declared.len() == server.len()
+        && declared
+            .iter()
+            .zip(server)
+            .all(|(own, (name, values))| own.name == *name && own.values == *values);
+    (!same).then(|| {
+        format!(
+            "the server numbers its states by {}, the mod declares {}",
+            describe(
+                server
+                    .iter()
+                    .map(|(name, values)| (name.as_str(), values.as_slice()))
+            ),
+            describe(
+                declared
+                    .iter()
+                    .map(|own| (own.name.as_str(), own.values.as_slice()))
+            ),
+        )
+    })
+}
+
+fn describe<'a>(properties: impl Iterator<Item = (&'a str, &'a [String])>) -> String {
+    let parts: Vec<String> = properties
+        .map(|(name, values)| format!("{name} [{}]", values.join(", ")))
+        .collect();
+    if parts.is_empty() {
+        "no properties".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<()> {
+    let mut registry = linker.instance(&interface("registry"))?;
+    registry.func_wrap(
+        "bind-block",
+        |mut store: StoreContextMut<'_, ModState>,
+         (block, first_state, properties): (String, u32, Vec<(String, Vec<String>)>)| {
+            let binding = BlockBinding {
+                block,
+                first_state,
+                properties,
+            };
+            Ok((store.data_mut().bindings.bind(binding),))
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn declared() -> Vec<BlockProperty> {
+        vec![
+            BlockProperty {
+                name: "axis".into(),
+                values: vec!["x".into(), "y".into(), "z".into()],
+            },
+            BlockProperty {
+                name: "lit".into(),
+                values: vec!["true".into(), "false".into()],
+            },
+        ]
+    }
+
+    fn server(properties: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        properties
+            .iter()
+            .map(|(name, values)| {
+                (
+                    (*name).to_owned(),
+                    values.iter().map(|value| (*value).to_owned()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_same_names_values_and_order_are_the_same_layout() {
+        let same = server(&[("axis", &["x", "y", "z"]), ("lit", &["true", "false"])]);
+        assert_eq!(layout_difference(&declared(), &same), None);
+        assert_eq!(layout_difference(&[], &[]), None);
+    }
+
+    #[test]
+    fn a_different_order_value_or_property_is_named() {
+        let swapped = server(&[("lit", &["true", "false"]), ("axis", &["x", "y", "z"])]);
+        let reordered = server(&[("axis", &["z", "y", "x"]), ("lit", &["true", "false"])]);
+        let fewer = server(&[("axis", &["x", "y", "z"])]);
+        for given in [swapped, reordered, fewer] {
+            assert!(layout_difference(&declared(), &given).is_some());
+        }
+        let message = layout_difference(&declared(), &[]).unwrap();
+        assert!(message.contains("no properties") && message.contains("axis [x, y, z]"));
+    }
+
+    #[test]
+    fn only_a_bridge_binds_and_the_queue_is_bounded() {
+        let binding = |n: u32| BlockBinding {
+            block: "pipes:pipe".into(),
+            first_state: n,
+            properties: Vec::new(),
+        };
+        let mut plain = ModBindings::new(false);
+        assert_eq!(plain.bind(binding(1)), Err(BindError::NotABridge));
+        let mut bridge = ModBindings::new(true);
+        for n in 0..MAX_QUEUED_BINDINGS {
+            assert_eq!(bridge.bind(binding(n as u32)), Ok(()));
+        }
+        assert_eq!(bridge.bind(binding(0)), Err(BindError::Full));
+        assert_eq!(bridge.take().len(), MAX_QUEUED_BINDINGS);
+        assert!(bridge.take().is_empty());
+    }
+}

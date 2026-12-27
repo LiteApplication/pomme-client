@@ -1,0 +1,33 @@
+//! The registry of a bridge mod, one with `"bridge": true` in its manifest.
+//! A bridge speaks its loader's own protocol through custom payloads, learns
+//! which state ids the server gave the blocks of a content mod, and binds
+//! them. Until a block is bound it is unavailable.
+
+use crate::bindings::pomme::mods::registry;
+pub use crate::bindings::pomme::mods::registry::BindError;
+
+/// One property of a server's block: its name and its values in the order
+/// the server numbers its states.
+pub type PropertyLayout<'a> = (&'a str, &'a [&'a str]);
+
+/// Binds `block` (`<mod id>:<block id>`) so its first state is `first_state` on
+/// this server. `properties` is the layout the server has for the block; when
+/// it is not the one the mod's block file declares, the client refuses the
+/// mod's block for this connection and the mods screen says why. A block no
+/// installed mod declares is ignored. Bindings last until the connection ends.
+pub fn bind_block(
+    block: &str,
+    first_state: u32,
+    properties: &[PropertyLayout<'_>],
+) -> Result<(), BindError> {
+    let properties: Vec<(String, Vec<String>)> = properties
+        .iter()
+        .map(|(name, values)| {
+            (
+                (*name).to_owned(),
+                values.iter().map(|value| (*value).to_owned()).collect(),
+            )
+        })
+        .collect();
+    registry::bind_block(block, first_state, &properties)
+}

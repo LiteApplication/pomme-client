@@ -66,6 +66,9 @@ pub(crate) struct ModsView {
     pub rows: Vec<ModRow>,
     pub orders: Vec<HookOrder>,
     pub shared_keys: Vec<(ModActionId, String)>,
+    /// The mods that are on and need a companion server, which singleplayer
+    /// does not have.
+    pub needs_server: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -423,7 +426,12 @@ pub(super) fn is_mods_screen(screen: &Screen) -> bool {
 
 impl MainMenu {
     pub(crate) fn wants_mod_view(&self) -> bool {
-        is_mods_screen(&self.screen) || matches!(self.screen, Screen::OptionsKeybinds)
+        is_mods_screen(&self.screen)
+            || matches!(self.screen, Screen::OptionsKeybinds | Screen::WorldList)
+    }
+
+    pub(crate) fn mods_needing_server(&self) -> &[String] {
+        &self.mods.view.needs_server
     }
 
     pub(crate) fn set_mod_view(&mut self, view: ModsView) {

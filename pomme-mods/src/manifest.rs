@@ -265,6 +265,9 @@ pub struct Manifest {
     /// Extra instances of the mod, each on a thread of its own.
     #[serde(default)]
     pub workers: Vec<String>,
+    /// The mod may bind the blocks of other mods to a server's state ids.
+    #[serde(default)]
+    pub bridge: bool,
 }
 
 #[derive(Debug, Error)]
@@ -281,6 +284,8 @@ pub enum ManifestError {
     InvalidWasmPath(String),
     #[error("hooks are declared without a wasm entry")]
     HooksWithoutWasm,
+    #[error("a bridge needs a wasm entry")]
+    BridgeWithoutWasm,
     #[error("duplicate hook {0:?}")]
     DuplicateHook(Hook),
     #[error("priority for hook {0:?} which the mod does not declare")]
@@ -412,6 +417,9 @@ impl Manifest {
 
     fn validate_instances(&self) -> Result<(), ManifestError> {
         if self.wasm.is_none() {
+            if self.bridge {
+                return Err(ManifestError::BridgeWithoutWasm);
+            }
             if !self.workers.is_empty() {
                 return Err(ManifestError::WorkersWithoutWasm);
             }

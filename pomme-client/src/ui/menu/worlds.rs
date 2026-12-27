@@ -23,6 +23,8 @@ const COL_GREY: [f32; 4] = [0.502, 0.502, 0.502, 1.0];
 /// Vanilla's `0xFF0000` for a hardcore world.
 const COL_HARDCORE: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 /// Vanilla `ChatFormatting.RED`, for a world that can't be opened.
+const MOD_WARNING_Y: f32 = 41.5;
+const MOD_WARNING_SCALE: f32 = 0.75;
 const COL_INCOMPATIBLE: [f32; 4] = [1.0, 0.333, 0.333, 1.0];
 /// Vanilla `WorldSelectionList.INCOMPATIBLE_VERSION_TOOLTIP`, split at 175.
 const INCOMPATIBLE_TOOLTIP: &str =
@@ -97,6 +99,18 @@ impl MainMenu {
             color: WHITE,
             centered: true,
         });
+
+        let needs_server = self.mods_needing_server().to_vec();
+        if !needs_server.is_empty() {
+            elements.push(MenuElement::Text {
+                x: common::gui_half_width(screen_w, gs),
+                y: MOD_WARNING_Y * gs,
+                text: format!("Singleplayer turns off: {}", needs_server.join(", ")),
+                scale: fs * MOD_WARNING_SCALE,
+                color: COL_INCOMPATIBLE,
+                centered: true,
+            });
+        }
 
         let search_w = SEARCH_W * gs;
         let search_x = common::gui_centered(screen_w, SEARCH_W, gs);
