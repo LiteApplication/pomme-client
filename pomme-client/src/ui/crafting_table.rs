@@ -10,6 +10,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, gesture_result, push_cursor_stack,
     push_panel_offset,
 };
+use super::container_geometry::CRAFTING_TABLE_TITLE;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -55,7 +56,12 @@ pub fn build_crafting_table(
     deferred_cursor: Option<&mut ItemStack>,
 ) -> ContainerResult {
     let panel = push_crafting_table_background(elements, screen_w, screen_h, gs, x_offset);
-    panel.label(elements, 29.0, 6.0, title);
+    panel.label(
+        elements,
+        CRAFTING_TABLE_TITLE.0,
+        CRAFTING_TABLE_TITLE.1,
+        title,
+    );
     panel.inventory_label(elements, 72.0);
 
     let mut ctx = SlotCtx::new(

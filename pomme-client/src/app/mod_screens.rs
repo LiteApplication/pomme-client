@@ -30,11 +30,19 @@ pub struct ModScreen {
 }
 
 /// What the mods are told of a vanilla container's screen.
-pub fn container_layout(menu: &str, title: &str, geometry: &ContainerGeometry) -> ContainerLayout {
+pub fn container_layout(
+    menu: &str,
+    title: &str,
+    geometry: &ContainerGeometry,
+    text_width: &dyn Fn(&str, f32) -> f32,
+) -> ContainerLayout {
     let [x, y, w, h] = geometry.inventory;
+    let (title_x, title_y) = geometry.title.position(title, text_width);
     ContainerLayout {
         menu: menu.to_owned(),
         title: title.to_owned(),
+        title_x: title_x as i32,
+        title_y: title_y as i32,
         slots: geometry
             .slots
             .iter()

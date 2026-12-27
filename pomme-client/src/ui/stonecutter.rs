@@ -13,6 +13,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, SlotCtx, gesture_result, push_cursor_stack,
     push_panel,
 };
+use super::container_geometry::STONECUTTER_TITLE;
 use crate::player::inventory::item_resource_name;
 use crate::player::menu_click::ContainerKind;
 use crate::recipe::RecipeBookState;
@@ -158,8 +159,7 @@ pub fn build_stonecutter(
         166.0,
         SpriteId::StonecutterBackground,
     );
-    // `titleLabelY`, a unit above the other screens'.
-    panel.label(elements, 8.0, 5.0, title);
+    panel.label(elements, STONECUTTER_TITLE.0, STONECUTTER_TITLE.1, title);
     panel.inventory_label(elements, 72.0);
 
     let recipes = state.options.len();

@@ -11,6 +11,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, centred_title_x, gesture_result,
     push_clipped_sprite, push_cursor_stack, push_panel_offset,
 };
+use super::container_geometry::CENTRED_TITLE_Y;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -104,7 +105,12 @@ pub fn build_furnace(
     text_width_fn: &dyn Fn(&str, f32) -> f32,
 ) -> ContainerResult {
     let panel = push_furnace_background(elements, screen_w, screen_h, gs, variant, data, x_offset);
-    panel.label(elements, centred_title_x(title, text_width_fn), 6.0, title);
+    panel.label(
+        elements,
+        centred_title_x(title, text_width_fn),
+        CENTRED_TITLE_Y,
+        title,
+    );
     panel.inventory_label(elements, 72.0);
 
     let mut ctx = SlotCtx::new(

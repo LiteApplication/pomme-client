@@ -10,6 +10,7 @@ use super::container::{
     ContainerInput, ContainerResult, DragState, Panel, SlotCtx, centred_title_x, gesture_result,
     push_clipped_sprite, push_cursor_stack, push_panel,
 };
+use super::container_geometry::CENTRED_TITLE_Y;
 use crate::player::menu_click::ContainerKind;
 use crate::renderer::pipelines::menu_overlay::{MenuElement, SpriteId};
 
@@ -58,7 +59,12 @@ pub fn build_brewing_stand(
         SpriteId::BrewingStandBackground,
     );
     push_progress(elements, &panel, data, has_totals);
-    panel.label(elements, centred_title_x(title, text_width_fn), 6.0, title);
+    panel.label(
+        elements,
+        centred_title_x(title, text_width_fn),
+        CENTRED_TITLE_Y,
+        title,
+    );
     panel.inventory_label(elements, 72.0);
 
     let mut ctx = SlotCtx::new(elements, &panel, cursor, kind, slots, cursor_item, drag);
