@@ -29,6 +29,36 @@ pub struct ScreenFrame {
     #[component(name = "mouse-y")]
     pub mouse_y: i32,
     pub ticks: u64,
+    pub container: Option<ContainerLayout>,
+}
+
+/// A slot of a vanilla container screen, relative to its panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct SlotPlace {
+    pub index: u32,
+    pub x: i32,
+    pub y: i32,
+    pub inventory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// What a vanilla container's screen holds, for the mods drawing on it.
+#[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct ContainerLayout {
+    pub menu: String,
+    pub title: String,
+    pub slots: Vec<SlotPlace>,
+    pub inventory: Rect,
 }
 
 /// A button the client draws and reports presses of, relative to the panel.

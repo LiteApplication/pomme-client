@@ -11,6 +11,8 @@ pub(crate) mod mod_block_cache;
 pub(crate) mod mod_blocks;
 pub(crate) mod mod_chat;
 pub(crate) mod mod_devices;
+#[cfg(test)]
+pub(crate) mod mod_examples;
 pub mod mod_host;
 pub(crate) mod mod_hud;
 pub(crate) mod mod_input;
@@ -1574,6 +1576,7 @@ impl ApplicationHandler for App {
                     }
                 }
 
+                mod_sound::rule(&mut core.mods, &mut core.audio);
                 core.input.end_frame();
                 self.tick_chunk_bench(event_loop);
 

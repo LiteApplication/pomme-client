@@ -6,6 +6,7 @@ pub mod chest;
 pub mod common;
 pub mod confirm_screen;
 pub mod container;
+pub mod container_geometry;
 pub mod crafter;
 pub mod crafting_table;
 pub mod creative_inventory;
