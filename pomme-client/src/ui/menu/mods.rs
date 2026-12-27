@@ -795,7 +795,7 @@ impl MainMenu {
             ));
         }
         for refusal in &row.block_refusals {
-            rows.push(FormRow::Text(format!("Block refused here, {refusal}"), RED));
+            rows.push(FormRow::Text(format!("Refused here, {refusal}"), RED));
         }
 
         if let Some(key_id) = row.verification.as_ref().and_then(Verification::key_id) {
@@ -1752,7 +1752,7 @@ mod tests {
         let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
         assert!(texts(&result).iter().any(|text| {
             text.to_string()
-                .starts_with("Block refused here, Mod alpha cannot use its block")
+                .starts_with("Refused here, Mod alpha cannot use its block")
         }));
     }
 

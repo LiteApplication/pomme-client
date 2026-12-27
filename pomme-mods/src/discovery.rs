@@ -9,6 +9,7 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::blocks::{BLOCKS_DIR, BlockError, BlockSet, MAX_BLOCK_FILE_BYTES};
+use crate::items::{ITEMS_DIR, ItemError, ItemSet, MAX_ITEM_FILE_BYTES};
 use crate::manifest::{Manifest, ManifestError};
 use crate::screens::{MAX_SCREEN_FILE_BYTES, SCREENS_DIR, ScreenError, ScreenSet};
 
@@ -30,6 +31,7 @@ pub struct ModPackage {
     pub manifest: Manifest,
     pub source: ModSource,
     pub blocks: BlockSet,
+    pub items: ItemSet,
     pub screens: ScreenSet,
 }
 
@@ -252,11 +254,13 @@ fn load(source: ModSource) -> Result<ModPackage, LoadError> {
         ModSource::Zip(path) => load_zip(path)?,
     };
     let blocks = read_blocks(&source);
+    let items = read_items(&source, &blocks);
     let screens = read_screens(&source, &manifest.id);
     Ok(ModPackage {
         manifest,
         source,
         blocks,
+        items,
         screens,
     })
 }
@@ -265,6 +269,15 @@ fn load(source: ModSource) -> Result<ModPackage, LoadError> {
 enum ReadFailure {
     Io(String),
     TooLarge(String),
+}
+
+impl From<ReadFailure> for ItemError {
+    fn from(failure: ReadFailure) -> Self {
+        match failure {
+            ReadFailure::Io(message) => Self::Json(message),
+            ReadFailure::TooLarge(name) => Self::TooLarge(name),
+        }
+    }
 }
 
 impl From<ReadFailure> for BlockError {
@@ -365,6 +378,16 @@ fn read_blocks(source: &ModSource) -> BlockSet {
         files
             .iter()
             .map(|(name, text)| (name.as_str(), text.clone())),
+    )
+}
+
+fn read_items(source: &ModSource, blocks: &BlockSet) -> ItemSet {
+    let files = convert_failures(read_json_files(source, ITEMS_DIR, MAX_ITEM_FILE_BYTES));
+    ItemSet::from_files(
+        files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.clone())),
+        &blocks.blocks,
     )
 }
 

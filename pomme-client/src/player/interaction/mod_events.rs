@@ -58,7 +58,7 @@ pub(super) fn hand(hand: InteractionHand) -> Hand {
 }
 
 pub(super) fn item_id(stack: Option<&ItemStackData>) -> Option<String> {
-    stack.map(|stack| stack.kind.to_str().to_owned())
+    stack.map(ItemStackData::registry_name)
 }
 
 pub(super) fn block_target(
@@ -112,7 +112,7 @@ pub(super) fn place_block(
         z: pos.z,
         face: face_name(hit.face).to_owned(),
         hand: hand(interaction_hand),
-        item: held.kind.to_str().to_owned(),
+        item: held.registry_name(),
     })
 }
 

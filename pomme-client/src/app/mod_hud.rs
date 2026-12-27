@@ -476,7 +476,7 @@ fn data_view(data: &ItemStackData) -> ItemView {
             effects: food_effects(&consumable),
         });
     ItemView {
-        id: data.kind.to_str().to_owned(),
+        id: data.registry_name(),
         count: data.count,
         food,
     }

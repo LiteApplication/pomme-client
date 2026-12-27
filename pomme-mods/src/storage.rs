@@ -279,6 +279,7 @@ mod tests {
             .unwrap(),
             source: ModSource::Zip(path),
             blocks: BlockSet::default(),
+            items: crate::ItemSet::default(),
             screens: ScreenSet::default(),
         }
     }

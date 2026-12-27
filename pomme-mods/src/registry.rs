@@ -33,6 +33,14 @@ pub struct MenuBinding {
     pub id: u32,
 }
 
+/// An item of a content mod and the registry id the server gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemBinding {
+    /// `<mod id>:<item id>`.
+    pub item: String,
+    pub id: u32,
+}
+
 #[derive(ComponentType, Lift, Lower, Debug, Clone, Copy, PartialEq, Eq)]
 #[component(enum)]
 #[repr(u8)]
@@ -47,6 +55,8 @@ pub(crate) enum BindError {
 struct Queued {
     blocks: Vec<BlockBinding>,
     menus: Vec<MenuBinding>,
+    items: Vec<ItemBinding>,
+    bound_items: Vec<ItemBinding>,
     bound_blocks: Vec<BlockBinding>,
     bound_menus: Vec<MenuBinding>,
     state_count: Option<u32>,
@@ -97,6 +107,34 @@ impl ModBindings {
         Ok(())
     }
 
+    fn bind_item(&mut self, binding: ItemBinding) -> Result<(), BindError> {
+        let mut queue = self.queue();
+        self.check_room(queue.items.len())?;
+        queue.items.push(binding);
+        Ok(())
+    }
+
+    pub(crate) fn take_items(&mut self) -> Vec<ItemBinding> {
+        std::mem::take(&mut self.queue().items)
+    }
+
+    /// Notes the item bindings the client took up, for `bound-items`.
+    pub(crate) fn remember_items(&self, items: &[ItemBinding]) {
+        let mut queue = self.queue();
+        for binding in items {
+            queue.bound_items.retain(|known| known.item != binding.item);
+            queue.bound_items.push(binding.clone());
+        }
+    }
+
+    fn bound_items(&self) -> Vec<(String, u32)> {
+        self.queue()
+            .bound_items
+            .iter()
+            .map(|binding| (binding.item.clone(), binding.id))
+            .collect()
+    }
+
     pub(crate) fn take(&mut self) -> Vec<BlockBinding> {
         std::mem::take(&mut self.queue().blocks)
     }
@@ -125,6 +163,7 @@ impl ModBindings {
         let mut queue = self.queue();
         queue.bound_blocks.clear();
         queue.bound_menus.clear();
+        queue.bound_items.clear();
         queue.bound_state_count = None;
     }
 
@@ -150,6 +189,8 @@ impl ModBindings {
             (queue.bound_blocks.clone(), queue.bound_menus.clone())
         };
         self.remember(&blocks, &menus);
+        let items = from.queue().bound_items.clone();
+        self.remember_items(&items);
         if let Some(count) = from.queue().bound_state_count {
             self.remember_state_count(count);
         }
@@ -232,6 +273,17 @@ pub(crate) fn add_to_linker(linker: &mut Linker<ModState>) -> wasmtime::Result<(
             let binding = MenuBinding { menu, id };
             Ok((store.data_mut().bindings.bind_menu(binding),))
         },
+    )?;
+    registry.func_wrap(
+        "bind-item",
+        |mut store: StoreContextMut<'_, ModState>, (item, id): (String, u32)| {
+            let binding = ItemBinding { item, id };
+            Ok((store.data_mut().bindings.bind_item(binding),))
+        },
+    )?;
+    registry.func_wrap(
+        "bound-items",
+        |store: StoreContextMut<'_, ModState>, (): ()| Ok((store.data().bindings.bound_items(),)),
     )?;
     registry.func_wrap(
         "declare-state-count",
@@ -350,6 +402,37 @@ mod tests {
         bridge.remember_state_count(40000);
         reloaded.inherit(&bridge);
         assert_eq!(reloaded.queue().bound_state_count, Some(40000));
+    }
+
+    #[test]
+    fn item_bindings_are_for_bridges_bounded_apart_and_remembered() {
+        let item = |n: u32| ItemBinding {
+            item: "gems:ruby".into(),
+            id: n,
+        };
+        let mut plain = ModBindings::new(false);
+        assert_eq!(plain.bind_item(item(1)), Err(BindError::NotABridge));
+        let mut bridge = ModBindings::new(true);
+        for n in 0..MAX_QUEUED_BINDINGS {
+            assert_eq!(bridge.bind_item(item(n as u32)), Ok(()));
+        }
+        assert_eq!(bridge.bind_item(item(0)), Err(BindError::Full));
+        assert_eq!(
+            bridge.bind(BlockBinding {
+                block: "a:b".into(),
+                first_state: 1,
+                properties: Vec::new()
+            }),
+            Ok(())
+        );
+        assert_eq!(bridge.take_items().len(), MAX_QUEUED_BINDINGS);
+        bridge.remember_items(&[item(7), item(8)]);
+        assert_eq!(bridge.bound_items(), [("gems:ruby".to_owned(), 8)]);
+        let reloaded = ModBindings::new(true);
+        reloaded.inherit(&bridge);
+        assert_eq!(reloaded.bound_items(), [("gems:ruby".to_owned(), 8)]);
+        reloaded.forget();
+        assert!(reloaded.bound_items().is_empty());
     }
 
     #[test]

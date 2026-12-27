@@ -46,7 +46,7 @@ const MODS: &str = "fixtures/mods";
 /// folder of that name: the package, plus its wasm built for wasip2.
 const MOD_EXAMPLES: &str = "pomme-sdk/examples";
 const MOD_EXAMPLES_TARGET: &str = "target/mod-examples";
-const MOD_PACKAGE_PARTS: [&str; 4] = ["pomme.mod.json", "blocks", "screens", "assets"];
+const MOD_PACKAGE_PARTS: [&str; 5] = ["pomme.mod.json", "blocks", "items", "screens", "assets"];
 const MOD_WASM: &str = "mod.wasm";
 /// Singleplayer saves the scripts open, copied in for that script alone.
 const SAVES: &str = "fixtures/saves";

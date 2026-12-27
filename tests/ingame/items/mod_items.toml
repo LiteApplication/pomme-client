@@ -1,0 +1,76 @@
+# Items a mod declares in items/*.json show in the hotbar and the inventory with their own
+# texture, name, rarity and tooltip, and a block item draws as its block.
+
+mods = ["gems"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+option = { gui_scale = 3 }
+
+[[step]]
+mod_item = { name = "gems:ruby", slot = 0, count = 5 }
+
+[[step]]
+mod_item = { name = "gems:ruby_pickaxe", slot = 1 }
+
+[[step]]
+mod_item = { name = "gems:ruby_block", slot = 2, count = 32 }
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+screenshot = "hotbar"
+
+[[step]]
+mod_item = { name = "gems:ruby", slot = 0, count = 0 }
+
+[[step]]
+mod_item = { name = "gems:ruby_pickaxe", slot = 1, count = 0 }
+
+[[step]]
+mod_item = { name = "gems:ruby_block", slot = 2, count = 0 }
+
+[[step]]
+chat = "/gamemode creative"
+
+[[step]]
+open_inventory = true
+
+[[step]]
+press = { action = "key.chat" }
+
+[[step]]
+text = "ruby"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "search"
+
+[[step]]
+hover = { catalog = 0 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "ruby_tooltip"
+
+[[step]]
+hover = { catalog = 1 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+screenshot = "pickaxe_tooltip"
+
+[[step]]
+close_menu = true
+
+[[step]]
+option = { gui_scale = 0 }
