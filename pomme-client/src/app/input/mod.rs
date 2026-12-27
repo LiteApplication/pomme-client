@@ -24,7 +24,7 @@ pub mod key_bindings;
 mod metadata;
 pub mod touch;
 
-pub use action::{Action, DynamicActionDef, DynamicActionHandle, RegisterError};
+pub use action::{Action, DynamicActionDef, DynamicActionHandle, KeybindCategory, RegisterError};
 pub use controls::ControlOptions;
 pub use input_key::InputKey;
 pub use key_bindings::{KeyBindings, KeybindTarget};

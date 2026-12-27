@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tracing::Level;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream, WasiCli, WasiCliView};
@@ -20,6 +21,7 @@ use wasmtime_wasi::random::WasiRandom;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, async_trait};
 
 use crate::host::ModState;
+use crate::imports;
 use crate::storage::Quota;
 
 const FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.12";
@@ -349,7 +351,7 @@ struct LogLines {
 
 impl LogLines {
     fn emit(&self, line: &[u8]) {
-        tracing::info!("[mod {}] {}", self.id, String::from_utf8_lossy(line));
+        imports::emit(&self.id, Level::INFO, &String::from_utf8_lossy(line));
     }
 
     fn emit_pending(&mut self) {
