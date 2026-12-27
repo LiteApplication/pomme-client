@@ -50,6 +50,7 @@ pub(crate) struct ModRow {
     pub settings: Vec<(SettingDecl, SettingValue)>,
     pub depends: Vec<String>,
     pub capabilities: Vec<CapabilityStatus>,
+    pub reload_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -78,6 +79,7 @@ pub(crate) enum ModRequest {
         value: SettingValue,
     },
     ClearData(String),
+    Reload(String),
     Capability {
         id: String,
         capability: Capability,
@@ -680,6 +682,24 @@ impl MainMenu {
             ),
             action: ModAction::Request(request),
         });
+
+        rows.push(FormRow::Button {
+            label: "Reload".to_owned(),
+            enabled: true,
+            tip: Some(
+                "Reads the package again and swaps in the new version without leaving the game. If that fails, the version that runs is kept."
+                    .to_owned(),
+            ),
+            action: ModAction::Request(ModRequest::Reload(id.clone())),
+        });
+        if let Some(error) = &row.reload_error {
+            let kept = if row.status == ModStatus::Running {
+                " The version that ran before it still runs."
+            } else {
+                ""
+            };
+            rows.push(FormRow::Text(format!("Reload failed: {error}.{kept}"), RED));
+        }
 
         if let Some(key_id) = row.verification.as_ref().and_then(Verification::key_id) {
             let trusted = matches!(row.verification, Some(Verification::Trusted { .. }));
@@ -1373,6 +1393,7 @@ mod tests {
             settings: Vec::new(),
             depends: Vec::new(),
             capabilities: Vec::new(),
+            reload_error: None,
         }
     }
 
@@ -1477,8 +1498,54 @@ mod tests {
         );
         assert_eq!(
             requests(&mut menu),
+            vec![ModRequest::Reload("alpha".to_owned())]
+        );
+
+        frame(
+            &mut menu,
+            &mut key_bindings,
+            &click_at(400.0, WIDE_ROW_Y + 2.0 * (24.0 + 10.0)),
+        );
+        assert_eq!(
+            requests(&mut menu),
             vec![ModRequest::Trust("key1".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_failed_reload_is_shown_with_the_note_that_the_running_version_stays() {
+        let row = |status, error: &str| ModRow {
+            reload_error: Some(error.to_owned()),
+            ..mod_row("alpha", status, Verification::Unsigned)
+        };
+        let shown = |row: ModRow| {
+            let view = ModsView {
+                rows: vec![row],
+                ..Default::default()
+            };
+            let (mut menu, mut key_bindings) =
+                menu_on(Screen::OptionsModDetail("alpha".to_owned()), view);
+            let result = frame(&mut menu, &mut key_bindings, &MenuInput::default());
+            texts(&result)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let running = shown(row(ModStatus::Running, "does not compile"));
+        assert!(
+            running.contains(
+                &"Reload failed: does not compile. The version that ran before it still runs."
+                    .to_owned()
+            ),
+            "{running:?}"
+        );
+        let off = shown(row(ModStatus::TurnedOff, "does not compile"));
+        assert!(
+            off.contains(&"Reload failed: does not compile.".to_owned()),
+            "{off:?}"
+        );
+        let fine = shown(mod_row("alpha", ModStatus::Running, Verification::Unsigned));
+        assert!(!fine.iter().any(|text| text.starts_with("Reload failed")));
     }
 
     fn status(capability: Capability, access: Access) -> CapabilityStatus {
@@ -1600,7 +1667,7 @@ mod tests {
         let (mut menu, mut key_bindings) =
             menu_on(Screen::OptionsModDetail("alpha".to_owned()), view);
         menu.set_mod_data("alpha".to_owned(), Some(2048));
-        let clear = click_at(400.0, 37.0 + 3.0 * 14.0 + 24.0 * 2.0 + 14.0 + 4.0);
+        let clear = click_at(400.0, 37.0 + 3.0 * 14.0 + 24.0 * 3.0 + 14.0 + 4.0);
         frame(&mut menu, &mut key_bindings, &clear);
         assert!(requests(&mut menu).is_empty());
         frame(&mut menu, &mut key_bindings, &clear);

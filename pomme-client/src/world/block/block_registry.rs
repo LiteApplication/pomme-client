@@ -7,7 +7,8 @@ use std::sync::Arc;
 use pomme_block::BlockState;
 
 use super::dynamic_blocks::{
-    BlockRegistrationError, DynamicBlockData, DynamicBlockId, DynamicBlocks,
+    BlockDefinition, BlockRegistrationError, BlockReload, DynamicBlockData, DynamicBlockId,
+    DynamicBlocks,
 };
 use super::render_assets::{BlockRenderAssets, BlockRenderView, OwnedBlockRenderView};
 use super::{
@@ -95,6 +96,12 @@ impl BlockDefinitions {
 
     pub fn unload_block(&self, name: &str) -> bool {
         self.dynamic.borrow_mut().unload_block(name)
+    }
+
+    /// Swaps the blocks a mod declared for the ones its new version declares,
+    /// see `DynamicBlocks::reload_blocks`.
+    pub fn reload_blocks(&self, previous: &[&str], next: &[BlockDefinition]) -> BlockReload {
+        self.dynamic.borrow_mut().reload_blocks(previous, next)
     }
 
     pub fn clear_block_bindings(&self) {

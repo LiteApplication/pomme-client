@@ -312,6 +312,11 @@ impl App {
         }
     }
 
+    /// Reloads a mod when its package changes on disk.
+    pub fn watch_mods(&mut self) {
+        self.core.watch_mods();
+    }
+
     /// A `--chunk-bench` run: borderless, as most players play, never paused
     /// for losing focus, and joining at the benchmark's render distance so an
     /// integrated server sends that far.

@@ -182,7 +182,7 @@ fn suggested_and_present(
         .is_some_and(|(range, found)| range.matches(&found.manifest.version))
 }
 
-fn unmet_requirement(
+pub(crate) fn unmet_requirement(
     package: &ModPackage,
     present: &BTreeMap<String, ModPackage>,
 ) -> Option<String> {

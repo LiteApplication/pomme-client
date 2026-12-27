@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -14,6 +15,7 @@ use crate::project::ModProject;
 const POLL: Duration = Duration::from_millis(200);
 const QUIET: Duration = Duration::from_millis(300);
 const PROFILE_DIR: &str = "dev-profile";
+const STAGING_DIR: &str = ".staging";
 
 pub struct RunOptions {
     pub client: PathBuf,
@@ -26,6 +28,7 @@ fn spawn(options: &RunOptions, profile: &Path) -> Result<Child, CliError> {
     Command::new(&options.client)
         .arg("--game-dir")
         .arg(profile)
+        .arg("--watch-mods")
         .args(&options.client_args)
         .spawn()
         .map_err(|error| {
@@ -42,21 +45,31 @@ fn stop(client: &mut Child) -> Result<(), CliError> {
     Ok(())
 }
 
-fn install(project: &ModProject, options: &RunOptions, mod_dir: &Path) -> Result<(), CliError> {
+/// Builds the mod beside the profile's `mods/` folder and moves it in whole, so
+/// the client never sees half a package.
+fn install(project: &ModProject, options: &RunOptions, profile: &Path) -> Result<(), CliError> {
     let wasm = build_wasm(project, options.debug)?;
-    assemble(project, wasm.as_deref(), mod_dir)
+    let staged = profile.join(STAGING_DIR).join(&project.manifest.id);
+    assemble(project, wasm.as_deref(), &staged)?;
+    let mod_dir = profile.join(MODS_DIR).join(&project.manifest.id);
+    if mod_dir.exists() {
+        fs::remove_dir_all(&mod_dir)?;
+    }
+    fs::create_dir_all(profile.join(MODS_DIR))?;
+    fs::rename(staged, mod_dir)?;
+    Ok(())
 }
 
 /// Builds the mod into a dev profile's `mods/` folder and runs the client on
-/// it. A saved change rebuilds the mod and restarts the client; Pomme has no
-/// hot reload yet. Returns when the client exits.
+/// it. A saved change rebuilds the mod and installs it again; the client, which
+/// watches the folder, reloads the mod without restarting. Returns when the
+/// client exits.
 pub fn run(project: &ModProject, options: &RunOptions) -> Result<ExitStatus, CliError> {
     let profile = options
         .profile
         .clone()
         .unwrap_or_else(|| project.output_dir().join(PROFILE_DIR));
-    let mod_dir = profile.join(MODS_DIR).join(&project.manifest.id);
-    install(project, options, &mod_dir)?;
+    install(project, options, &profile)?;
 
     let (events, changes) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(events)?;
@@ -78,12 +91,8 @@ pub fn run(project: &ModProject, options: &RunOptions) -> Result<ExitStatus, Cli
             Ok(Ok(event)) if !matches!(event.kind, EventKind::Access(_)) => {
                 while changes.recv_timeout(QUIET).is_ok() {}
                 println!("Change detected, rebuilding {}", project.manifest.id);
-                match build_wasm(project, options.debug) {
-                    Ok(wasm) => {
-                        stop(&mut client)?;
-                        assemble(project, wasm.as_deref(), &mod_dir)?;
-                        client = spawn(options, &profile)?;
-                    }
+                match install(project, options, &profile) {
+                    Ok(()) => println!("Installed {}, the client reloads it", project.manifest.id),
                     Err(error) => eprintln!("error: {error}"),
                 }
             }

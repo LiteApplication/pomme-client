@@ -2313,6 +2313,33 @@ mod tests {
     }
 
     #[test]
+    fn a_reloaded_dynamic_block_keeps_its_bound_states_and_shows_its_new_data() {
+        let protocol = pomme_protocol::version::NATIVE.protocol;
+        let (definitions, mut registry, first) = registry_with_machine(protocol);
+        definitions.bind_block("mod:machine", first).unwrap();
+        registry.sync_dynamic_blocks();
+        let state = BlockState::try_from(first).unwrap();
+        assert_eq!(registry.block_state_data(state).light.emission, 7);
+
+        let brighter = dynamic_blocks::DynamicBlockData {
+            light_emission: 12,
+            ..Default::default()
+        };
+        let reload = definitions.reload_blocks(
+            &["mod:machine"],
+            &[dynamic_blocks::BlockDefinition {
+                name: "mod:machine",
+                properties: &[("lit", &["false", "true"])],
+                data: brighter,
+            }],
+        );
+        assert_eq!(reload.reloaded, ["mod:machine"]);
+        assert!(registry.sync_dynamic_blocks());
+        assert_eq!(registry.block_state_data(state).light.emission, 12);
+        assert_eq!(registry.block_state_data(state).id(), "mod:machine");
+    }
+
+    #[test]
     fn dynamic_blocks_leave_vanilla_states_untouched() {
         let protocol = pomme_protocol::version::NATIVE.protocol;
         let (definitions, mut registry, first) = registry_with_machine(protocol);

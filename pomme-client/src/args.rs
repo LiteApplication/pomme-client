@@ -44,6 +44,11 @@ pub struct LaunchArgs {
     #[arg(long)]
     pub game_dir: Option<String>,
 
+    /// Reloads a mod when its package in the game folder's mods folder
+    /// changes, as `cargo pomme run` needs.
+    #[arg(long)]
+    pub watch_mods: bool,
+
     #[arg(long, conflicts_with = "quick_access_singleplayer")]
     pub quick_access_multiplayer: Option<String>,
 
