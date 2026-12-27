@@ -251,7 +251,7 @@ fn a_mod_cannot_open_the_screen_of_another_mod() {
     assert!(host.take_screen_requests().is_empty());
     let refusals = seen(&dir, "vault");
     assert!(
-        matches!(refusals.as_slice(), [line] if line.contains("not-yours")),
+        matches!(refusals.as_slice(), [line] if line.contains("NotYours")),
         "{refusals:?}"
     );
 }

@@ -4,11 +4,84 @@
 //! the arm. Needs the `interaction` hook.
 
 use crate::ActionResult;
-pub use crate::bindings::exports::pomme::mods::interaction::{
-    BlockTarget, EntityTarget, Hand, InteractCall, Interaction, PlaceBlockEvent, UseBlockEvent,
-    UseEntityEvent, UseItemEvent,
-};
+use crate::bindings::exports::pomme::mods::interaction as wire;
+use crate::bindings::exports::pomme::mods::interaction::{InteractCall, Interaction};
+use crate::convert::Cross;
 use crate::events::{HOOK_INTERACTION, cancellable};
+
+mirror! {
+    wire::Hand =>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Hand {
+        MainHand,
+        OffHand,
+    }
+}
+
+mirror! {
+    wire::BlockTarget =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct BlockTarget {
+        pub x: i32,
+        pub y: i32,
+        pub z: i32,
+        /// `down`, `up`, `north`, `south`, `west` or `east`.
+        pub face: String,
+        pub block: String,
+        pub inside: bool,
+    }
+}
+
+mirror! {
+    wire::EntityTarget =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntityTarget {
+        pub id: i32,
+        pub kind: String,
+    }
+}
+
+mirror! {
+    wire::UseBlockEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct UseBlockEvent {
+        pub target: BlockTarget,
+        pub hand: Hand,
+        pub item: Option<String>,
+    }
+}
+
+mirror! {
+    wire::PlaceBlockEvent =>
+    /// `x, y, z` is where the block would go.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PlaceBlockEvent {
+        pub x: i32,
+        pub y: i32,
+        pub z: i32,
+        pub face: String,
+        pub hand: Hand,
+        pub item: String,
+    }
+}
+
+mirror! {
+    wire::UseItemEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct UseItemEvent {
+        pub hand: Hand,
+        pub item: Option<String>,
+    }
+}
+
+mirror! {
+    wire::UseEntityEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct UseEntityEvent {
+        pub target: EntityTarget,
+        pub hand: Hand,
+    }
+}
 
 pub struct AttackBlockCallback;
 pub struct UseBlockCallback;
@@ -49,31 +122,73 @@ cancellable!(
     (event: &UseEntityEvent) -> ActionResult, observed (event: &UseEntityEvent)
 );
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch(call: InteractCall) -> ActionResult {
+pub(crate) fn dispatch(call: InteractCall) -> ActionResult {
     let InteractCall {
         interaction,
         cancelled_by,
     } = call;
-    if let Some(by) = cancelled_by {
-        match &interaction {
-            Interaction::AttackBlock(target) => AttackBlockCallback::event().notify(target, &by),
-            Interaction::UseBlock(event) => UseBlockCallback::event().notify(event, &by),
-            Interaction::PlaceBlock(event) => PlaceBlockCallback::event().notify(event, &by),
-            Interaction::UseItem(event) => UseItemCallback::event().notify(event, &by),
-            Interaction::AttackEntity(target) => AttackEntityCallback::event().notify(target, &by),
-            Interaction::UseEntity(event) => UseEntityCallback::event().notify(event, &by),
+    let by = cancelled_by.as_deref();
+    match interaction {
+        Interaction::AttackBlock(target) => {
+            let (event, target) = (AttackBlockCallback::event(), target.cross());
+            by.map_or_else(
+                || event.invoke(&target),
+                |by| {
+                    event.notify(&target, by);
+                    ActionResult::Pass
+                },
+            )
         }
-        return ActionResult::Pass;
-    }
-    match &interaction {
-        Interaction::AttackBlock(target) => AttackBlockCallback::event().invoke(target),
-        Interaction::UseBlock(event) => UseBlockCallback::event().invoke(event),
-        Interaction::PlaceBlock(event) => PlaceBlockCallback::event().invoke(event),
-        Interaction::UseItem(event) => UseItemCallback::event().invoke(event),
-        Interaction::AttackEntity(target) => AttackEntityCallback::event().invoke(target),
-        Interaction::UseEntity(event) => UseEntityCallback::event().invoke(event),
+        Interaction::UseBlock(used) => {
+            let (event, used) = (UseBlockCallback::event(), used.cross());
+            by.map_or_else(
+                || event.invoke(&used),
+                |by| {
+                    event.notify(&used, by);
+                    ActionResult::Pass
+                },
+            )
+        }
+        Interaction::PlaceBlock(placed) => {
+            let (event, placed) = (PlaceBlockCallback::event(), placed.cross());
+            by.map_or_else(
+                || event.invoke(&placed),
+                |by| {
+                    event.notify(&placed, by);
+                    ActionResult::Pass
+                },
+            )
+        }
+        Interaction::UseItem(used) => {
+            let (event, used) = (UseItemCallback::event(), used.cross());
+            by.map_or_else(
+                || event.invoke(&used),
+                |by| {
+                    event.notify(&used, by);
+                    ActionResult::Pass
+                },
+            )
+        }
+        Interaction::AttackEntity(target) => {
+            let (event, target) = (AttackEntityCallback::event(), target.cross());
+            by.map_or_else(
+                || event.invoke(&target),
+                |by| {
+                    event.notify(&target, by);
+                    ActionResult::Pass
+                },
+            )
+        }
+        Interaction::UseEntity(used) => {
+            let (event, used) = (UseEntityCallback::event(), used.cross());
+            by.map_or_else(
+                || event.invoke(&used),
+                |by| {
+                    event.notify(&used, by);
+                    ActionResult::Pass
+                },
+            )
+        }
     }
 }
 
@@ -101,7 +216,7 @@ mod tests {
 
     fn attack(cancelled_by: Option<&str>) -> InteractCall {
         InteractCall {
-            interaction: Interaction::AttackBlock(stone()),
+            interaction: Interaction::AttackBlock(stone().cross()),
             cancelled_by: cancelled_by.map(str::to_owned),
         }
     }
@@ -178,25 +293,26 @@ mod tests {
             kind: "minecraft:pig".to_owned(),
         };
         assert_eq!(
-            dispatch(call(Interaction::UseBlock(UseBlockEvent {
-                target: stone(),
-                hand,
-                item: None
-            }))),
+            dispatch(call(Interaction::UseBlock(
+                UseBlockEvent {
+                    target: stone(),
+                    hand,
+                    item: None
+                }
+                .cross()
+            ))),
             ActionResult::Pass
         );
         assert_eq!(
-            dispatch(call(Interaction::UseItem(UseItemEvent {
-                hand,
-                item: None
-            }))),
+            dispatch(call(Interaction::UseItem(
+                UseItemEvent { hand, item: None }.cross()
+            ))),
             ActionResult::Success
         );
         assert_eq!(
-            dispatch(call(Interaction::UseEntity(UseEntityEvent {
-                target,
-                hand
-            }))),
+            dispatch(call(Interaction::UseEntity(
+                UseEntityEvent { target, hand }.cross()
+            ))),
             ActionResult::Pass
         );
         assert_eq!(*seen.borrow(), ["use-block", "use-item", "use-entity"]);

@@ -4,12 +4,62 @@
 
 use std::cell::{Cell, RefCell};
 
-use crate::bindings::exports::pomme::mods::events::Event as WireEvent;
-pub use crate::bindings::exports::pomme::mods::events::{
-    BlockChange, ChatMessage, EntitySpawn, EventCall, PlayerExperience, PlayerHealth,
-};
+use crate::bindings::exports::pomme::mods::events as wire;
+use crate::bindings::exports::pomme::mods::events::{Event as WireEvent, EventCall};
+use crate::convert::Cross;
 use crate::screens::{ScreenFrame, ScreenUi};
 use crate::{ActionResult, Identifier, InputFrame, RenderView, error};
+
+mirror! {
+    wire::ChatMessage =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ChatMessage {
+        pub text: String,
+        pub sender: Option<String>,
+    }
+}
+
+mirror! {
+    wire::BlockChange =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct BlockChange {
+        pub x: i32,
+        pub y: i32,
+        pub z: i32,
+        pub block: String,
+    }
+}
+
+mirror! {
+    wire::EntitySpawn =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntitySpawn {
+        pub id: i32,
+        pub kind: String,
+        pub x: f64,
+        pub y: f64,
+        pub z: f64,
+    }
+}
+
+mirror! {
+    wire::PlayerHealth =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct PlayerHealth {
+        pub health: f32,
+        pub food: u32,
+        pub saturation: f32,
+    }
+}
+
+mirror! {
+    wire::PlayerExperience =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct PlayerExperience {
+        pub progress: f32,
+        pub level: i32,
+    }
+}
 
 /// The phase of a listener registered without one.
 pub const DEFAULT_PHASE: Identifier = Identifier::new("pomme", "default");
@@ -305,8 +355,7 @@ fn registration<R>(f: impl FnOnce(&mut Registration) -> R) -> R {
     REGISTRATION.with_borrow_mut(f)
 }
 
-#[doc(hidden)]
-pub fn begin(
+pub(crate) fn begin(
     mod_id: &'static str,
     hooks: &'static [&'static str],
     keybinds: &'static [&'static str],
@@ -314,13 +363,11 @@ pub fn begin(
     registration(|state| *state = Registration::new(mod_id, hooks, keybinds));
 }
 
-#[doc(hidden)]
-pub fn note_handler(hook: &'static str) {
+pub(crate) fn note_handler(hook: &'static str) {
     registration(|state| state.note_handler(hook));
 }
 
-#[doc(hidden)]
-pub fn finish(own: Result<(), String>) -> Result<(), String> {
+pub(crate) fn finish(own: Result<(), String>) -> Result<(), String> {
     registration(|state| state.finish(own))
 }
 
@@ -721,31 +768,33 @@ event!(
     ScreenEvents::button_clicked -> ButtonClicked, Some(HOOK_SCREENS), (screen: &str, button: &str)
 );
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch(call: EventCall) -> ActionResult {
+pub(crate) fn dispatch(call: EventCall) -> ActionResult {
     let EventCall {
         event,
         cancelled_by,
     } = call;
     if let Some(by) = cancelled_by {
-        match &event {
+        match event {
             WireEvent::BlockChanges(changes) => {
-                ClientLevelEvents::before_blocks_change().notify(changes, &by);
+                let changes: Vec<BlockChange> = changes.cross();
+                ClientLevelEvents::before_blocks_change().notify(&changes, &by);
             }
             WireEvent::EntitySpawned(entity) => {
-                ClientEntityEvents::before_entity_load().notify(entity, &by);
+                ClientEntityEvents::before_entity_load().notify(&entity.cross(), &by);
             }
             WireEvent::PlayerExperience(status) => {
-                ClientPlayerEvents::before_experience_change().notify(status, &by);
+                ClientPlayerEvents::before_experience_change().notify(&status.cross(), &by);
             }
             _ => {}
         }
         return ActionResult::Pass;
     }
     match event {
-        WireEvent::ChatMessage(message) => ClientReceiveMessageEvents::chat().invoke(&message),
+        WireEvent::ChatMessage(message) => {
+            ClientReceiveMessageEvents::chat().invoke(&message.cross());
+        }
         WireEvent::BlockChanges(changes) => {
+            let changes: Vec<BlockChange> = changes.cross();
             let answer = ClientLevelEvents::before_blocks_change().invoke(&changes);
             if !answer.is_cancel() {
                 ClientLevelEvents::blocks_changed().invoke(&changes);
@@ -753,6 +802,7 @@ pub fn dispatch(call: EventCall) -> ActionResult {
             return answer;
         }
         WireEvent::EntitySpawned(entity) => {
+            let entity = entity.cross();
             let answer = ClientEntityEvents::before_entity_load().invoke(&entity);
             if !answer.is_cancel() {
                 ClientEntityEvents::entity_load().invoke(&entity);
@@ -760,8 +810,11 @@ pub fn dispatch(call: EventCall) -> ActionResult {
             return answer;
         }
         WireEvent::EntitiesRemoved(ids) => ClientEntityEvents::entities_unload().invoke(&ids),
-        WireEvent::PlayerHealth(status) => ClientPlayerEvents::health_changed().invoke(&status),
+        WireEvent::PlayerHealth(status) => {
+            ClientPlayerEvents::health_changed().invoke(&status.cross());
+        }
         WireEvent::PlayerExperience(status) => {
+            let status = status.cross();
             let answer = ClientPlayerEvents::before_experience_change().invoke(&status);
             if !answer.is_cancel() {
                 ClientPlayerEvents::experience_changed().invoke(&status);

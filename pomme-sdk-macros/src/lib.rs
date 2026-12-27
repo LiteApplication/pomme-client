@@ -29,19 +29,6 @@ const SUPPORTED_HOOKS: [Hook; 14] = [
 ];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
 const FRAMES_HOOKS: [Hook; 2] = [Hook::FramesIn, Hook::FramesOut];
-const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
-    ("unload", "ClientLifecycleEvents", "client_stopping"),
-    ("tick_start", "ClientTickEvents", "start_client_tick"),
-    ("tick_end", "ClientTickEvents", "end_client_tick"),
-    ("join", "ClientPlayConnectionEvents", "join"),
-    ("disconnect", "ClientPlayConnectionEvents", "disconnect"),
-    (
-        "resources_reloaded",
-        "ClientLifecycleEvents",
-        "resources_reloaded",
-    ),
-    ("config_changed", "ConfigEvents", "changed"),
-];
 const LIFECYCLE: [&str; 8] = [
     "register",
     "unload",
@@ -356,84 +343,6 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         let declares = declares_trait(*hook);
         quote! { impl ::pomme_sdk::hooks::#declares for PommeMod {} }
     });
-    let build_view = if manifest.declares(Hook::BuildView) {
-        quote! {
-            PommeMod::__pomme_build_view(&mut view);
-            ::pomme_sdk::events::WorldRenderEvents::build_view().invoke(&mut view);
-        }
-    } else {
-        quote! {}
-    };
-    let filter_input = if manifest.declares(Hook::FilterInput) {
-        quote! {
-            PommeMod::__pomme_filter_input(&mut frame);
-            ::pomme_sdk::events::ClientInputEvents::filter_input().invoke(&mut frame);
-        }
-    } else {
-        quote! {}
-    };
-    let draw_hud = if manifest.declares(Hook::Hud) {
-        quote! { ::pomme_sdk::hud::draw(&frame) }
-    } else {
-        quote! {
-            hud::Drawn {
-                elements: ::std::vec::Vec::new(),
-                hide_layers: ::std::vec::Vec::new(),
-            }
-        }
-    };
-    let item_tooltip = if manifest.declares(Hook::ItemTooltip) {
-        quote! { ::pomme_sdk::tooltip::lines(&stack, advanced) }
-    } else {
-        quote! { ::std::vec::Vec::new() }
-    };
-    let draw_screen = if manifest.declares(Hook::Screens) {
-        quote! { ::pomme_sdk::screens::draw(&frame) }
-    } else {
-        quote! { screens::ScreenUi { ops: ::std::vec::Vec::new(), buttons: ::std::vec::Vec::new() } }
-    };
-    let screen_clicked = if manifest.declares(Hook::Screens) {
-        quote! { ::pomme_sdk::screens::clicked(&screen, &button); }
-    } else {
-        quote! {}
-    };
-    let raw_input = if manifest.declares(Hook::RawInput) {
-        quote! { ::pomme_sdk::raw_input::dispatch(call) }
-    } else {
-        quote! { ::pomme_sdk::ActionResult::Pass }
-    };
-    let interact = if manifest.declares(Hook::Interaction) {
-        quote! { ::pomme_sdk::interaction::dispatch(call) }
-    } else {
-        quote! { ::pomme_sdk::ActionResult::Pass }
-    };
-    let pass_verdict = quote! { chat::Verdict { result: ::pomme_sdk::ActionResult::Pass, text: ::std::option::Option::None } };
-    let chat = manifest.declares(Hook::Chat);
-    let chat_received = if chat {
-        quote! { ::pomme_sdk::chat::dispatch_received(call) }
-    } else {
-        pass_verdict.clone()
-    };
-    let chat_send = if chat {
-        quote! { ::pomme_sdk::chat::dispatch_send(call) }
-    } else {
-        pass_verdict
-    };
-    let run_command = if chat {
-        quote! { ::pomme_sdk::chat::run_command(call) }
-    } else {
-        quote! { ::std::result::Result::Err(::std::string::String::from("the mod registers no commands")) }
-    };
-    let register_commands = if chat {
-        quote! { ::pomme_sdk::chat::register_commands(); }
-    } else {
-        quote! {}
-    };
-    let sound = if manifest.declares(Hook::Sound) {
-        quote! { ::pomme_sdk::sound::dispatch(call) }
-    } else {
-        quote! { sound::SoundVerdict { result: ::pomme_sdk::ActionResult::Pass, sound: call.sound } }
-    };
     let handlers = HANDLER_HOOKS
         .iter()
         .chain(&FRAMES_HOOKS)
@@ -441,7 +350,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         .map(|hook| {
             let has = handler_const(*hook);
             let name = hook.name();
-            quote! { if PommeMod::#has { ::pomme_sdk::events::note_handler(#name); } }
+            quote! { if PommeMod::#has { handlers.push(#name); } }
         })
         .collect::<Vec<_>>();
     let channels = manifest.server.iter().flat_map(|server| {
@@ -464,29 +373,16 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         let method = format_ident!("{event}");
         let hidden = lifecycle_hidden(event);
         if *event == REGISTER {
-            return quote! {
-                fn #method() -> ::std::result::Result<(), ::std::string::String> {
-                    #(#block_checks)*
-                    ::pomme_sdk::events::begin(ids::MOD_ID, ids::HOOKS, ids::KEYBINDS);
-                    #(#handlers)*
-                    let own = PommeMod::#hidden();
-                    #register_commands
-                    ::pomme_sdk::events::finish(own)
+            quote! {
+                fn #method(&self) -> ::std::result::Result<(), ::std::string::String> {
+                    PommeMod::#hidden()
                 }
-            };
-        }
-        let event_call = LIFECYCLE_EVENTS
-            .iter()
-            .find(|(name, ..)| name == event)
-            .map(|(_, group, accessor)| {
-                let group = format_ident!("{group}");
-                let accessor = format_ident!("{accessor}");
-                quote! { ::pomme_sdk::events::#group::#accessor().invoke(); }
-            });
-        quote! {
-            fn #method() {
-                PommeMod::#hidden();
-                #event_call
+            }
+        } else {
+            quote! {
+                fn #method(&self) {
+                    PommeMod::#hidden();
+                }
             }
         }
     });
@@ -513,44 +409,24 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             #(#block_modules)*
         }
 
-        #[allow(unused_imports)]
         const _: () = {
-            use ::pomme_sdk::bindings::exports::pomme::mods::{
-                block_handler, chat, events, frames, hud, input, interaction, lifecycle,
-                payload_handler, raw_input, screens, sound, tooltip, view, worker_handler,
-            };
+            use ::pomme_sdk::blocks::{BlockQuery, CacheValue};
+            use ::pomme_sdk::frames::{Defaults as _, FrameVerdict};
+            use ::pomme_sdk::hooks::Defaults as _;
+            use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
 
             #[doc(hidden)]
             trait BlockDefaults {
                 #(
                     const #block_consts: bool = false;
 
-                    fn #block_hidden_names(
-                        _: &::pomme_sdk::blocks::BlockQuery,
-                    ) -> ::std::vec::Vec<::pomme_sdk::blocks::CacheValue> {
+                    fn #block_hidden_names(_: &BlockQuery) -> ::std::vec::Vec<CacheValue> {
                         ::std::vec::Vec::new()
                     }
                 )*
             }
 
             impl<T> BlockDefaults for T {}
-
-            impl block_handler::Guest for PommeMod {
-                fn compute_cache(
-                    query: block_handler::CacheQuery,
-                ) -> ::std::result::Result<
-                    ::std::vec::Vec<block_handler::CacheValue>,
-                    ::std::string::String,
-                > {
-                    let query = ::pomme_sdk::blocks::BlockQuery::new(query);
-                    match query.block() {
-                        #(#block_names => ::std::result::Result::Ok(PommeMod::#block_hidden_names(&query)),)*
-                        other => ::std::result::Result::Err(::std::format!(
-                            "{other} has no cache handler"
-                        )),
-                    }
-                }
-            }
 
             #[doc(hidden)]
             trait WorkerDefaults {
@@ -559,127 +435,82 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
 
             impl<T> WorkerDefaults for T {}
 
-            impl worker_handler::Guest for PommeMod {
-                fn on_message(from: ::std::string::String, data: ::std::vec::Vec<u8>) {
+            impl ::pomme_sdk::export::Mod for PommeMod {
+                fn id(&self) -> &'static str {
+                    ids::MOD_ID
+                }
+
+                fn hooks(&self) -> &'static [&'static str] {
+                    ids::HOOKS
+                }
+
+                fn keybinds(&self) -> &'static [&'static str] {
+                    ids::KEYBINDS
+                }
+
+                fn handlers(&self) -> ::std::vec::Vec<&'static str> {
+                    #[allow(unused_mut)]
+                    let mut handlers = ::std::vec::Vec::new();
+                    #(#handlers)*
+                    handlers
+                }
+
+                fn check_blocks(&self) -> ::std::result::Result<(), ::std::string::String> {
+                    #(#block_checks)*
+                    ::std::result::Result::Ok(())
+                }
+
+                #(#lifecycle)*
+
+                fn build_view(&self, view: &mut ::pomme_sdk::RenderView) {
+                    PommeMod::__pomme_build_view(view);
+                }
+
+                fn filter_input(&self, frame: &mut ::pomme_sdk::InputFrame) {
+                    PommeMod::__pomme_filter_input(frame);
+                }
+
+                fn frames_in(&self, frame: &[u8]) -> FrameVerdict {
+                    PommeMod::__pomme_frames_in(frame)
+                }
+
+                fn frames_out(&self, frame: &[u8]) -> FrameVerdict {
+                    PommeMod::__pomme_frames_out(frame)
+                }
+
+                fn config_frames_in(&self, frame: &[u8]) -> FrameVerdict {
+                    PommeMod::__pomme_config_frames_in(frame)
+                }
+
+                fn config_frames_out(&self, frame: &[u8]) -> FrameVerdict {
+                    PommeMod::__pomme_config_frames_out(frame)
+                }
+
+                fn compute_cache(
+                    &self,
+                    query: &BlockQuery,
+                ) -> ::std::option::Option<::std::vec::Vec<CacheValue>> {
+                    match query.block() {
+                        #(#block_names => ::std::option::Option::Some(
+                            PommeMod::#block_hidden_names(query),
+                        ),)*
+                        _ => ::std::option::Option::None,
+                    }
+                }
+
+                fn on_message(&self, from: &str, data: &[u8]) {
                     match ::pomme_sdk::worker::name().as_str() {
-                        #(#worker_names => PommeMod::#worker_hidden_names(&from, &data),)*
+                        #(#worker_names => PommeMod::#worker_hidden_names(from, data),)*
                         _ => {}
                     }
                 }
             }
-            use ::pomme_sdk::frames::Defaults as _;
-            use ::pomme_sdk::hooks::Defaults as _;
-            use ::pomme_sdk::lifecycle::{Defaults as _, RegisterDefault as _};
-
-            impl lifecycle::Guest for PommeMod {
-                #(#lifecycle)*
-            }
-
-            impl events::Guest for PommeMod {
-                fn on_event(call: events::EventCall) -> ::pomme_sdk::ActionResult {
-                    ::pomme_sdk::events::dispatch(call)
-                }
-            }
-
-            impl view::Guest for PommeMod {
-                fn build_view(mut view: ::pomme_sdk::RenderView) -> ::pomme_sdk::RenderView {
-                    #build_view
-                    view
-                }
-            }
-
-            impl hud::Guest for PommeMod {
-                fn draw_hud(frame: hud::Frame) -> hud::Drawn {
-                    #draw_hud
-                }
-            }
-
-            impl tooltip::Guest for PommeMod {
-                fn item_tooltip(
-                    stack: ::pomme_sdk::tooltip::ItemStack,
-                    advanced: bool,
-                ) -> ::std::vec::Vec<tooltip::Line> {
-                    #item_tooltip
-                }
-            }
-
-            impl screens::Guest for PommeMod {
-                fn draw_screen(frame: screens::ScreenFrame) -> screens::ScreenUi {
-                    #draw_screen
-                }
-
-                fn clicked(screen: ::std::string::String, button: ::std::string::String) {
-                    #screen_clicked
-                }
-            }
-
-            impl raw_input::Guest for PommeMod {
-                fn on_raw_input(call: raw_input::RawCall) -> ::pomme_sdk::ActionResult {
-                    #raw_input
-                }
-            }
-
-            impl interaction::Guest for PommeMod {
-                fn on_interact(call: interaction::InteractCall) -> ::pomme_sdk::ActionResult {
-                    #interact
-                }
-            }
-
-            impl chat::Guest for PommeMod {
-                fn on_received(call: chat::ReceivedCall) -> chat::Verdict {
-                    #chat_received
-                }
-
-                fn on_send(call: chat::SentCall) -> chat::Verdict {
-                    #chat_send
-                }
-
-                fn run_command(
-                    call: chat::CommandCall,
-                ) -> ::std::result::Result<(), ::std::string::String> {
-                    #run_command
-                }
-            }
-
-            impl frames::Guest for PommeMod {
-                fn on_frame_in(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
-                    PommeMod::__pomme_frames_in(&frame)
-                }
-
-                fn on_frame_out(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
-                    PommeMod::__pomme_frames_out(&frame)
-                }
-
-                fn on_config_frame_in(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
-                    PommeMod::__pomme_config_frames_in(&frame)
-                }
-
-                fn on_config_frame_out(frame: ::std::vec::Vec<u8>) -> frames::FrameVerdict {
-                    PommeMod::__pomme_config_frames_out(&frame)
-                }
-            }
-
-            impl sound::Guest for PommeMod {
-                fn on_sound(call: sound::SoundCall) -> sound::SoundVerdict {
-                    #sound
-                }
-            }
-
-            impl payload_handler::Guest for PommeMod {
-                fn on_payload(channel: ::std::string::String, data: ::std::vec::Vec<u8>) {
-                    ::pomme_sdk::network::dispatch(&channel, &data);
-                }
-            }
-
-            impl input::Guest for PommeMod {
-                fn filter_input(mut frame: ::pomme_sdk::InputFrame) -> ::pomme_sdk::InputFrame {
-                    #filter_input
-                    frame
-                }
-            }
         };
 
-        ::pomme_sdk::bindings::export!(PommeMod with_types_in ::pomme_sdk::bindings);
+        #[unsafe(no_mangle)]
+        fn __pomme_exports() -> &'static dyn ::pomme_sdk::export::Mod {
+            &PommeMod
+        }
     })
 }
 

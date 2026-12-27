@@ -8,7 +8,17 @@
 //! own memory, and it does not run `register`, so a handler keeps what it needs
 //! in its own statics and talks to the main instance with `worker::post`.
 
-pub use crate::bindings::exports::pomme::mods::frames::FrameVerdict;
+mirror! {
+    crate::bindings::exports::pomme::mods::frames::FrameVerdict =>
+    /// What a handler makes of a frame: `Pass` leaves it, `Drop` removes it
+    /// and `Replace` stands zero or more frames in its place.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum FrameVerdict {
+        Pass,
+        Drop,
+        Replace(frames: Vec<Vec<u8>>),
+    }
+}
 
 /// What a mod with no handler for a direction does: lets the frame through.
 #[doc(hidden)]

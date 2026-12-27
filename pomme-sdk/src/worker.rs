@@ -8,7 +8,17 @@
 pub use pomme_sdk_macros::worker;
 
 use crate::bindings::pomme::mods::worker;
-pub use crate::bindings::pomme::mods::worker::WorkerError;
+use crate::convert::Cross;
+
+mirror_error! {
+    worker::WorkerError =>
+    pub enum WorkerError {
+        UnknownTarget = "unknown-target",
+        TooLarge = "too-large",
+        Full = "full",
+        Stopped = "stopped",
+    }
+}
 
 /// The name of this instance: `main` or a declared worker.
 #[must_use]
@@ -19,5 +29,5 @@ pub fn name() -> String {
 /// Queues `data` for the instance `target`. The main instance receives its
 /// messages at the start of a tick.
 pub fn post(target: &str, data: &[u8]) -> Result<(), WorkerError> {
-    worker::post(target, data)
+    worker::post(target, data).cross()
 }

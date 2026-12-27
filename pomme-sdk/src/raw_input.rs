@@ -4,11 +4,134 @@
 //! decided separately. Needs the `raw_input` hook.
 
 use crate::ActionResult;
-pub use crate::bindings::exports::pomme::mods::raw_input::{
-    CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, KeyEvent, LookDelta,
-    MouseButtonEvent, RawCall, RawEvent, ScrollEvent, TouchEvent, TouchPhase,
-};
+use crate::bindings::exports::pomme::mods::raw_input as wire;
 use crate::events::{HOOK_RAW_INPUT, cancellable};
+
+mirror! {
+    wire::KeyEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct KeyEvent {
+        /// The winit key code name, such as `KeyW`.
+        pub code: String,
+        pub pressed: bool,
+        pub repeat: bool,
+        /// See the `MODIFIER_*` bits.
+        pub modifiers: u8,
+    }
+}
+
+mirror! {
+    wire::MouseButtonEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct MouseButtonEvent {
+        /// `left`, `right`, `middle`, `back`, `forward` or `other-<n>`.
+        pub button: String,
+        pub pressed: bool,
+    }
+}
+
+mirror! {
+    wire::CursorEvent =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct CursorEvent {
+        pub x: f64,
+        pub y: f64,
+    }
+}
+
+mirror! {
+    wire::LookDelta =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LookDelta {
+        pub dx: f64,
+        pub dy: f64,
+    }
+}
+
+mirror! {
+    wire::ScrollEvent =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ScrollEvent {
+        pub dx: f64,
+        pub dy: f64,
+    }
+}
+
+mirror! {
+    wire::GamepadButton =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GamepadButton {
+        pub name: String,
+        pub pressed: bool,
+    }
+}
+
+mirror! {
+    wire::GamepadAxis =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GamepadAxis {
+        pub name: String,
+        pub value: f32,
+    }
+}
+
+mirror! {
+    wire::GamepadKind =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum GamepadKind {
+        Connected(connected: bool),
+        Button(button: GamepadButton),
+        Axis(axis: GamepadAxis),
+    }
+}
+
+mirror! {
+    wire::GamepadEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GamepadEvent {
+        pub pad: u32,
+        pub kind: GamepadKind,
+    }
+}
+
+mirror! {
+    wire::TouchPhase =>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum TouchPhase {
+        Started,
+        Moved,
+        Ended,
+        Cancelled,
+    }
+}
+
+mirror! {
+    wire::TouchEvent =>
+    /// One finger on a touch screen, in window pixels.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct TouchEvent {
+        pub id: u64,
+        pub phase: TouchPhase,
+        pub x: f64,
+        pub y: f64,
+    }
+}
+
+mirror! {
+    wire::RawEvent =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum RawEvent {
+        Key(event: KeyEvent),
+        Text(text: String),
+        MouseButton(event: MouseButtonEvent),
+        Cursor(event: CursorEvent),
+        LookDelta(delta: LookDelta),
+        Scroll(event: ScrollEvent),
+        Gamepad(event: GamepadEvent),
+        Focus(focused: bool),
+        Touch(event: TouchEvent),
+    }
+}
 
 pub const MODIFIER_SHIFT: u8 = 1;
 pub const MODIFIER_CONTROL: u8 = 2;
@@ -32,15 +155,13 @@ impl KeyEvent {
     }
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch(call: RawCall) -> ActionResult {
-    match call.cancelled_by {
+pub(crate) fn dispatch(event: RawEvent, cancelled_by: Option<String>) -> ActionResult {
+    match cancelled_by {
         Some(by) => {
-            ClientRawInputEvents::raw_input().notify(&call.event, &by);
+            ClientRawInputEvents::raw_input().notify(&event, &by);
             ActionResult::Pass
         }
-        None => ClientRawInputEvents::raw_input().invoke(&call.event),
+        None => ClientRawInputEvents::raw_input().invoke(&event),
     }
 }
 
@@ -74,11 +195,7 @@ mod tests {
             RawEvent::Key(key) if key.code == "KeyG" => ActionResult::Consume,
             _ => ActionResult::Pass,
         });
-        let call = |event| RawCall {
-            event,
-            cancelled_by: None,
-        };
-        assert_eq!(dispatch(call(RawEvent::Key(key(0)))), ActionResult::Consume);
-        assert_eq!(dispatch(call(RawEvent::Focus(true))), ActionResult::Pass);
+        assert_eq!(dispatch(RawEvent::Key(key(0)), None), ActionResult::Consume);
+        assert_eq!(dispatch(RawEvent::Focus(true), None), ActionResult::Pass);
     }
 }

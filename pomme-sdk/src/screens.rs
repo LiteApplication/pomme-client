@@ -13,14 +13,82 @@
 use std::ops::{Deref, DerefMut};
 
 use crate::Identifier;
+use crate::bindings::exports::pomme::mods::screens as wire;
 use crate::bindings::exports::pomme::mods::screens::{Button, ScreenUi as WireUi};
-pub use crate::bindings::exports::pomme::mods::screens::{
-    ContainerLayout, Rect, ScreenFrame, SlotPlace,
-};
 use crate::bindings::pomme::mods::screen_control;
-pub use crate::bindings::pomme::mods::screen_control::ScreenError;
 use crate::canvas::Canvas;
+use crate::convert::Cross;
 use crate::events::ScreenEvents;
+
+mirror! {
+    wire::SlotPlace =>
+    /// Where a slot of a container is drawn, relative to the panel.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SlotPlace {
+        pub index: u32,
+        pub x: i32,
+        pub y: i32,
+        pub inventory: bool,
+    }
+}
+
+mirror! {
+    wire::Rect =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Rect {
+        pub x: i32,
+        pub y: i32,
+        pub w: i32,
+        pub h: i32,
+    }
+}
+
+mirror! {
+    wire::ContainerLayout =>
+    /// What a vanilla container's screen holds, relative to the panel: its
+    /// menu, the title, every slot with the menu slot index it shows
+    /// (`inventory` is the player's own rows and hotbar), and the rectangle
+    /// those fill.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ContainerLayout {
+        pub menu: String,
+        pub title: String,
+        /// Where the title is drawn, relative to the panel.
+        pub title_x: i32,
+        pub title_y: i32,
+        pub slots: Vec<SlotPlace>,
+        pub inventory: Rect,
+    }
+}
+
+mirror! {
+    wire::ScreenFrame =>
+    /// The screen being drawn and the panel every coordinate is relative to.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ScreenFrame {
+        pub screen: String,
+        pub width: i32,
+        pub height: i32,
+        pub x: i32,
+        pub y: i32,
+        pub w: i32,
+        pub h: i32,
+        pub mouse_x: i32,
+        pub mouse_y: i32,
+        pub ticks: u64,
+        /// Set for a vanilla container's screen.
+        pub container: Option<ContainerLayout>,
+    }
+}
+
+mirror_error! {
+    screen_control::ScreenError =>
+    pub enum ScreenError {
+        NotYours = "not-yours",
+        Unknown = "unknown",
+        Full = "full",
+    }
+}
 
 /// The pause menu.
 pub const PAUSE_SCREEN: Identifier = Identifier::new("minecraft", "pause");
@@ -82,7 +150,7 @@ impl ScreenUi {
 /// owns the id may open it, and the mod's container menus are opened by the
 /// server, not by the mod.
 pub fn open(screen: Identifier) -> Result<(), ScreenError> {
-    screen_control::open(&screen.to_string())
+    screen_control::open(&screen.to_string()).cross()
 }
 
 /// Closes the screen this mod opened, if it is the one open.
@@ -90,9 +158,7 @@ pub fn close() {
     screen_control::close();
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn draw(frame: &ScreenFrame) -> WireUi {
+pub(crate) fn draw(frame: &ScreenFrame) -> WireUi {
     let mut ui = ScreenUi::default();
     ScreenEvents::draw().invoke(frame, &mut ui);
     WireUi {
@@ -101,7 +167,6 @@ pub fn draw(frame: &ScreenFrame) -> WireUi {
     }
 }
 
-#[doc(hidden)]
-pub fn clicked(screen: &str, button: &str) {
+pub(crate) fn clicked(screen: &str, button: &str) {
     ScreenEvents::button_clicked().invoke(screen, button);
 }

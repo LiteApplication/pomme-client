@@ -3,8 +3,20 @@
 //! 0.5 to 2, and an empty `id` leaves the sound's. Needs the `sound` hook.
 
 use crate::ActionResult;
-pub use crate::bindings::exports::pomme::mods::sound::{SoundCall, SoundEvent, SoundVerdict};
 use crate::events::{HOOK_SOUND, cancellable};
+
+mirror! {
+    crate::bindings::exports::pomme::mods::sound::SoundEvent =>
+    /// A sound about to play.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SoundEvent {
+        pub id: String,
+        pub category: String,
+        pub position: Option<(f64, f64, f64)>,
+        pub volume: f32,
+        pub pitch: f32,
+    }
+}
 
 pub struct SoundEvents;
 
@@ -15,13 +27,10 @@ cancellable!(
     (sound: &mut SoundEvent) -> ActionResult, observed (sound: &SoundEvent)
 );
 
-#[doc(hidden)]
-#[must_use]
-pub fn dispatch(call: SoundCall) -> SoundVerdict {
-    let SoundCall {
-        mut sound,
-        cancelled_by,
-    } = call;
+pub(crate) fn dispatch(
+    mut sound: SoundEvent,
+    cancelled_by: Option<String>,
+) -> (ActionResult, SoundEvent) {
     let result = match cancelled_by {
         Some(by) => {
             SoundEvents::play().notify(&sound, &by);
@@ -29,7 +38,7 @@ pub fn dispatch(call: SoundCall) -> SoundVerdict {
         }
         None => SoundEvents::play().invoke(&mut sound),
     };
-    SoundVerdict { result, sound }
+    (result, sound)
 }
 
 #[cfg(test)]
@@ -37,17 +46,15 @@ mod tests {
     use super::*;
     use crate::events::begin;
 
-    fn call(cancelled_by: Option<&str>) -> SoundCall {
-        SoundCall {
-            sound: SoundEvent {
-                id: "minecraft:entity.generic.explode".to_owned(),
-                category: "block".to_owned(),
-                position: None,
-                volume: 1.0,
-                pitch: 1.0,
-            },
-            cancelled_by: cancelled_by.map(str::to_owned),
-        }
+    fn play(cancelled_by: Option<&str>) -> (ActionResult, SoundEvent) {
+        let sound = SoundEvent {
+            id: "minecraft:entity.generic.explode".to_owned(),
+            category: "block".to_owned(),
+            position: None,
+            volume: 1.0,
+            pitch: 1.0,
+        };
+        dispatch(sound, cancelled_by.map(str::to_owned))
     }
 
     #[test]
@@ -64,11 +71,11 @@ mod tests {
             }
             ActionResult::Pass
         });
-        let verdict = dispatch(call(None));
-        assert_eq!(verdict.result, ActionResult::Pass);
-        assert_eq!((verdict.sound.volume, verdict.sound.pitch), (0.5, 2.0));
+        let (result, sound) = play(None);
+        assert_eq!(result, ActionResult::Pass);
+        assert_eq!((sound.volume, sound.pitch), (0.5, 2.0));
         event.register(|_| ActionResult::Fail);
-        assert_eq!(dispatch(call(None)).result, ActionResult::Fail);
+        assert_eq!(play(None).0, ActionResult::Fail);
     }
 
     #[test]
@@ -78,10 +85,7 @@ mod tests {
             sound.volume = 9.0;
             ActionResult::Pass
         });
-        let verdict = dispatch(call(Some("guard")));
-        assert_eq!(
-            (verdict.result, verdict.sound.volume),
-            (ActionResult::Pass, 1.0)
-        );
+        let (result, sound) = play(Some("guard"));
+        assert_eq!((result, sound.volume), (ActionResult::Pass, 1.0));
     }
 }

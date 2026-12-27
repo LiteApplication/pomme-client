@@ -5,7 +5,8 @@ next to a `pomme.mod.json` manifest. This crate holds the types the host and the
 share, and its macros wire your functions to the host at compile time.
 
 The interface is the WIT package in `pomme-mods/wit/mod.wit` (`pomme:mods`). The SDK
-generates its bindings from that file, so there is one definition. It is unstable until
+generates its bindings from that file, so there is one definition, and keeps them to
+itself: a mod only sees Rust standard types and the SDK's own. It is unstable until
 v1.
 
 ## Quick start

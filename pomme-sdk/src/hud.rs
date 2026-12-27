@@ -7,11 +7,31 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::hud::{
-    Clip, Drawn, Element, Frame, Layer, LayerBounds, Placement,
+    Clip, Drawn, Element, Frame, LayerBounds, Placement,
 };
 use crate::bindings::pomme::mods::hud_control as host;
 use crate::canvas::Canvas;
+use crate::convert::Cross;
 use crate::{Identifier, events};
+
+mirror! {
+    crate::bindings::exports::pomme::mods::hud::Layer =>
+    /// A vanilla HUD layer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Layer {
+        Hotbar,
+        ArmorBar,
+        HealthBar,
+        FoodBar,
+        AirBar,
+        ExperienceBar,
+        Crosshair,
+        BossBars,
+        Effects,
+        Scoreboard,
+        VehicleHearts,
+    }
+}
 
 const HOOK_DRAW_HUD: &str = "draw_hud";
 pub use crate::canvas::OPAQUE_WHITE;
@@ -121,7 +141,7 @@ impl DrawContext<'_> {
         self.frame
             .layers
             .iter()
-            .find(|bounds: &&LayerBounds| bounds.layer == layer)
+            .find(|bounds: &&LayerBounds| Cross::<Layer>::cross(bounds.layer) == layer)
             .map(|bounds| Bounds {
                 x: bounds.x,
                 y: bounds.y,
@@ -227,9 +247,7 @@ impl HudElementRegistry {
     }
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn draw(frame: &Frame) -> Drawn {
+pub(crate) fn draw(frame: &Frame) -> Drawn {
     ATTACHMENTS.with_borrow(|attachments| {
         let mut drawn = Drawn {
             elements: Vec::new(),
@@ -245,13 +263,13 @@ pub fn draw(frame: &Frame) -> Drawn {
             };
             (attached.callback)(&mut context);
             for layer in context.hidden_layers {
-                if !drawn.hide_layers.contains(&layer) {
-                    drawn.hide_layers.push(layer);
+                if !drawn.hide_layers.contains(&layer.cross()) {
+                    drawn.hide_layers.push(layer.cross());
                 }
             }
             if !context.canvas.is_empty() {
                 drawn.elements.push(Element {
-                    layer: attached.layer,
+                    layer: attached.layer.cross(),
                     placement: attached.placement,
                     order: i32::try_from(order).unwrap_or(i32::MAX),
                     clip: context.clip,

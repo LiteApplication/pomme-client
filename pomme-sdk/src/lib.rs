@@ -2,16 +2,11 @@
 
 use std::fmt;
 
+#[macro_use]
+mod convert;
+mod bindings;
 #[doc(hidden)]
-pub mod bindings {
-    wit_bindgen::generate!({
-        world: "mod-world",
-        path: "../pomme-mods/wit",
-        additional_derives: [PartialEq],
-        pub_export_macro: true,
-        default_bindings_module: "pomme_sdk::bindings",
-    });
-}
+pub mod export;
 
 pub mod blocks;
 pub mod canvas;
@@ -33,14 +28,128 @@ pub mod text;
 pub mod tooltip;
 pub mod worker;
 
-pub use bindings::exports::pomme::mods::input::InputFrame;
-pub use bindings::exports::pomme::mods::view::RenderView;
-pub use bindings::pomme::mods::cancel::ActionResult;
-pub use bindings::pomme::mods::log::Level;
-pub use bindings::pomme::mods::player::{Effect, LocalPlayer};
-use bindings::pomme::mods::settings::SettingValue;
 use bindings::pomme::mods::{keybinds, log as host_log, settings};
 pub use pomme_sdk_macros::{block, frames, hook, lifecycle, mod_main};
+
+use crate::convert::Cross;
+use crate::tooltip::ItemStack;
+
+mirror! {
+    bindings::exports::pomme::mods::input::InputFrame =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct InputFrame {
+        pub forward: bool,
+        pub backward: bool,
+        pub left: bool,
+        pub right: bool,
+        pub jump: bool,
+        pub sneak: bool,
+        pub sprint: bool,
+        pub look_yaw: f32,
+        pub look_pitch: f32,
+        /// Held or pressed since the last tick. A mod that clears one consumes
+        /// it: the game does not attack, use, drop or swap for it. A mod
+        /// cannot add a press that was not there.
+        pub attack: bool,
+        pub use_item: bool,
+        pub drop: bool,
+        pub swap_hands: bool,
+        /// Keeps the held slot from changing: the digits, the wheel and the
+        /// bumpers do nothing while it is set.
+        pub lock_hotbar: bool,
+    }
+}
+
+mirror! {
+    bindings::exports::pomme::mods::view::RenderView =>
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct RenderView {
+        pub x: f64,
+        pub y: f64,
+        pub z: f64,
+        pub yaw: f32,
+        pub pitch: f32,
+        pub fov: f32,
+        /// Real seconds since the previous frame; read only, the game ignores
+        /// what a mod returns here.
+        pub delta_seconds: f32,
+    }
+}
+
+mirror! {
+    bindings::pomme::mods::cancel::ActionResult =>
+    /// What a mod says of an action it may cancel, as Fabric's
+    /// `InteractionResult` does: anything but `pass` cancels the game's own
+    /// handling. `success` and `consume` count as handled, `success` swings
+    /// the arm, and `fail` cancels without a swing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum ActionResult {
+        Pass,
+        Success,
+        Consume,
+        Fail,
+    }
+}
+
+mirror! {
+    bindings::pomme::mods::log::Level =>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Level {
+        Trace,
+        Debug,
+        Info,
+        Warn,
+        Error,
+    }
+}
+
+mirror! {
+    bindings::pomme::mods::player::Effect =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Effect {
+        pub id: String,
+        pub amplifier: u32,
+        pub duration: i32,
+    }
+}
+
+mirror! {
+    bindings::pomme::mods::player::LocalPlayer =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LocalPlayer {
+        pub health: f32,
+        pub max_health: f32,
+        pub absorption: f32,
+        pub food_level: u32,
+        pub saturation: f32,
+        /// The client's estimate of the food exhaustion, 0 to 40: the server
+        /// never sends it, so the client replays vanilla's rules (movement,
+        /// jumping, attacks, breaking blocks, damage, regeneration).
+        pub exhaustion_estimate: f32,
+        pub armor: u32,
+        pub game_mode: u8,
+        pub hardcore: bool,
+        pub x: f64,
+        pub y: f64,
+        pub z: f64,
+        pub selected_slot: u8,
+        pub main_hand: Option<ItemStack>,
+        pub off_hand: Option<ItemStack>,
+        pub effects: Vec<Effect>,
+    }
+}
+
+mirror! {
+    bindings::pomme::mods::settings::SettingValue =>
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum SettingValue {
+        Boolean(value: bool),
+        Integer(value: i64),
+        Decimal(value: f64),
+        Choice(value: String),
+        Text(value: String),
+    }
+}
 
 pub mod paths {
     pub const DATA: &str = "/data";
@@ -159,7 +268,7 @@ pub mod lifecycle {
 
 /// Writes a line to Pomme's log, tagged with the mod id.
 pub fn log(level: Level, message: &str) {
-    host_log::log(level, message);
+    host_log::log(level.cross(), message);
 }
 
 pub fn trace(message: &str) {
@@ -297,6 +406,7 @@ impl<T: SettingType> Setting<T> {
     #[must_use]
     pub fn get(&self) -> T {
         settings::get(self.id)
+            .cross()
             .and_then(T::from_setting)
             .unwrap_or_else(self.default)
     }
@@ -338,7 +448,7 @@ impl LocalPlayer {
     /// never a player.
     #[must_use]
     pub fn get() -> Option<Self> {
-        bindings::pomme::mods::player::get()
+        bindings::pomme::mods::player::get().cross()
     }
 }
 

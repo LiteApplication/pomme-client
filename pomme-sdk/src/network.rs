@@ -7,7 +7,17 @@ use std::collections::HashMap;
 
 use crate::Identifier;
 use crate::bindings::pomme::mods::payload;
-pub use crate::bindings::pomme::mods::payload::SendError;
+use crate::convert::Cross;
+
+mirror_error! {
+    payload::SendError =>
+    pub enum SendError {
+        NotConnected = "not-connected",
+        NotDeclared = "not-declared",
+        TooLarge = "too-large",
+        RateLimited = "rate-limited",
+    }
+}
 
 type Receiver = Box<dyn FnMut(&[u8])>;
 
@@ -33,7 +43,7 @@ impl ClientPlayNetworking {
     /// the tick; one over 32767 bytes, one for an undeclared channel and one
     /// while not connected are refused.
     pub fn send(channel: Identifier, data: &[u8]) -> Result<(), SendError> {
-        payload::send(channel.path, data)
+        payload::send(channel.path, data).cross()
     }
 
     /// Whether the server announced that it listens on `channel`.
@@ -43,8 +53,7 @@ impl ClientPlayNetworking {
     }
 }
 
-#[doc(hidden)]
-pub fn dispatch(path: &str, data: &[u8]) {
+pub(crate) fn dispatch(path: &str, data: &[u8]) {
     let Some((key, mut receiver)) =
         RECEIVERS.with(|receivers| receivers.borrow_mut().remove_entry(path))
     else {
