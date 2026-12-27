@@ -29,6 +29,19 @@ pub struct StateShape {
     pub outline: Option<&'static [LocalBox]>,
 }
 
+/// The sound events and levels a block makes of its own, over the ones of the
+/// vanilla block it takes its sounds from; an empty event is silent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SoundOverrides {
+    pub volume: Option<f32>,
+    pub pitch: Option<f32>,
+    pub break_event: Option<&'static str>,
+    pub step_event: Option<&'static str>,
+    pub place_event: Option<&'static str>,
+    pub hit_event: Option<&'static str>,
+    pub fall_event: Option<&'static str>,
+}
+
 /// What a block's data gives its states. `None` shapes are a full cube, as
 /// in the vanilla table, and an empty slice is no shape at all.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +55,9 @@ pub struct DynamicBlockData {
     pub push_reaction: PushReaction,
     /// The vanilla block whose sounds the block makes.
     pub sounds: Option<&'static str>,
+    pub sound_events: Option<&'static SoundOverrides>,
+    /// The block tags the block is in.
+    pub tags: &'static [&'static str],
     /// Shapes of the states that differ from the block's own, first match
     /// first.
     pub state_shapes: &'static [StateShape],
@@ -60,6 +76,8 @@ impl Default for DynamicBlockData {
             outline: None,
             push_reaction: PushReaction::Normal,
             sounds: None,
+            sound_events: None,
+            tags: &[],
             state_shapes: &[],
             cache: None,
         }
@@ -184,9 +202,17 @@ pub struct DynamicBlocks {
     entries: Vec<Entry>,
     ids: HashMap<&'static str, usize>,
     generation: u64,
+    /// How many block states the connected server numbers, as its bridge
+    /// declared; cache variants are never numbered below it.
+    server_states: u32,
 }
 
 impl DynamicBlocks {
+    pub fn set_server_state_count(&mut self, count: u32) {
+        self.server_states = count;
+        self.generation += 1;
+    }
+
     pub fn add_block(
         &mut self,
         name: &str,
@@ -278,6 +304,7 @@ impl DynamicBlocks {
         for entry in &mut self.entries {
             entry.first_state = None;
         }
+        self.server_states = 0;
         self.generation += 1;
     }
 
@@ -285,6 +312,14 @@ impl DynamicBlocks {
         let generation = self.generation + 1;
         *self = Self::default();
         self.generation = generation;
+    }
+
+    /// Every (tag, block name) the loaded blocks declare.
+    pub(crate) fn mod_tags(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.entries.iter().flat_map(|entry| {
+            let tags = entry.data.map_or(&[][..], |data| data.tags);
+            tags.iter().map(|tag| (*tag, entry.name))
+        })
     }
 
     pub fn id_of(&self, name: &str) -> Option<DynamicBlockId> {
@@ -325,6 +360,7 @@ impl DynamicBlocks {
                     entry: id,
                     states: build_states(entry, data),
                     sounds: data.sounds,
+                    sound_events: data.sound_events,
                     render: OnceLock::new(),
                     cache: data.cache,
                     variants: Box::default(),
@@ -335,9 +371,11 @@ impl DynamicBlocks {
             .collect();
         blocks.sort_unstable_by_key(|block| block.first);
         let mut variant_end = VARIANT_SPACE_END;
-        let free_from = blocks.last().map_or(vanilla_len as u32, |last| {
-            last.end().max(vanilla_len as u32)
-        });
+        let free_from = blocks
+            .last()
+            .map_or(0, DynamicBlockStates::end)
+            .max(vanilla_len as u32)
+            .max(self.server_states);
         for block in &mut blocks {
             let Some(cache) = block.cache else { continue };
             let count = block.states.len() as u32 * cache.combinations();
@@ -511,6 +549,7 @@ struct DynamicBlockStates {
     entry: usize,
     states: Box<[BlockStateData]>,
     sounds: Option<&'static str>,
+    sound_events: Option<&'static SoundOverrides>,
     render: OnceLock<Box<[StateRender]>>,
     cache: Option<&'static BlockCache>,
     /// One state per (state, cache combination), numbered from `variant_first`
@@ -626,6 +665,13 @@ impl DynamicStates {
             .iter()
             .find(|block| block.states[0].id == name)?
             .sounds
+    }
+
+    pub(crate) fn sound_overrides(&self, name: &str) -> Option<&'static SoundOverrides> {
+        self.blocks
+            .iter()
+            .find(|block| block.states[0].id == name)?
+            .sound_events
     }
 
     pub(crate) fn first_state_of(&self, name: &str) -> Option<BlockState> {
@@ -774,6 +820,22 @@ mod tests {
             Some(2)
         );
         assert!(states.cache_of(variant).is_none());
+    }
+
+    #[test]
+    fn variants_sit_above_the_state_count_the_server_declared() {
+        let mut blocks = DynamicBlocks::default();
+        blocks
+            .add_block("mod:pipe", &machine(), pipe_data())
+            .unwrap();
+        blocks.bind_block("mod:pipe", 100).unwrap();
+        blocks.set_server_state_count(60000);
+        let variant = blocks.publish(100).variant(state(101), 5);
+        assert!(u32::from(variant) >= 60000);
+        blocks.set_server_state_count(65535);
+        assert_eq!(blocks.publish(100).variant(state(101), 5), state(101));
+        blocks.clear_bindings();
+        assert_eq!(blocks.server_states, 0);
     }
 
     #[test]

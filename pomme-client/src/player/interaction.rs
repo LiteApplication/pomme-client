@@ -2634,7 +2634,8 @@ pub fn raycast(
 ) -> Option<BlockHitResult> {
     let reach_end = origin + dir.as_dvec3() * max_dist as f64;
     crate::physics::collision::traverse_blocks(origin, reach_end, |block_pos| {
-        let state = chunks.get_block_state(block_pos.x, block_pos.y, block_pos.z);
+        let state =
+            chunks.get_shape_state(block_state_table, block_pos.x, block_pos.y, block_pos.z);
         let block_state_data = block_state_table.block_state_data(state);
         if block_state_data.is_air() {
             return None;

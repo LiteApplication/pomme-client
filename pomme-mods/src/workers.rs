@@ -173,6 +173,7 @@ pub(crate) struct WorkerSeed {
     pub(crate) text: Arc<TextMetrics>,
     pub(crate) readable: Readable,
     pub(crate) keybinds: Vec<String>,
+    pub(crate) bindings: ModBindings,
 }
 
 impl WorkerSeed {
@@ -211,7 +212,7 @@ impl WorkerSeed {
             ),
             mounts,
             payloads: ModPayloads::default(),
-            bindings: ModBindings::default(),
+            bindings: self.bindings.clone(),
             screens: ScreenControl::default(),
             chat: ChatControl::default(),
             segments: Arc::clone(&self.segments),
