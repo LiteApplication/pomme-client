@@ -227,7 +227,8 @@ pub struct EffectView {
 }
 
 /// The local player as `local_player` mods read it, refreshed by the client
-/// each frame. `exhaustion` is `None` where the client does not track it.
+/// each frame. `exhaustion_estimate` is the client's estimate: the server never
+/// sends the exhaustion, so the client replays what vanilla adds to it.
 #[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
 #[component(record)]
 pub struct PlayerView {
@@ -238,7 +239,8 @@ pub struct PlayerView {
     #[component(name = "food-level")]
     pub food_level: u32,
     pub saturation: f32,
-    pub exhaustion: Option<f32>,
+    #[component(name = "exhaustion-estimate")]
+    pub exhaustion_estimate: f32,
     pub armor: u32,
     #[component(name = "game-mode")]
     pub game_mode: u8,

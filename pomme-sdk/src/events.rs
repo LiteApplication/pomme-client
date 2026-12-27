@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::bindings::exports::pomme::mods::events::Event as WireEvent;
 pub use crate::bindings::exports::pomme::mods::events::{
-    BlockChange, ChatMessage, EntitySpawn, PlayerExperience, PlayerHealth,
+    BlockChange, ChatMessage, EntitySpawn, EventCall, PlayerExperience, PlayerHealth,
 };
 use crate::screens::{ScreenFrame, ScreenUi};
 use crate::{ActionResult, Identifier, InputFrame, RenderView, error};
@@ -665,6 +665,25 @@ event!(
     /// The player's experience changed. Needs the `events` hook.
     ClientPlayerEvents::experience_changed -> ExperienceChanged, Some(HOOK_EVENTS), (status: &PlayerExperience)
 );
+cancellable!(
+    /// The server is about to change blocks; a result other than `Pass` keeps
+    /// the client from applying the change, so it keeps its blocks until the
+    /// server sends them again. Needs the `events` hook.
+    ClientLevelEvents::before_blocks_change -> BeforeBlocksChange, Some(HOOK_EVENTS),
+    (changes: &[BlockChange]) -> ActionResult, observed (changes: &[BlockChange])
+);
+cancellable!(
+    /// An entity is about to be added to the world; a result other than
+    /// `Pass` keeps the client from adding it. Needs the `events` hook.
+    ClientEntityEvents::before_entity_load -> BeforeEntityLoad, Some(HOOK_EVENTS),
+    (entity: &EntitySpawn) -> ActionResult, observed (entity: &EntitySpawn)
+);
+cancellable!(
+    /// The player's experience is about to change; a result other than `Pass`
+    /// keeps the client from showing the change. Needs the `events` hook.
+    ClientPlayerEvents::before_experience_change -> BeforeExperienceChange, Some(HOOK_EVENTS),
+    (status: &PlayerExperience) -> ActionResult, observed (status: &PlayerExperience)
+);
 event!(
     /// The game mode changed: 0 survival, 1 creative, 2 adventure, 3 spectator.
     /// Needs the `events` hook.
@@ -703,15 +722,51 @@ event!(
 );
 
 #[doc(hidden)]
-pub fn dispatch(event: WireEvent) {
+#[must_use]
+pub fn dispatch(call: EventCall) -> ActionResult {
+    let EventCall {
+        event,
+        cancelled_by,
+    } = call;
+    if let Some(by) = cancelled_by {
+        match &event {
+            WireEvent::BlockChanges(changes) => {
+                ClientLevelEvents::before_blocks_change().notify(changes, &by);
+            }
+            WireEvent::EntitySpawned(entity) => {
+                ClientEntityEvents::before_entity_load().notify(entity, &by);
+            }
+            WireEvent::PlayerExperience(status) => {
+                ClientPlayerEvents::before_experience_change().notify(status, &by);
+            }
+            _ => {}
+        }
+        return ActionResult::Pass;
+    }
     match event {
         WireEvent::ChatMessage(message) => ClientReceiveMessageEvents::chat().invoke(&message),
-        WireEvent::BlockChanges(changes) => ClientLevelEvents::blocks_changed().invoke(&changes),
-        WireEvent::EntitySpawned(entity) => ClientEntityEvents::entity_load().invoke(&entity),
+        WireEvent::BlockChanges(changes) => {
+            let answer = ClientLevelEvents::before_blocks_change().invoke(&changes);
+            if !answer.is_cancel() {
+                ClientLevelEvents::blocks_changed().invoke(&changes);
+            }
+            return answer;
+        }
+        WireEvent::EntitySpawned(entity) => {
+            let answer = ClientEntityEvents::before_entity_load().invoke(&entity);
+            if !answer.is_cancel() {
+                ClientEntityEvents::entity_load().invoke(&entity);
+            }
+            return answer;
+        }
         WireEvent::EntitiesRemoved(ids) => ClientEntityEvents::entities_unload().invoke(&ids),
         WireEvent::PlayerHealth(status) => ClientPlayerEvents::health_changed().invoke(&status),
         WireEvent::PlayerExperience(status) => {
-            ClientPlayerEvents::experience_changed().invoke(&status);
+            let answer = ClientPlayerEvents::before_experience_change().invoke(&status);
+            if !answer.is_cancel() {
+                ClientPlayerEvents::experience_changed().invoke(&status);
+            }
+            return answer;
         }
         WireEvent::GameModeChanged(mode) => ClientPlayerEvents::game_mode_changed().invoke(mode),
         WireEvent::DimensionChanged(name) => {
@@ -720,6 +775,7 @@ pub fn dispatch(event: WireEvent) {
         WireEvent::ScreenOpened(name) => ClientScreenEvents::opened().invoke(&name),
         WireEvent::ScreenClosed(name) => ClientScreenEvents::closed().invoke(&name),
     }
+    ActionResult::Pass
 }
 
 #[cfg(test)]

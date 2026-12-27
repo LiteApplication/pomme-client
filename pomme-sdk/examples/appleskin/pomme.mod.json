@@ -45,7 +45,7 @@
     {
       "id": "exhaustion_underlay",
       "type": "bool",
-      "label": "Exhaustion underlay",
+      "label": "Exhaustion underlay (estimate)",
       "category": "AppleSkin",
       "default": true
     },

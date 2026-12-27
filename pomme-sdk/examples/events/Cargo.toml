@@ -15,6 +15,7 @@ pomme-sdk = { path = "../.." }
 undeclared = []
 silent = []
 foreign_key = []
+veto = []
 
 [profile.release]
 opt-level = "s"

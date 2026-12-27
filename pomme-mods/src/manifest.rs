@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer};
@@ -11,6 +12,8 @@ use crate::state::{MAX_FIELDS, MAX_SEGMENT_BYTES, MAX_SEGMENTS, StateDecl};
 
 pub const MAX_CHANNELS: usize = 32;
 pub const MAX_WORKERS: usize = 8;
+pub const DEFAULT_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_FRAME_TIMEOUT_MS: u32 = 30_000;
 /// The name of the instance that runs on the game thread, for the messages
 /// between a mod's instances.
 pub const MAIN_INSTANCE: &str = "main";
@@ -284,6 +287,10 @@ pub struct Manifest {
     /// The mod may bind the blocks of other mods to a server's state ids.
     #[serde(default)]
     pub bridge: bool,
+    /// How long the connection waits for the mod's verdict on a frame, in
+    /// milliseconds, when the mod has a frames hook.
+    #[serde(default)]
+    pub frame_timeout_ms: Option<u32>,
 }
 
 #[derive(Debug, Error)]
@@ -302,6 +309,8 @@ pub enum ManifestError {
     HooksWithoutWasm,
     #[error("a bridge needs a wasm entry")]
     BridgeWithoutWasm,
+    #[error("frameTimeoutMs must be 1 to {MAX_FRAME_TIMEOUT_MS} and needs a frames hook")]
+    InvalidFrameTimeout,
     #[error("duplicate hook {0:?}")]
     DuplicateHook(Hook),
     #[error("priority for hook {0:?} which the mod does not declare")]
@@ -358,11 +367,24 @@ impl Manifest {
         self.hooks.contains(&hook)
     }
 
+    #[must_use]
+    pub fn has_frames_hook(&self) -> bool {
+        self.declares(Hook::FramesIn) || self.declares(Hook::FramesOut)
+    }
+
+    /// How long the connection waits for this mod's verdict on a frame.
+    #[must_use]
+    pub fn frame_timeout(&self) -> Duration {
+        self.frame_timeout_ms.map_or(DEFAULT_FRAME_TIMEOUT, |ms| {
+            Duration::from_millis(u64::from(ms))
+        })
+    }
+
     /// The worker instances to start: the declared ones, and the `frames`
     /// instance for a mod with a frames hook.
     #[must_use]
     pub fn worker_instances(&self) -> Vec<String> {
-        let frames = self.declares(Hook::FramesIn) || self.declares(Hook::FramesOut);
+        let frames = self.has_frames_hook();
         self.workers
             .iter()
             .cloned()
@@ -399,6 +421,11 @@ impl Manifest {
             .find(|hook| self.priority.hook(*hook).is_some() && !self.declares(*hook))
         {
             return Err(ManifestError::PriorityForUndeclaredHook(hook));
+        }
+        if let Some(timeout) = self.frame_timeout_ms
+            && !((1..=MAX_FRAME_TIMEOUT_MS).contains(&timeout) && self.has_frames_hook())
+        {
+            return Err(ManifestError::InvalidFrameTimeout);
         }
         let mut capabilities = HashSet::new();
         if let Some(capability) = self.capabilities.iter().find(|c| !capabilities.insert(**c)) {
@@ -726,6 +753,31 @@ mod tests {
         ));
         let err = with(WITH_SETTINGS, r#""type": "enum""#, r#""type": "color""#);
         assert!(matches!(err.unwrap_err(), ManifestError::Json(_)));
+    }
+
+    fn frames_manifest(extra: &str) -> Result<Manifest, ManifestError> {
+        Manifest::parse(&format!(
+            r#"{{"schemaVersion": 1, "id": "tap", "version": "1.0.0", "wasm": "tap.wasm",
+            "hooks": ["frames_in"] {extra}}}"#
+        ))
+    }
+
+    #[test]
+    fn the_frame_timeout_defaults_and_is_bounded() {
+        assert_eq!(
+            frames_manifest("").unwrap().frame_timeout(),
+            DEFAULT_FRAME_TIMEOUT
+        );
+        let slow = frames_manifest(r#", "frameTimeoutMs": 250"#).unwrap();
+        assert_eq!(slow.frame_timeout(), Duration::from_millis(250));
+        for bad in ["0", "30001"] {
+            let err = frames_manifest(&format!(r#", "frameTimeoutMs": {bad}"#));
+            assert!(matches!(err, Err(ManifestError::InvalidFrameTimeout)));
+        }
+        let err = Manifest::parse(
+            r#"{"schemaVersion": 1, "id": "tap", "version": "1.0.0", "frameTimeoutMs": 5}"#,
+        );
+        assert!(matches!(err, Err(ManifestError::InvalidFrameTimeout)));
     }
 
     #[test]

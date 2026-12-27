@@ -128,6 +128,74 @@ fn world_and_player_events_reach_their_listeners() {
 
 #[test]
 #[ignore = "builds the example for wasm32-wasip2"]
+fn events_the_client_has_not_applied_can_be_cancelled_and_the_others_cannot() {
+    let mut installed = install(EXAMPLE, &build(EXAMPLE, "veto"));
+    let block = |name: &str| {
+        ModEvent::BlockChanges(vec![BlockChange {
+            x: 0,
+            y: 0,
+            z: 0,
+            block: name.into(),
+        }])
+    };
+    let spawn = |kind: &str| {
+        ModEvent::EntitySpawned(EntitySpawn {
+            id: 3,
+            kind: kind.into(),
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        })
+    };
+    let experience = |level| {
+        ModEvent::PlayerExperience(PlayerExperience {
+            progress: 0.0,
+            level,
+        })
+    };
+    let host = &mut installed.host;
+    assert!(host.event(&block("minecraft:bedrock")).consumed());
+    assert!(!host.event(&block("minecraft:stone")).consumed());
+    assert!(host.event(&spawn("minecraft:bat")).consumed());
+    assert!(!host.event(&spawn("minecraft:pig")).consumed());
+    assert!(host.event(&experience(-1)).consumed());
+    assert!(!host.event(&experience(4)).consumed());
+    let health = ModEvent::PlayerHealth(PlayerHealth {
+        health: 0.0,
+        food: 0,
+        saturation: 0.0,
+    });
+    assert!(!host.event(&health).consumed());
+    assert_eq!(
+        seen(&installed),
+        [
+            "block 0 0 0 minecraft:stone",
+            "spawn 3 minecraft:pig 0",
+            "xp 4",
+            "health 0 0",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
+fn a_reload_keeps_cancelling_events_with_the_new_listeners() {
+    let mut installed = install(EXAMPLE, &build(EXAMPLE, "veto"));
+    let bat = ModEvent::EntitySpawned(EntitySpawn {
+        id: 3,
+        kind: "minecraft:bat".into(),
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+    assert!(installed.host.event(&bat).consumed());
+    installed.host.reload(EXAMPLE).expect("reloads");
+    assert!(installed.host.event(&bat).consumed());
+    assert_eq!(disabled_reason(&installed.host), None);
+}
+
+#[test]
+#[ignore = "builds the example for wasm32-wasip2"]
 fn lifecycle_events_run_the_listeners_without_a_declared_hook() {
     let mut installed = install(EXAMPLE, built_wasm());
     installed.host.notify(Lifecycle::TickEnd);
