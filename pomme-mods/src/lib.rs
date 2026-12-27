@@ -6,7 +6,11 @@
 mod block_cache;
 mod blocks;
 #[cfg(feature = "host")]
+mod cancel;
+#[cfg(feature = "host")]
 mod capabilities;
+#[cfg(feature = "host")]
+mod chat;
 mod consent;
 #[cfg(feature = "host")]
 mod devices;
@@ -23,11 +27,15 @@ mod grants;
 mod host;
 #[cfg(feature = "host")]
 mod imports;
+#[cfg(feature = "host")]
+mod interaction;
 mod keys;
 mod manifest;
 mod order;
 #[cfg(feature = "host")]
 mod payload;
+#[cfg(feature = "host")]
+mod raw_input;
 #[cfg(feature = "host")]
 mod registry;
 #[cfg(feature = "host")]
@@ -37,6 +45,8 @@ mod screens;
 mod segments;
 mod settings;
 mod signature;
+#[cfg(feature = "host")]
+mod sound;
 mod state;
 #[cfg(feature = "host")]
 mod storage;
@@ -56,6 +66,13 @@ pub use blocks::{
     BLOCKS_DIR, BlockCache, BlockDef, BlockError, BlockProblem, BlockProperty, BlockSet, BlockTint,
     CacheError, CacheField, CacheType, CacheValue, Invalidation, MAX_CACHE_COMBINATIONS,
     MAX_CACHE_FIELDS, PushReaction, ShapeBox, StateShape,
+};
+#[cfg(feature = "host")]
+pub use cancel::{ActionResult, Outcome};
+#[cfg(feature = "host")]
+pub use chat::{
+    ChatKind, ChatOutcome, ClientCommand, CommandRun, MAX_COMMAND_NAME_BYTES, MAX_COMMANDS_PER_MOD,
+    MAX_FEEDBACK_PER_CALL, ReceivedChat, SendKind, SentChat,
 };
 pub use consent::{ConsentPrompt, ConsentRequest, Severity, prompt as consent_prompt};
 #[cfg(feature = "host")]
@@ -85,6 +102,11 @@ pub use host::{
 };
 #[cfg(feature = "host")]
 pub use imports::KeyState;
+#[cfg(feature = "host")]
+pub use interaction::{
+    BlockTarget, EntityTarget, Hand, Interaction, PlaceBlockEvent, UseBlockEvent, UseEntityEvent,
+    UseItemEvent,
+};
 pub use keys::{KeyError, KeyFileError, PublicKey, SecretKey, read_secret_key};
 pub use manifest::{
     Capability, Hook, KeybindDecl, MAIN_INSTANCE, Manifest, ManifestError, Priority,
@@ -97,6 +119,12 @@ pub use order::{
 pub use payload::{
     MAX_CLIENTBOUND_BYTES, MAX_SERVERBOUND_BYTES, OutgoingPayload, REGISTER_CHANNEL,
     UNREGISTER_CHANNEL, decode_channels, encode_channels,
+};
+#[cfg(feature = "host")]
+pub use raw_input::{
+    CursorEvent, GamepadAxis, GamepadButton, GamepadEvent, GamepadKind, KeyEvent, LookDelta,
+    MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT, MODIFIER_SUPER, MouseButtonEvent, RawEvent,
+    ScrollEvent,
 };
 #[cfg(feature = "host")]
 pub use registry::{BlockBinding, MenuBinding, layout_difference};
@@ -114,6 +142,8 @@ pub use signature::{
     FileHashes, InvalidSignature, PackageError, SIGNATURE_FILE, Verification, folder_files,
     hash_package, sign_package, verify, write_zip,
 };
+#[cfg(feature = "host")]
+pub use sound::{MAX_PITCH, MAX_VOLUME, MIN_PITCH, SoundEvent, SoundOutcome};
 pub use state::{BadData, Field, FieldType, MAX_BYTES_FIELD, MAX_SEGMENT_BYTES, StateDecl};
 #[cfg(feature = "host")]
 pub use storage::{DEFAULT_QUOTA_BYTES, ModStorage, WorldKey};

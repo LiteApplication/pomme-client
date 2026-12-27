@@ -7,7 +7,7 @@ mod sounds;
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -69,6 +69,23 @@ pub const CATEGORY_NEUTRAL: u8 = SoundCategory::Neutral as u8;
 pub const CATEGORY_AMBIENT: u8 = SoundCategory::Ambient as u8;
 
 impl SoundCategory {
+    const NAMES: [&'static str; Self::COUNT] = [
+        "master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient",
+        "voice", "ui",
+    ];
+
+    /// The name mods know the category by, as vanilla's `SoundSource.getName`.
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map(|index| Self::from_index(index as u8))
+    }
+
     pub const COUNT: usize = Self::Ui as usize + 1;
 
     pub fn from_index(index: u8) -> Self {
@@ -217,6 +234,76 @@ pub enum Attenuation {
     None,
 }
 
+/// A sound held back for the mods to rule on, which
+/// `AudioEngine::play_deferred` plays once they have.
+pub struct DeferredSound {
+    id: u64,
+    event: String,
+    category: SoundCategory,
+    placement: Placement,
+    volume: f32,
+    pitch: f32,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Ui,
+    World {
+        pos: Position,
+        seed: u64,
+        entity_id: Option<i32>,
+        looping: bool,
+        attenuation: Attenuation,
+    },
+}
+
+impl DeferredSound {
+    pub fn event(&self) -> &str {
+        &self.event
+    }
+
+    pub fn category(&self) -> SoundCategory {
+        self.category
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    /// Where a world sound plays, `None` for a UI one.
+    pub fn position(&self) -> Option<Position> {
+        match self.placement {
+            Placement::Ui => None,
+            Placement::World { pos, .. } => Some(pos),
+        }
+    }
+
+    /// The sound with what the mods changed; a UI sound stays where it is.
+    pub fn changed(
+        mut self,
+        event: &str,
+        category: Option<SoundCategory>,
+        position: Option<Position>,
+        volume: f32,
+        pitch: f32,
+    ) -> Self {
+        self.event = event.strip_prefix("minecraft:").unwrap_or(event).to_owned();
+        self.category = category.unwrap_or(self.category);
+        if let Placement::World { pos, .. } = &mut self.placement
+            && let Some(position) = position
+        {
+            *pos = position;
+        }
+        self.volume = volume;
+        self.pitch = pitch;
+        self
+    }
+}
+
 /// A playing instance, with the resolved entry's volume and pitch that
 /// [`AudioEngine::update_sound`] scales by.
 pub struct PlayingSound {
@@ -243,6 +330,10 @@ pub struct AudioEngine {
     /// subtitle every 10.
     in_game_ticks: u32,
     subtitle_events: std::sync::Mutex<Vec<QueuedSubtitle>>,
+    /// Whether a mod rules on sounds, which then wait in `deferred` for
+    /// the next `take_deferred` instead of playing at once.
+    defer_sounds: AtomicBool,
+    deferred: std::sync::Mutex<Vec<DeferredSound>>,
     /// The last 64 sound events played, oldest first, for the harness.
     #[cfg(feature = "test-harness")]
     recent_sounds: std::sync::Mutex<std::collections::VecDeque<String>>,
@@ -331,6 +422,8 @@ impl AudioEngine {
             subtitles_enabled: false,
             in_game_ticks: 0,
             subtitle_events: std::sync::Mutex::new(Vec::new()),
+            defer_sounds: AtomicBool::new(false),
+            deferred: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "test-harness")]
             recent_sounds: Default::default(),
             next_id: AtomicU64::new(1),
@@ -425,12 +518,26 @@ impl AudioEngine {
     /// Plays a non-positional UI sound using Vanilla's relative, no-attenuation
     /// `SimpleSoundInstance.forUI` semantics.
     pub fn play_ui_sound(&self, event: &str, volume: f32, pitch: f32) {
+        let id = self.allocate_id();
+        if self.defer(|| DeferredSound {
+            id,
+            event: event.to_owned(),
+            category: SoundCategory::Ui,
+            placement: Placement::Ui,
+            volume,
+            pitch,
+        }) {
+            return;
+        }
+        self.dispatch_ui_sound(id, event, volume, pitch);
+    }
+
+    fn dispatch_ui_sound(&self, id: u64, event: &str, volume: f32, pitch: f32) {
         let Some(sound) = self.resolve_event(event, None) else {
             return;
         };
         #[cfg(feature = "test-harness")]
         self.record(event);
-        let id = self.allocate_id();
         self.send(AudioCommand::Play(PlayCommand {
             id,
             sound_id: sound.sound_id,
@@ -581,6 +688,53 @@ impl AudioEngine {
         looping: bool,
         attenuation: Attenuation,
     ) -> Option<PlayingSound> {
+        let id = self.allocate_id();
+        if self.defer_sounds.load(Ordering::Relaxed) {
+            let sound = self.resolve_sound(sound_ref, Some(seed))?;
+            self.defer(|| DeferredSound {
+                id,
+                event: sound_ref.event_name().to_owned(),
+                category: SoundCategory::from_index(category),
+                placement: Placement::World {
+                    pos,
+                    seed,
+                    entity_id,
+                    looping,
+                    attenuation,
+                },
+                volume,
+                pitch,
+            });
+            return self.playing(id, sound_ref, category, looping, &sound);
+        }
+        self.dispatch_positioned_sound(
+            id,
+            sound_ref,
+            SoundCategory::from_index(category),
+            pos,
+            volume,
+            pitch,
+            seed,
+            entity_id,
+            looping,
+            attenuation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_positioned_sound(
+        &self,
+        id: u64,
+        sound_ref: &SoundRef,
+        category: SoundCategory,
+        pos: Position,
+        volume: f32,
+        pitch: f32,
+        seed: u64,
+        entity_id: Option<i32>,
+        looping: bool,
+        attenuation: Attenuation,
+    ) -> Option<PlayingSound> {
         let sound = self.resolve_sound(sound_ref, Some(seed))?;
         let instance_volume = volume * sound.entry_volume;
         #[cfg(feature = "test-harness")]
@@ -594,12 +748,12 @@ impl AudioEngine {
             attenuation_range(instance_volume, sound.attenuation_distance),
         );
 
-        let id = self.allocate_id();
+        let playing = self.playing(id, sound_ref, category as u8, looping, &sound);
         self.send(AudioCommand::Play(PlayCommand {
             id,
             sound_id: sound.sound_id,
             content: sound.content,
-            category: SoundCategory::from_index(category),
+            category,
             volume: instance_volume,
             pitch: pitch * sound.entry_pitch,
             position: source_position(pos),
@@ -611,6 +765,18 @@ impl AudioEngine {
             entity_id,
             report_completion: false,
         }));
+        playing
+    }
+
+    /// The instance for sound `id`, if there is a worker to play it.
+    fn playing(
+        &self,
+        id: u64,
+        sound_ref: &SoundRef,
+        category: u8,
+        looping: bool,
+        sound: &ResolvedSound,
+    ) -> Option<PlayingSound> {
         self.command_tx.is_some().then(|| PlayingSound {
             id,
             event: sound_ref.event_name().to_owned(),
@@ -620,6 +786,87 @@ impl AudioEngine {
             entry_pitch: sound.entry_pitch,
             attenuation_distance: sound.attenuation_distance,
         })
+    }
+
+    /// Holds a sound back for the mods when one rules on them. The sound is
+    /// only built when it is held.
+    fn defer(&self, sound: impl FnOnce() -> DeferredSound) -> bool {
+        if !self.defer_sounds.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(mut deferred) = self.deferred.lock() {
+            deferred.push(sound());
+        }
+        true
+    }
+
+    /// Whether sounds wait for the mods from now on.
+    pub fn set_defer_sounds(&self, defer: bool) {
+        self.defer_sounds.store(defer, Ordering::Relaxed);
+    }
+
+    /// The sounds held back since the last call, oldest first.
+    pub fn take_deferred(&self) -> Vec<DeferredSound> {
+        self.deferred
+            .lock()
+            .map(|mut deferred| std::mem::take(&mut *deferred))
+            .unwrap_or_default()
+    }
+
+    /// Plays a held sound the mods let through, as they left it.
+    pub fn play_deferred(&self, sound: DeferredSound) {
+        let DeferredSound {
+            id,
+            event,
+            category,
+            placement,
+            volume,
+            pitch,
+        } = sound;
+        match placement {
+            Placement::Ui => self.dispatch_ui_sound(id, &event, volume, pitch),
+            Placement::World {
+                pos,
+                seed,
+                entity_id,
+                looping,
+                attenuation,
+            } => {
+                self.dispatch_positioned_sound(
+                    id,
+                    &SoundRef::event(event),
+                    category,
+                    pos,
+                    volume,
+                    pitch,
+                    seed,
+                    entity_id,
+                    looping,
+                    attenuation,
+                );
+            }
+        }
+    }
+
+    /// Drops a held sound the mods cancelled. A cancelled entity sound was
+    /// counted when it was held, so its end is balanced here.
+    pub fn drop_deferred(&mut self, sound: &DeferredSound) {
+        if let Placement::World {
+            entity_id: Some(entity_id),
+            ..
+        } = sound.placement
+        {
+            self.entity_sound_ended(entity_id);
+        }
+    }
+
+    fn entity_sound_ended(&mut self, entity_id: i32) {
+        if let Some(count) = self.entity_sound_targets.get_mut(&entity_id) {
+            *count -= 1;
+            if *count == 0 {
+                self.entity_sound_targets.remove(&entity_id);
+            }
+        }
     }
 
     /// Notes a played sound for the harness, keeping the last 64, as vanilla's
@@ -735,14 +982,7 @@ impl AudioEngine {
                             menu_delay_after_finish(random_menu_delay_ticks());
                     }
                 }
-                AudioEvent::EntitySoundEnded(entity_id) => {
-                    if let Some(count) = self.entity_sound_targets.get_mut(&entity_id) {
-                        *count -= 1;
-                        if *count == 0 {
-                            self.entity_sound_targets.remove(&entity_id);
-                        }
-                    }
-                }
+                AudioEvent::EntitySoundEnded(entity_id) => self.entity_sound_ended(entity_id),
             }
         }
     }

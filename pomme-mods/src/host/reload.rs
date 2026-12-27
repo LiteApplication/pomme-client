@@ -366,6 +366,7 @@ impl ModHost {
             playback: &self.playback,
             budgets: &self.budgets,
             segments: &self.segments,
+            claims: &self.command_claims,
         };
         let mut fresh = match LoadedMod::load(&env, package, component, readable, registered) {
             Ok(fresh) => fresh,

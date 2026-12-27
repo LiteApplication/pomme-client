@@ -16,6 +16,7 @@ use crate::app::input::{
 };
 use crate::app::mod_blocks::sync_mod_blocks;
 use crate::app::mod_hud::ModSprites;
+use crate::app::mod_sound;
 use crate::audio::AudioEngine;
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
@@ -477,6 +478,7 @@ pub fn update_mods(core: &mut AppCore) {
         );
     }
     sync_mod_blocks(core);
+    mod_sound::rule(&mut core.mods, &mut core.audio);
 }
 
 /// Starts a mod over when taking back a permission left it holding sockets.
