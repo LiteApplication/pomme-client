@@ -365,12 +365,10 @@ pub fn apply_mod_requests(core: &mut AppCore) {
             } => core
                 .mods
                 .set_capability(&id, capability, state)
-                .map(|restart| restart_mod(core, &id, restart))
                 .map_err(|error| error.to_string()),
             ModRequest::Host { id, host, state } => core
                 .mods
                 .set_host_grant(&id, &host, state)
-                .map(|restart| restart_mod(core, &id, restart))
                 .map_err(|error| error.to_string()),
             ModRequest::Reload(id) => {
                 core.mod_reloads.request(id);
@@ -496,14 +494,6 @@ pub fn update_mods(core: &mut AppCore) {
     }
     sync_mod_blocks(core);
     mod_sound::rule(&mut core.mods, &mut core.audio);
-}
-
-/// Starts a mod over when taking back a permission left it holding sockets.
-pub fn restart_mod(core: &mut AppCore, mod_id: &str, restart: bool) {
-    if restart {
-        unload_mod(&mut core.input, &mut core.mods, mod_id);
-        load_enabled(&mut core.input, &mut core.mods);
-    }
 }
 
 /// Hands a custom payload to the mods, or applies a channel list the server

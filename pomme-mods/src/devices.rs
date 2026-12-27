@@ -82,13 +82,23 @@ pub enum PickKind {
 /// may block until the player answers, so the host calls it off the game
 /// thread.
 pub trait FilePicker: Send + Sync {
+    /// Whether a dialog can open at all; a request on a machine with none is
+    /// answered `unavailable` instead of cancelled.
+    fn available(&self) -> bool {
+        true
+    }
+
     fn pick(&self, title: &str, kind: PickKind) -> Option<PathBuf>;
 }
 
-/// No dialog: nothing is ever picked.
+/// No dialog: every request is unavailable.
 pub struct NoPicker;
 
 impl FilePicker for NoPicker {
+    fn available(&self) -> bool {
+        false
+    }
+
     fn pick(&self, _title: &str, _kind: PickKind) -> Option<PathBuf> {
         None
     }

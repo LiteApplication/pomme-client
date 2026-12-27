@@ -2,9 +2,11 @@ use crate::app::core::AppCore;
 use crate::app::phases::{Gfx, Panorama};
 use crate::app::{QuickPlay, mod_host};
 use crate::net::connection::{ConnectArgs, Transport};
+use crate::renderer::pipelines::menu_overlay::MenuElement;
 use crate::singleplayer::{self, World};
+use crate::ui::common;
 use crate::ui::menu::{
-    Disconnection, MenuAction, apply_resource_pack_options, sync_resource_packs,
+    Disconnection, MenuAction, MenuInput, apply_resource_pack_options, sync_resource_packs,
 };
 
 pub enum MenuUpdateResult {
@@ -112,16 +114,43 @@ pub fn update_menu(
         }
     }
 
-    let menu_input = core.build_menu_input(dt);
+    let mut menu_input = core.build_menu_input(dt);
     sync_resource_packs(core);
     mod_host::update_mods(core);
     mod_host::sync_mod_list(core);
+    core.settle_menu_mod_consent();
+    let consent_clicked = core.menu_mod_consent.is_some() && menu_input.clicked;
+    if let Some(prompt) = core.menu_mod_consent.as_mut() {
+        if menu_input.escape {
+            prompt.answer = Some(false);
+        }
+        menu_input = MenuInput {
+            cursor: menu_input.cursor,
+            dt,
+            ..MenuInput::default()
+        };
+    }
 
-    let result = core
+    let mut result = core
         .menu
         .build(sw, sh, &menu_input, &mut core.input.key_bindings, |t, s| {
             gfx.renderer.menu_text_width(t, s)
         });
+    if let Some(prompt) = core.menu_mod_consent.as_mut() {
+        let gs = core.menu.gui_scale(sw, sh);
+        result.elements.push(MenuElement::BlurBackground);
+        if prompt.build(
+            &mut result.elements,
+            sw,
+            sh,
+            gs,
+            menu_input.cursor,
+            consent_clicked,
+            &|spans| gfx.renderer.menu_spans_width(spans, common::FONT_SIZE),
+        ) {
+            core.audio.play_ui_click();
+        }
+    }
     core.audio.set_volumes(core.menu.category_volumes());
     let action = result.action;
 
