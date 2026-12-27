@@ -182,6 +182,7 @@ fn leave_world(
     drop(connection);
     core.audio.stop_all_sounds();
     core.mods.disconnect();
+    core.mods.set_server(None);
     core.mod_world = None;
     core.return_to_menu(&mut gfx);
     core.carried_ticks = 0;
@@ -1060,6 +1061,7 @@ impl ApplicationHandler for App {
                                     }
                                 } else if game.server_dialog.is_some()
                                     || game.pack_prompt.is_some()
+                                    || game.mod_consent.is_some()
                                     || (game.chat.has_pending_modal_prompt()
                                         && !game.chat.is_open())
                                 {

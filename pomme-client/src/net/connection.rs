@@ -148,10 +148,17 @@ pub async fn connect_to_server(
                 .ok_or_else(|| ConnectionError::InvalidAddress(server.clone()))?;
             let wire = negotiate_wire_version(&server_addr, protocol).await?;
             select_block_protocol(&event_tx, wire);
-            (
-                super::resolve::connect(&server_addr, ClientIntent::Login).await?,
-                wire,
-            )
+            let conn = super::resolve::connect(&server_addr, ClientIntent::Login).await?;
+            if let Some(address) = conn.peer {
+                send_ordered(
+                    &event_tx,
+                    NetworkEvent::ServerAddress {
+                        name: server,
+                        address,
+                    },
+                );
+            }
+            (conn, wire)
         }
         Transport::Memory { end, protocol } => {
             // The integrated server's protocol is known, so there is nothing

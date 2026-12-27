@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use glam::{FloatExt, dvec3};
 use pomme_dirs::{CONFIG_DIR, MOD_DATA_DIR, MODS_DIR};
-use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, WorldKey, discover};
+use pomme_mods::{Hook, Lifecycle, ModHost, ModStorage, ServerEndpoint, WorldKey, discover};
 use pomme_protocol::serverbound::{
     ClientCommand, GamePacket, InteractionHand, MoveFlags, PlayerCommand, ResourcePackAction,
 };
@@ -2335,6 +2335,28 @@ impl AppCore {
 
     /// Vanilla `PackConfirmScreen`'s callback: the reason to disconnect when a
     /// required pack is turned down.
+    /// Records the answer to the open mod prompt, then opens the next one.
+    fn settle_mod_consent(&mut self, game: &mut GameState) {
+        if let Some(prompt) = game.mod_consent.take_if(|prompt| prompt.answer.is_some())
+            && let Some(allow) = prompt.answer
+        {
+            let request = prompt.request();
+            match self.mods.answer_consent(request, allow) {
+                Ok(restart) => mod_host::restart_mod(self, &request.mod_id, restart),
+                Err(error) => tracing::warn!(%error, "could not record a mod permission"),
+            }
+            mod_host::sync_mod_list(self);
+        }
+        if game.mod_consent.is_none() {
+            game.mod_consent = self
+                .mods
+                .consent_prompts()
+                .into_iter()
+                .next()
+                .map(crate::ui::mod_consent::ModConsentPrompt::new);
+        }
+    }
+
     fn answer_pack_prompt(
         &mut self,
         connection: &ConnectionHandle,
@@ -2588,6 +2610,7 @@ impl AppCore {
         if let Some(prompt) = game.pack_prompt.take_if(|prompt| prompt.answer.is_some()) {
             disconnect_reason = self.answer_pack_prompt(connection, prompt);
         }
+        self.settle_mod_consent(game);
 
         // Vanilla `PacketProcessor.processQueuedPackets` drains everything
         // before this frame's ticks. A departure: after `CHUNK_PACKET_BUDGET`
@@ -2621,6 +2644,12 @@ impl AppCore {
             }
             match event {
                 NetworkEvent::ProtocolSelected { protocol } => game.select_protocol(protocol),
+                NetworkEvent::ServerAddress { name, address } => {
+                    self.mods.set_server(Some(ServerEndpoint {
+                        name,
+                        addresses: vec![address],
+                    }));
+                }
                 NetworkEvent::LoggedIn => {
                     if let Some(state) = connect_phase.as_deref_mut() {
                         state.login_finished();

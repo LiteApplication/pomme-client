@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use self::decoder::{StreamDecoder, decode_all};
+use self::decoder::{PcmFormat, StreamDecoder, decode_all};
 use self::openal::{Buffer, Context, Source, SourceState};
 use self::sounds::SoundsIndex;
 use crate::entity::components::Position;
@@ -27,6 +27,9 @@ const UI_CLICK_VOLUME: f32 = 0.25;
 
 const SOUND_TICK_SECONDS: f32 = 1.0 / 20.0;
 const LOGICAL_SOUND_RETENTION_TICKS: i32 = 20;
+/// `SoundInstance.getAttenuationDistance`'s default, the range of a sound a mod
+/// feeds.
+const MOD_SOUND_ATTENUATION_DISTANCE: f32 = 16.0;
 const MENU_MUSIC_STARTING_DELAY_TICKS: i32 = 100;
 const MENU_MUSIC_MIN_DELAY_TICKS: i32 = 20;
 const MENU_MUSIC_MAX_DELAY_TICKS: i32 = 600;
@@ -182,6 +185,19 @@ enum AudioCommand {
     StopEntity(i32),
     StopAll,
     ReloadAssets,
+    PcmOpen {
+        id: u64,
+        sample_rate: u32,
+    },
+    PcmMove {
+        id: u64,
+        position: [f32; 3],
+    },
+    PcmPush {
+        id: u64,
+        samples: Vec<i16>,
+    },
+    PcmClose(u64),
     Shutdown,
 }
 
@@ -627,6 +643,24 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
+    /// A positioned sound a mod feeds with mono samples; the Voice volume
+    /// applies. `id` is the mod host's, not one from `next_id`.
+    pub fn open_pcm_source(&self, id: u64, sample_rate: u32) {
+        self.send(AudioCommand::PcmOpen { id, sample_rate });
+    }
+
+    pub fn move_pcm_source(&self, id: u64, position: [f32; 3]) {
+        self.send(AudioCommand::PcmMove { id, position });
+    }
+
+    pub fn push_pcm(&self, id: u64, samples: Vec<i16>) {
+        self.send(AudioCommand::PcmPush { id, samples });
+    }
+
+    pub fn close_pcm_source(&self, id: u64) {
+        self.send(AudioCommand::PcmClose(id));
+    }
+
     /// Stops one playing instance; a finished one is ignored.
     pub fn stop(&self, id: u64) {
         self.send(AudioCommand::Stop(id));
@@ -830,6 +864,33 @@ struct AudioWorker {
     // view.
     static_buffers: HashMap<ResourceId, Rc<Buffer>>,
     active: HashMap<u64, ActiveSound>,
+    pcm: HashMap<u64, PcmSource>,
+}
+
+/// A sound a mod feeds: buffers are queued as they arrive and the source is
+/// restarted after it ran dry.
+struct PcmSource {
+    source: Source,
+    format: PcmFormat,
+    queued: VecDeque<Buffer>,
+}
+
+impl PcmSource {
+    fn tick(&mut self) -> Result<(), String> {
+        self.source.remove_processed(&mut self.queued)?;
+        if !self.queued.is_empty() && matches!(self.source.state()?, SourceState::Stopped) {
+            self.source.play()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PcmSource {
+    fn drop(&mut self) {
+        if let Err(e) = self.source.clear_queue(&mut self.queued) {
+            tracing::warn!("failed to clear a mod sound queue: {e}");
+        }
+    }
 }
 
 struct ActiveSound {
@@ -884,6 +945,7 @@ impl AudioWorker {
             events,
             static_buffers: HashMap::new(),
             active: HashMap::new(),
+            pcm: HashMap::new(),
         }
     }
 
@@ -908,6 +970,7 @@ impl AudioWorker {
         // The one removal that skips `report_entity_sound_ended`; nothing
         // reads the counts after shutdown.
         self.active.clear();
+        self.pcm.clear();
         self.static_buffers.clear();
     }
 
@@ -1005,6 +1068,24 @@ impl AudioWorker {
             }
             AudioCommand::StopAll => {
                 self.clear_active();
+            }
+            AudioCommand::PcmOpen { id, sample_rate } => self.open_pcm(id, sample_rate),
+            AudioCommand::PcmMove { id, position } => {
+                if let Some(pcm) = self.pcm.get(&id)
+                    && let Err(e) = pcm.source.set_position(position)
+                {
+                    tracing::warn!("failed to move a mod sound: {e}");
+                }
+            }
+            AudioCommand::PcmPush { id, samples } => {
+                if let Some(pcm) = self.pcm.get_mut(&id)
+                    && let Err(e) = push_pcm(&self.context, pcm, &samples)
+                {
+                    tracing::warn!("failed to queue mod sound samples: {e}");
+                }
+            }
+            AudioCommand::PcmClose(id) => {
+                self.pcm.remove(&id);
             }
             AudioCommand::ReloadAssets => {
                 self.clear_active();
@@ -1139,6 +1220,39 @@ impl AudioWorker {
         true
     }
 
+    fn open_pcm(&mut self, id: u64, sample_rate: u32) {
+        let source = match self.context.create_source() {
+            Ok(source) => source,
+            Err(e) => {
+                tracing::warn!("failed to allocate OpenAL source for a mod sound: {e}");
+                return;
+            }
+        };
+        let gain = source_gain(&self.volumes, SoundCategory::Voice, 1.0);
+        if let Err(e) = source.configure(
+            gain,
+            1.0,
+            [0.0; 3],
+            false,
+            false,
+            Some(MOD_SOUND_ATTENUATION_DISTANCE),
+        ) {
+            tracing::warn!("failed to configure a mod sound: {e}");
+            return;
+        }
+        self.pcm.insert(
+            id,
+            PcmSource {
+                source,
+                format: PcmFormat {
+                    channels: 1,
+                    sample_rate,
+                },
+                queued: VecDeque::new(),
+            },
+        );
+    }
+
     fn static_buffer(&mut self, content: &ResourceContent) -> Result<Rc<Buffer>, String> {
         if let Some(buffer) = self.static_buffers.get(content.id()) {
             return Ok(Rc::clone(buffer));
@@ -1197,6 +1311,12 @@ impl AudioWorker {
     }
 
     fn refresh_gains(&mut self) {
+        let voice = source_gain(&self.volumes, SoundCategory::Voice, 1.0);
+        for pcm in self.pcm.values() {
+            if let Err(e) = pcm.source.set_gain(voice) {
+                tracing::warn!("failed to update a mod sound gain: {e}");
+            }
+        }
         for sound in self.active.values() {
             let gain = sound.gain(&self.volumes);
             if let Err(e) = sound.source.set_gain(gain) {
@@ -1243,6 +1363,11 @@ impl AudioWorker {
             }
             self.report_entity_sound_ended(sound.entity_id);
         }
+        for pcm in self.pcm.values_mut() {
+            if let Err(e) = pcm.tick() {
+                tracing::warn!("mod sound playback failed: {e}");
+            }
+        }
     }
 
     /// Every path that removes a sound from `active`, or refuses to add one,
@@ -1274,6 +1399,16 @@ fn queue_stream_chunk(
     source.queue_buffer(&buffer)?;
     queued.push_back(buffer);
     Ok(true)
+}
+
+fn push_pcm(context: &Context, pcm: &mut PcmSource, samples: &[i16]) -> Result<(), String> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let buffer = context.create_buffer(pcm.format, samples)?;
+    pcm.source.queue_buffer(&buffer)?;
+    pcm.queued.push_back(buffer);
+    pcm.tick()
 }
 
 fn tick_stream(
@@ -1373,6 +1508,34 @@ mod tests {
             assert!(matches!(commands.try_recv(), Ok(AudioCommand::Shutdown)));
             AudioEngine::silent()
         });
+    }
+
+    #[test]
+    fn a_mods_sound_commands_reach_the_worker_in_order() {
+        let (engine, _events, commands) = AudioEngine::for_test();
+        engine.open_pcm_source(7, 24_000);
+        engine.move_pcm_source(7, [1.0, 2.0, 3.0]);
+        engine.push_pcm(7, vec![1, 2]);
+        engine.close_pcm_source(7);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(AudioCommand::PcmOpen {
+                id: 7,
+                sample_rate: 24_000
+            })
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(AudioCommand::PcmMove {
+                id: 7,
+                position: [1.0, 2.0, 3.0]
+            })
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(AudioCommand::PcmPush { id: 7, samples }) if samples == [1, 2]
+        ));
+        assert!(matches!(commands.try_recv(), Ok(AudioCommand::PcmClose(7))));
     }
 
     #[test]

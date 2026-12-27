@@ -3,13 +3,14 @@ use std::borrow::Cow;
 use pomme_block::BlockState;
 use pomme_mods::{
     BlockChange, ChatMessage, EntitySpawn, Hook, KeyState, KeybindDecl, Manifest, ModEvent,
-    ModHost, PlayerExperience, PlayerHealth,
+    ModHost, PlaybackEvent, PlayerExperience, PlayerHealth,
 };
 
 use crate::app::core::AppCore;
 use crate::app::input::{
     DisplayText, DynamicActionDef, InputKey, InputState, KeyBindings, KeybindCategory, ModActionId,
 };
+use crate::audio::AudioEngine;
 use crate::chat_component::ComponentText;
 use crate::net::NetworkEvent;
 use crate::position::BlockPos;
@@ -169,6 +170,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
                 })
                 .collect(),
             depends: depends(entry.manifest),
+            capabilities: mods.capabilities(&entry.manifest.id),
         })
         .collect();
     rows.extend(mods.inactive().map(|entry| ModRow {
@@ -183,6 +185,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         verification: Some(entry.verification.clone()),
         settings: Vec::new(),
         depends: depends(entry.manifest),
+        capabilities: mods.capabilities(&entry.manifest.id),
     }));
     rows.extend(mods.load_failures().iter().map(|failure| ModRow {
         id: failure.id.clone(),
@@ -192,6 +195,7 @@ pub fn mod_list_view(mods: &ModHost) -> ModsView {
         verification: failure.verification.clone(),
         settings: Vec::new(),
         depends: Vec::new(),
+        capabilities: Vec::new(),
     }));
     rows.sort_by_key(|row| row.name.to_lowercase());
 
@@ -295,6 +299,20 @@ pub fn apply_mod_requests(core: &mut AppCore) {
                 .mods
                 .clear_data(&id)
                 .map_err(|error| format!("The data of {id} could not be cleared: {error}")),
+            ModRequest::Capability {
+                id,
+                capability,
+                state,
+            } => core
+                .mods
+                .set_capability(&id, capability, state)
+                .map(|restart| restart_mod(core, &id, restart))
+                .map_err(|error| error.to_string()),
+            ModRequest::Host { id, host, state } => core
+                .mods
+                .set_host_grant(&id, &host, state)
+                .map(|restart| restart_mod(core, &id, restart))
+                .map_err(|error| error.to_string()),
             ModRequest::Move { hook, id, earlier } => core
                 .mods
                 .move_in_order(hook, &id, earlier)
@@ -311,7 +329,34 @@ pub fn apply_mod_requests(core: &mut AppCore) {
         }
     }
     core.menu.set_mod_notice(notice);
+    apply_playback(&core.audio, &mut core.mods);
     sync_mod_list(core);
+}
+
+/// Starts a mod over when taking back a permission left it holding sockets.
+pub fn restart_mod(core: &mut AppCore, mod_id: &str, restart: bool) {
+    if restart {
+        unload_mod(&mut core.input, &mut core.mods, mod_id);
+        load_enabled(&mut core.input, &mut core.mods);
+    }
+}
+
+/// Plays what the mods did to their sound sources.
+pub fn apply_playback(audio: &AudioEngine, mods: &mut ModHost) {
+    for event in mods.take_playback_events() {
+        match event {
+            PlaybackEvent::Open {
+                source,
+                sample_rate,
+                ..
+            } => audio.open_pcm_source(source, sample_rate),
+            PlaybackEvent::Move { source, position } => {
+                audio.move_pcm_source(source, position.map(|axis| axis as f32));
+            }
+            PlaybackEvent::Push { source, samples } => audio.push_pcm(source, samples),
+            PlaybackEvent::Close { source } => audio.close_pcm_source(source),
+        }
+    }
 }
 
 /// Unloads a mod and the mods that require it, and removes their keybinds and
