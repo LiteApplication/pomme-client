@@ -1599,6 +1599,7 @@ impl BlockSlice {
         pos: ChunkPos,
         min_y: i32,
         ys: std::ops::Range<i32>,
+        table: BlockStateTable,
     ) -> Self {
         let blocks = GridBox::bordered_column(pos, ys);
         let mut states = vec![pomme_block::BlockState::AIR; blocks.len()];
@@ -1608,6 +1609,7 @@ impl BlockSlice {
         for (chunk_pos, chunk) in chunks {
             let Some(chunk) = chunk else { continue };
             let chunk = chunk.read();
+            let cached = chunk.cache_entries().clone();
             let span = |chunk_min: i32, box_min: i32, box_size: i32| {
                 chunk_min.max(box_min)..(chunk_min + 16).min(box_min + box_size)
             };
@@ -1645,6 +1647,16 @@ impl BlockSlice {
                         };
                         run.fill(state);
                     }
+                }
+            }
+            for entry in cached.iter() {
+                let world = [
+                    chunk_pos.x * 16 + i32::from(entry.x),
+                    entry.y,
+                    chunk_pos.z * 16 + i32::from(entry.z),
+                ];
+                if let Some(index) = blocks.index(world) {
+                    states[index] = table.cache_variant(states[index], entry.combination);
                 }
             }
         }
@@ -1912,6 +1924,7 @@ fn mesh_chunk_snapshot(
         pos,
         min_y,
         by_start..by_end,
+        snapshot.block_state_table,
     ));
     snapshot.climates = Some(ClimateCache::new(pos, by_start..by_end));
     snapshot.light_levels = Some(LazyGrid::new(GridBox::bordered_column(

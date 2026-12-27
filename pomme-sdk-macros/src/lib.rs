@@ -3,19 +3,22 @@
 use std::fs;
 use std::path::PathBuf;
 
-use pomme_mods::{Hook, MAIN_INSTANCE, Manifest, SettingValue};
+use pomme_mods::{
+    BLOCKS_DIR, BlockCache, BlockDef, CacheType, Hook, MAIN_INSTANCE, Manifest, SettingValue,
+};
 use proc_macro::{Span, TokenStream};
 use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{Fields, ItemFn, ItemStruct, LitStr, Type, parse_macro_input};
 
-const SUPPORTED_HOOKS: [Hook; 6] = [
+const SUPPORTED_HOOKS: [Hook; 7] = [
     Hook::Events,
     Hook::BuildView,
     Hook::FilterInput,
     Hook::Hud,
     Hook::LocalPlayer,
     Hook::ItemTooltip,
+    Hook::BlockCache,
 ];
 const HANDLER_HOOKS: [Hook; 2] = [Hook::BuildView, Hook::FilterInput];
 const LIFECYCLE_EVENTS: [(&str, &str, &str); 7] = [
@@ -113,6 +116,151 @@ fn manifest_path(literal: &LitStr) -> syn::Result<PathBuf> {
         })
 }
 
+fn block_hidden(id: &str) -> Ident {
+    format_ident!("__pomme_block_{id}")
+}
+
+fn block_const(id: &str) -> Ident {
+    format_ident!("__POMME_HAS_BLOCK_{}", id.to_ascii_uppercase())
+}
+
+/// The blocks of the mod's `blocks/` folder, next to the manifest, that
+/// declare a cache.
+fn cached_blocks(manifest_file: &std::path::Path) -> Result<Vec<(String, BlockCache)>, String> {
+    let Some(dir) = manifest_file.parent().map(|dir| dir.join(BLOCKS_DIR)) else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    let mut cached = Vec::new();
+    for file in files {
+        let name = file
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let json = fs::read_to_string(&file).map_err(|e| format!("cannot read {name}: {e}"))?;
+        let block = BlockDef::parse(&json).map_err(|e| format!("{name}: {e}"))?;
+        if let Some(cache) = block.cache {
+            cached.push((block.id, cache));
+        }
+    }
+    Ok(cached)
+}
+
+fn rust_ident(text: &str, span: proc_macro2::Span) -> syn::Result<Ident> {
+    syn::parse_str::<Ident>(text)
+        .map(|mut ident| {
+            ident.set_span(span);
+            ident
+        })
+        .map_err(|_| {
+            syn::Error::new(
+                span,
+                format!("{text:?} cannot be a Rust name; rename it in the block file"),
+            )
+        })
+}
+
+/// `blocks::<id>`: the cache values of one block as a typed struct, with an
+/// enum for each of its `enum` fields, all read from the block file.
+fn block_module(
+    id: &str,
+    cache: &BlockCache,
+    span: proc_macro2::Span,
+) -> syn::Result<TokenStream2> {
+    let module = rust_ident(id, span)?;
+    let mut enums = Vec::new();
+    let mut fields = Vec::new();
+    let mut defaults = Vec::new();
+    let mut values = Vec::new();
+    for field in &cache.fields {
+        let name = rust_ident(&field.name, span)?;
+        let default = field.default;
+        let (ty, default_value, value) = match &field.ty {
+            CacheType::Bool => (
+                quote!(bool),
+                quote!(#default != 0),
+                quote!(::pomme_sdk::blocks::CacheValue::Flag(self.#name)),
+            ),
+            CacheType::U8 { .. } => (
+                quote!(u8),
+                quote!(#default as u8),
+                quote!(::pomme_sdk::blocks::CacheValue::Number(u32::from(self.#name))),
+            ),
+            CacheType::U16 { .. } => (
+                quote!(u16),
+                quote!(#default as u16),
+                quote!(::pomme_sdk::blocks::CacheValue::Number(u32::from(self.#name))),
+            ),
+            CacheType::Enum(choices) => {
+                let enum_name = rust_ident(&pascal_case(&field.name), span)?;
+                let variants = choices
+                    .iter()
+                    .map(|choice| rust_ident(&pascal_case(choice), span))
+                    .collect::<syn::Result<Vec<_>>>()?;
+                let texts = choices.iter();
+                let default_variant = &variants[default as usize];
+                enums.push(quote! {
+                    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+                    pub enum #enum_name {
+                        #(#variants),*
+                    }
+
+                    impl #enum_name {
+                        fn text(self) -> &'static str {
+                            match self {
+                                #(Self::#variants => #texts),*
+                            }
+                        }
+                    }
+
+                    impl ::core::default::Default for #enum_name {
+                        fn default() -> Self {
+                            Self::#default_variant
+                        }
+                    }
+                });
+                (
+                    quote!(#enum_name),
+                    quote!(#enum_name::#default_variant),
+                    quote!(::pomme_sdk::blocks::CacheValue::Choice(self.#name.text().to_owned())),
+                )
+            }
+        };
+        fields.push(quote!(pub #name: #ty));
+        defaults.push(quote!(#name: #default_value));
+        values.push(value);
+    }
+    Ok(quote! {
+        pub mod #module {
+            #(#enums)*
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub struct State {
+                #(#fields),*
+            }
+
+            impl ::core::default::Default for State {
+                fn default() -> Self {
+                    Self { #(#defaults),* }
+                }
+            }
+
+            impl State {
+                #[doc(hidden)]
+                pub fn __pomme_values(self) -> ::std::vec::Vec<::pomme_sdk::blocks::CacheValue> {
+                    ::std::vec![#(#values),*]
+                }
+            }
+        }
+    })
+}
+
 fn const_name(prefix: &str, id: &str) -> Ident {
     let upper: String = id
         .chars()
@@ -153,6 +301,36 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
             ),
         ));
     }
+    let cached = cached_blocks(&path).map_err(|e| syn::Error::new(literal.span(), e))?;
+    if !cached.is_empty() && !manifest.declares(Hook::BlockCache) {
+        return Err(syn::Error::new(
+            literal.span(),
+            "blocks declare a cache; add \"block_cache\" to \"hooks\" in pomme.mod.json",
+        ));
+    }
+    let block_modules = cached
+        .iter()
+        .map(|(id, cache)| block_module(id, cache, literal.span()))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let block_ids: Vec<&String> = cached.iter().map(|(id, _)| id).collect();
+    let block_names: Vec<String> = cached
+        .iter()
+        .map(|(id, _)| format!("{}:{id}", manifest.id))
+        .collect();
+    let block_hidden_names: Vec<Ident> = block_ids.iter().map(|id| block_hidden(id)).collect();
+    let block_consts: Vec<Ident> = block_ids.iter().map(|id| block_const(id)).collect();
+    let block_checks: Vec<TokenStream2> = block_ids
+        .iter()
+        .zip(&block_consts)
+        .map(|(id, has)| {
+            let message = format!("block {id} declares a cache and has no #[block({id})] handler");
+            quote! {
+                if !PommeMod::#has {
+                    return ::std::result::Result::Err(::std::string::String::from(#message));
+                }
+            }
+        })
+        .collect();
     let path = path.to_string_lossy().into_owned();
     let mod_id = &manifest.id;
     let keys = manifest.keybinds.iter().map(|key| {
@@ -227,6 +405,7 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
         if *event == REGISTER {
             return quote! {
                 fn #method() -> ::std::result::Result<(), ::std::string::String> {
+                    #(#block_checks)*
                     ::pomme_sdk::events::begin(ids::MOD_ID, ids::HOOKS, ids::KEYBINDS);
                     #(#handlers)*
                     ::pomme_sdk::events::finish(PommeMod::#hidden())
@@ -266,11 +445,49 @@ fn expand_mod_main(literal: &LitStr) -> syn::Result<TokenStream2> {
 
         #(#declarations)*
 
+        #[doc(hidden)]
+        pub mod blocks {
+            #(#block_modules)*
+        }
+
         #[allow(unused_imports)]
         const _: () = {
             use ::pomme_sdk::bindings::exports::pomme::mods::{
-                events, hud, input, lifecycle, payload_handler, tooltip, view, worker_handler,
+                block_handler, events, hud, input, lifecycle, payload_handler, tooltip, view,
+                worker_handler,
             };
+
+            #[doc(hidden)]
+            trait BlockDefaults {
+                #(
+                    const #block_consts: bool = false;
+
+                    fn #block_hidden_names(
+                        _: &::pomme_sdk::blocks::BlockQuery,
+                    ) -> ::std::vec::Vec<::pomme_sdk::blocks::CacheValue> {
+                        ::std::vec::Vec::new()
+                    }
+                )*
+            }
+
+            impl<T> BlockDefaults for T {}
+
+            impl block_handler::Guest for PommeMod {
+                fn compute_cache(
+                    query: block_handler::CacheQuery,
+                ) -> ::std::result::Result<
+                    ::std::vec::Vec<block_handler::CacheValue>,
+                    ::std::string::String,
+                > {
+                    let query = ::pomme_sdk::blocks::BlockQuery::new(query);
+                    match query.block() {
+                        #(#block_names => ::std::result::Result::Ok(PommeMod::#block_hidden_names(&query)),)*
+                        other => ::std::result::Result::Err(::std::format!(
+                            "{other} has no cache handler"
+                        )),
+                    }
+                }
+            }
 
             #[doc(hidden)]
             trait WorkerDefaults {
@@ -392,6 +609,48 @@ fn expand_hook(name: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
 
         const _: fn() = || {
             fn declared<T: ::pomme_sdk::hooks::#declares>() {}
+            declared::<crate::PommeMod>();
+        };
+    })
+}
+
+/// Marks a function as the cache handler of a block of the mod:
+/// `#[block(pipe)]` for `blocks/pipe.json`. It takes a `&BlockQuery` and
+/// returns the block's generated `blocks::pipe::State`, whose fields are the
+/// ones the block file declares under `cache`. The manifest must declare the
+/// `block_cache` hook.
+#[proc_macro_attribute]
+pub fn block(args: TokenStream, item: TokenStream) -> TokenStream {
+    let id = parse_macro_input!(args as Ident);
+    let function = parse_macro_input!(item as ItemFn);
+    expand_block(&id, &function)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_block(id: &Ident, function: &ItemFn) -> syn::Result<TokenStream2> {
+    let id_text = id.to_string();
+    let handler = &function.sig.ident;
+    let hidden = block_hidden(&id_text);
+    let has = block_const(&id_text);
+    Ok(quote! {
+        #function
+
+        impl crate::PommeMod {
+            #[doc(hidden)]
+            pub const #has: bool = true;
+
+            #[doc(hidden)]
+            pub fn #hidden(
+                __pomme_query: &::pomme_sdk::blocks::BlockQuery,
+            ) -> ::std::vec::Vec<::pomme_sdk::blocks::CacheValue> {
+                let state: crate::blocks::#id::State = #handler(__pomme_query);
+                state.__pomme_values()
+            }
+        }
+
+        const _: fn() = || {
+            fn declared<T: ::pomme_sdk::hooks::DeclaresBlockCache>() {}
             declared::<crate::PommeMod>();
         };
     })

@@ -7,6 +7,7 @@ mod illusioner;
 pub mod input;
 mod install;
 pub mod level_load;
+pub(crate) mod mod_block_cache;
 pub(crate) mod mod_blocks;
 pub mod mod_host;
 pub(crate) mod mod_hud;
@@ -824,7 +825,7 @@ impl ApplicationHandler for App {
                     &window,
                     self.core.resources(),
                     self.core.font_sources(),
-                    self.core.use_vanilla_block_cache(),
+                    self.core.block_cache_mode(),
                     &self.core.data_dirs.cache_dir,
                     self.core.menu.vsync,
                 ) {

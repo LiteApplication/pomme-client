@@ -9,7 +9,7 @@ use crate::renderer::chunk::atlas::{AtlasUVMap, TextureAtlas, atlas_texture_name
 use crate::renderer::chunk::mesher::{BiomeClimate, MeshDispatcher};
 use crate::resources::managers::ResourceManager;
 use crate::world::block::model::{CardinalLightType, ModelInputs};
-use crate::world::block::render_assets::{BlockRenderAssets, OwnedBlockRenderView};
+use crate::world::block::render_assets::{BlockCacheMode, BlockRenderAssets, OwnedBlockRenderView};
 
 pub trait MeshSource {
     fn shared_render_assets(&self) -> Arc<BlockRenderAssets>;
@@ -43,7 +43,12 @@ impl CpuMeshAssets {
         let inputs = ModelInputs::prepare(resources)?;
         // No block cache, so a run neither reads a stale one nor rewrites the
         // real one.
-        let render_assets = Arc::new(BlockRenderAssets::load(&inputs, None, false, None));
+        let render_assets = Arc::new(BlockRenderAssets::load(
+            &inputs,
+            None,
+            BlockCacheMode::Off,
+            None,
+        ));
         let (texture_names, generated_item_textures) = atlas_texture_names(&render_assets);
         let atlas_inputs = super::atlas::AtlasInputs::prepare(resources)?;
         let uv_map = TextureAtlas::build_cpu(

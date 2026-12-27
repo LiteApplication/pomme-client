@@ -43,6 +43,7 @@ enum Message {
         empty_flip: Option<bool>,
     },
     BlockDirty(LightPos),
+    BlockTable(BlockStateTable),
 }
 
 /// One run's outcome: the columns whose light changed, and what to remesh.
@@ -192,6 +193,12 @@ impl LightWorker {
         });
     }
 
+    /// Swaps the table the light reads, once blocks were added to or bound in
+    /// it; the blocks already placed relight through `block_dirty`.
+    pub fn set_block_state_table(&mut self, table: BlockStateTable) {
+        self.send(Message::BlockTable(table));
+    }
+
     /// Relight hook for positions mutated without old-state tracking (the
     /// player-prediction paths, which apply and roll back edits internally).
     pub fn block_dirty(&mut self, x: i32, y: i32, z: i32) {
@@ -288,6 +295,7 @@ fn run(
                     empty_flip,
                 } => engine.on_block_changed(&world, pos, old, new, empty_flip),
                 Message::BlockDirty(pos) => engine.on_block_dirty(&world, pos),
+                Message::BlockTable(table) => world.set_block_state_table(table),
             }
         }
         engine.run(&world, &mut light_data, &mut out);

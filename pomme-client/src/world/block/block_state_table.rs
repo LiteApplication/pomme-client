@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use pomme_block::BlockState;
+use pomme_mods::BlockCache;
 
 use super::dynamic_blocks::DynamicStates;
 use super::render_assets::StateRender;
@@ -49,6 +50,30 @@ impl BlockStateTable {
 
     pub(super) fn dynamic_render(self, state: BlockState) -> Option<&'static StateRender> {
         self.dynamic?.render(state)
+    }
+
+    /// The state that draws `state` with the cache combination `combination`.
+    pub(crate) fn cache_variant(self, state: BlockState, combination: u32) -> BlockState {
+        self.dynamic
+            .map_or(state, |dynamic| dynamic.variant(state, combination))
+    }
+
+    pub(crate) fn has_cache(self) -> bool {
+        self.dynamic.is_some_and(DynamicStates::any_cache)
+    }
+
+    /// Whether `state` is one a mod block holds, past the table's own states.
+    pub(crate) fn is_dynamic(self, state: BlockState) -> bool {
+        u32::from(state) as usize >= self.table.len()
+            && self
+                .dynamic
+                .is_some_and(|dynamic| dynamic.data(state).is_some())
+    }
+
+    /// The cache declaration of a dynamic block's state, and the block's
+    /// registry entry.
+    pub(crate) fn block_cache(self, state: BlockState) -> Option<(&'static BlockCache, usize)> {
+        self.dynamic?.cache_of(state)
     }
 
     pub(super) fn dynamic_sound_source(self, name: &str) -> Option<&'static str> {
@@ -214,7 +239,7 @@ impl BlockStateTable {
         });
         self.table
             .get(u32::from(state) as usize)
-            .or_else(|| self.dynamic?.data(state))
+            .or_else(|| self.dynamic?.data_or_variant(state))
             .unwrap_or(&UNKNOWN)
     }
 }
