@@ -3,24 +3,59 @@
 //! are an immutable snapshot the mesher reads without a lock.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use pomme_block::BlockState;
 
+use super::render_assets::StateRender;
 use super::{
     BEDROCK_LIGHT, BlockData, BlockStateData, LightProps, NO_FLUID, PropMap, PushReaction,
-    SpecialCollision,
+    SpecialCollision, is_full_cube_shape,
 };
+use crate::physics::block_shape::LocalBox;
 
 const OPAQUE_DAMPENING: u8 = 15;
+const CLEAR_DAMPENING: u8 = 0;
+const FULL_SHAPE_DAMPENING: u8 = 1;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// What a block's data gives its states. `None` shapes are a full cube, as
+/// in the vanilla table, and an empty slice is no shape at all.
+#[derive(Clone, Copy, Debug)]
 pub struct DynamicBlockData {
     pub block: BlockData,
     pub light_emission: u8,
+    pub light_dampening: Option<u8>,
+    pub can_occlude: bool,
+    pub collision: Option<&'static [LocalBox]>,
+    pub outline: Option<&'static [LocalBox]>,
+    pub push_reaction: PushReaction,
+    /// The vanilla block whose sounds the block makes.
+    pub sounds: Option<&'static str>,
+}
+
+impl Default for DynamicBlockData {
+    fn default() -> Self {
+        Self {
+            block: BlockData::default(),
+            light_emission: 0,
+            light_dampening: None,
+            can_occlude: true,
+            collision: None,
+            outline: None,
+            push_reaction: PushReaction::Normal,
+            sounds: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynamicBlockId(usize);
+
+impl DynamicBlockId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockRegistrationError {
@@ -238,6 +273,8 @@ impl DynamicBlocks {
                     first,
                     entry: id,
                     states: build_states(entry, data),
+                    sounds: data.sounds,
+                    render: OnceLock::new(),
                 })
             })
             .collect();
@@ -298,8 +335,8 @@ fn build_states(entry: &Entry, data: DynamicBlockData) -> Box<[BlockStateData]> 
             BlockStateData {
                 id: entry.name,
                 properties: PropMap::from_pairs(pairs),
-                shape: None,
-                outline: None,
+                shape: data.collision,
+                outline: data.outline,
                 is_air: false,
                 collides: true,
                 special_collision: SpecialCollision::None,
@@ -312,12 +349,8 @@ fn build_states(entry: &Entry, data: DynamicBlockData) -> Box<[BlockStateData]> 
                 outline_shape_uses_offset: false,
                 position_offset: None,
                 fluid: NO_FLUID,
-                light: LightProps {
-                    emission: data.light_emission,
-                    dampening: OPAQUE_DAMPENING,
-                    ..BEDROCK_LIGHT
-                },
-                push_reaction: PushReaction::Normal,
+                light: light_props(data),
+                push_reaction: data.push_reaction,
                 has_block_entity: false,
                 render: super::RenderProps::UNSET,
             }
@@ -326,10 +359,34 @@ fn build_states(entry: &Entry, data: DynamicBlockData) -> Box<[BlockStateData]> 
         .collect()
 }
 
+/// Vanilla `BlockBehaviour.getLightDampening` and `propagatesSkylightDown`
+/// for a block that has no fluid and no custom shape for light.
+fn light_props(data: DynamicBlockData) -> LightProps {
+    let outline = data.outline.or(data.collision);
+    let full_shape = outline.is_none_or(is_full_cube_shape);
+    let solid_render = data.can_occlude && full_shape;
+    let dampening = data.light_dampening.unwrap_or(if solid_render {
+        OPAQUE_DAMPENING
+    } else if full_shape {
+        FULL_SHAPE_DAMPENING
+    } else {
+        CLEAR_DAMPENING
+    });
+    LightProps {
+        emission: data.light_emission,
+        dampening,
+        propagates_skylight_down: !full_shape,
+        can_occlude: data.can_occlude,
+        ..BEDROCK_LIGHT
+    }
+}
+
 struct DynamicBlockStates {
     first: u32,
     entry: usize,
     states: Box<[BlockStateData]>,
+    sounds: Option<&'static str>,
+    render: OnceLock<Box<[StateRender]>>,
 }
 
 impl DynamicBlockStates {
@@ -358,6 +415,29 @@ impl DynamicStates {
 
     pub(crate) fn entry(&self, state: BlockState) -> Option<usize> {
         self.locate(state).map(|(block, _)| block.entry)
+    }
+
+    /// Resolves every published state's model lookups once, with the render
+    /// assets the snapshot is paired with.
+    pub(crate) fn attach_render(&self, render: impl Fn(&BlockStateData) -> StateRender) {
+        for block in &self.blocks {
+            block
+                .render
+                .get_or_init(|| block.states.iter().map(&render).collect());
+        }
+    }
+
+    pub(crate) fn render(&self, state: BlockState) -> Option<&StateRender> {
+        let (block, offset) = self.locate(state)?;
+        block.render.get()?.get(offset)
+    }
+
+    /// The vanilla block whose sounds the block named `name` makes.
+    pub(crate) fn sound_source(&self, name: &str) -> Option<&'static str> {
+        self.blocks
+            .iter()
+            .find(|block| block.states[0].id == name)?
+            .sounds
     }
 
     pub(crate) fn first_state_of(&self, name: &str) -> Option<BlockState> {
@@ -597,5 +677,47 @@ mod tests {
         );
         assert_eq!(states.with_property(state(100), "lit", "maybe"), None);
         assert_eq!(states.first_state_of("mod:machine"), Some(state(100)));
+    }
+
+    const PIPE: &[LocalBox] = &[[0.25, 0.25, 0.0, 0.75, 0.75, 1.0]];
+
+    fn lit(data: DynamicBlockData) -> (u8, bool) {
+        let props = light_props(data);
+        (props.dampening, props.propagates_skylight_down)
+    }
+
+    #[test]
+    fn light_follows_the_shape_as_vanilla_derives_it() {
+        assert_eq!(lit(DynamicBlockData::default()), (15, false));
+        let pipe = DynamicBlockData {
+            collision: Some(PIPE),
+            ..Default::default()
+        };
+        assert_eq!(lit(pipe), (0, true));
+        let no_shape = DynamicBlockData {
+            collision: Some(&[]),
+            ..Default::default()
+        };
+        assert_eq!(lit(no_shape), (0, true));
+        let clear_cube = DynamicBlockData {
+            can_occlude: false,
+            ..Default::default()
+        };
+        assert_eq!(lit(clear_cube), (1, false));
+        let dampened = DynamicBlockData {
+            light_dampening: Some(4),
+            ..pipe
+        };
+        assert_eq!(lit(dampened), (4, true));
+    }
+
+    #[test]
+    fn the_outline_decides_the_light_shape_over_the_collision() {
+        let data = DynamicBlockData {
+            collision: Some(PIPE),
+            outline: Some(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]),
+            ..Default::default()
+        };
+        assert_eq!(lit(data), (15, false));
     }
 }

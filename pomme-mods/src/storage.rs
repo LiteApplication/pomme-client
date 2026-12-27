@@ -260,6 +260,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::blocks::BlockSet;
     use crate::manifest::Manifest;
 
     fn zip_package(root: &Path, entries: &[&str]) -> ModPackage {
@@ -276,6 +277,7 @@ mod tests {
             )
             .unwrap(),
             source: ModSource::Zip(path),
+            blocks: BlockSet::default(),
         }
     }
 

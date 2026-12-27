@@ -1,0 +1,16 @@
+{
+  "id": "copper_pipe",
+  "hardness": 1.5,
+  "requires_correct_tool": true,
+  "properties": [
+    {
+      "name": "axis",
+      "values": [
+        "x",
+        "y",
+        "z"
+      ]
+    }
+  ],
+  "sounds": "copper_block"
+}

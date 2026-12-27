@@ -87,7 +87,7 @@ impl FaceTextures {
 }
 
 /// A block state's model lookups, resolved once per state.
-struct StateRender {
+pub(crate) struct StateRender {
     model: Option<Arc<WeightedModels>>,
     opaque_full_cube: bool,
     occludes: bool,
@@ -426,43 +426,52 @@ impl BlockRenderAssets {
             .copied()
     }
 
+    /// The model lookups of one state's data, as the table slot or a
+    /// dynamic block's snapshot stores them.
+    pub(crate) fn build_state_render(
+        &self,
+        block_state_data: &super::BlockStateData,
+    ) -> StateRender {
+        let model = self
+            .resolve_model(block_state_data.id, &block_state_data.properties)
+            .cloned();
+        // TODO: the occlusion graph reads this for vanilla's
+        // `isSolidRender` (`canOcclude` and a full occlusion
+        // shape), but it still counts the model's quads and
+        // ignores `canOcclude`, so glass counts as solid there.
+        let first = model.as_deref().map(WeightedModels::first);
+        let opaque_full_cube = !block_state_data.is_air && first.is_some_and(|m| m.is_full_cube);
+        let occludes = block_state_data.occludes_neighbor_faces();
+        let all_quads_cull = first.is_some_and(|m| m.quads.iter().all(|q| q.cullface.is_some()));
+        StateRender {
+            model,
+            opaque_full_cube,
+            occludes,
+            hidden_when_enclosed: occludes
+                && all_quads_cull
+                && matches!(block_state_data.fluid.kind, super::FluidKind::Empty),
+        }
+    }
+
     fn state_render(
         &self,
         block_state_table: BlockStateTable,
         state: BlockState,
     ) -> Option<&StateRender> {
+        let index = u32::from(state) as usize;
+        if index >= block_state_table.state_count() {
+            return block_state_table.dynamic_render(state);
+        }
         let slot = block_state_table.table_slot();
         self.state_render[slot]
             .get_or_init(|| {
                 block_state_table
                     .table()
                     .iter()
-                    .map(|block_state_data| {
-                        let model = self
-                            .resolve_model(block_state_data.id, &block_state_data.properties)
-                            .cloned();
-                        // TODO: the occlusion graph reads this for vanilla's
-                        // `isSolidRender` (`canOcclude` and a full occlusion
-                        // shape), but it still counts the model's quads and
-                        // ignores `canOcclude`, so glass counts as solid there.
-                        let first = model.as_deref().map(WeightedModels::first);
-                        let opaque_full_cube =
-                            !block_state_data.is_air && first.is_some_and(|m| m.is_full_cube);
-                        let occludes = block_state_data.occludes_neighbor_faces();
-                        let all_quads_cull =
-                            first.is_some_and(|m| m.quads.iter().all(|q| q.cullface.is_some()));
-                        StateRender {
-                            model,
-                            opaque_full_cube,
-                            occludes,
-                            hidden_when_enclosed: occludes
-                                && all_quads_cull
-                                && matches!(block_state_data.fluid.kind, super::FluidKind::Empty),
-                        }
-                    })
+                    .map(|block_state_data| self.build_state_render(block_state_data))
                     .collect()
             })
-            .get(u32::from(state) as usize)
+            .get(index)
     }
 
     fn resolve_model(&self, block: &str, props: &super::PropMap) -> Option<&Arc<WeightedModels>> {

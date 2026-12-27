@@ -8,11 +8,13 @@ use crate::resources::packs::Pack;
 
 mod builtin;
 mod folder;
+mod mods;
 mod registered;
 mod symlinks;
 
 pub(crate) use builtin::{BuiltinRepositorySource, InstallationLocation, ThemeSpecification};
 pub(crate) use folder::FolderRepositorySource;
+pub(crate) use mods::{ModAssets, ModRepositorySource};
 pub(crate) use registered::{PhysicalPack, RegisteredRepositorySource};
 pub(crate) use symlinks::SymlinkPolicy;
 

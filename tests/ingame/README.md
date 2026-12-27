@@ -85,6 +85,11 @@ A script that needs a singleplayer save names one of `fixtures/saves` in
 script alone and removes it afterwards, since any save turns the Singleplayer
 button from Create New World into the world list.
 
+A script that needs mods names folders of `fixtures/mods` in `mods = ["<name>"]`.
+The runner copies them into the client's `mods` folder for that script alone. The
+`mod_block` step binds a mod block to states past the vanilla ones, as a server's
+binding would, and sets it on the client only.
+
 A script that needs a server resource pack names one of `fixtures/resourcepacks`
 in `server_resource_pack = "<name>"`. The runner zips and serves that pack over
 HTTP and runs the script on a server of its own that requires it. The table

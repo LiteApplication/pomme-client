@@ -47,7 +47,12 @@ pub(super) static BLOCK_SOUNDS: LazyLock<SoundTable> = LazyLock::new(|| {
 /// `table`'s version has it. Unknown ids fall back to the vanilla
 /// `SoundType.STONE` default.
 pub(crate) fn block_sounds_for_id(table: BlockStateTable, id: &str) -> &'static BlockSounds {
-    let key = id.strip_prefix("minecraft:").unwrap_or(id);
+    let key = if id.contains(':') {
+        table.dynamic_sound_source(id).unwrap_or(id)
+    } else {
+        id
+    };
+    let key = key.strip_prefix("minecraft:").unwrap_or(key);
     let index = BLOCK_SOUNDS
         .versions
         .get(table.version())
