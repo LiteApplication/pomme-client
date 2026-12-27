@@ -1,0 +1,86 @@
+# The freecam example holds the real player still while it is on, whatever keys are held,
+# and hands the keys back when it is off.
+pomme_only = true
+mods = ["freecam"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+chat = "/gamemode survival"
+
+[[step]]
+chat = "/tp @s 300.5 -60 0.5 0 20"
+
+[[step]]
+expect = { player = { position = [300.5, -60.0, 0.5] } }
+timeout_ms = 30000
+
+[[step]]
+expect = { block = "grass_block", at = [300, -61, 5] }
+timeout_ms = 30000
+
+[[step]]
+press = { key = "key.keyboard.f6" }
+
+[[step]]
+key_down = { action = "key.forward" }
+
+[[step]]
+key_down = { action = "key.jump" }
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+key_up = { action = "key.jump" }
+
+[[step]]
+key_up = { action = "key.forward" }
+
+[[step]]
+key_down = { action = "key.sneak" }
+
+[[step]]
+key_down = { action = "key.left" }
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+key_up = { action = "key.left" }
+
+[[step]]
+key_up = { action = "key.sneak" }
+
+[[step]]
+expect = { player = { position = [300.5, -60.0, 0.5] } }
+
+[[step]]
+chat = "/execute positioned 300.5 -60 0.5 if entity @s[distance=..0.2] run say HELD_STILL"
+
+[[step]]
+expect = { chat = "HELD_STILL" }
+timeout_ms = 5000
+
+[[step]]
+press = { key = "key.keyboard.f6" }
+
+[[step]]
+key_down = { action = "key.forward" }
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+key_up = { action = "key.forward" }
+
+[[step]]
+chat = "/execute positioned 300.5 -60 0.5 unless entity @s[distance=..2] run say WALKED_OFF"
+
+[[step]]
+expect = { chat = "WALKED_OFF" }
+timeout_ms = 5000
+
+[[step]]
+chat = "/tp @s 0.5 -60 0.5"

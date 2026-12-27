@@ -1,0 +1,11 @@
+{
+  "menu": "vault",
+  "size": [176, 166],
+  "title": [8, 6],
+  "background": { "color": "#C6C6C6" },
+  "slots": [
+    { "x": 8, "y": 18, "columns": 9, "rows": 2 },
+    { "x": 80, "y": 54, "take_only": true, "max_stack": 16 }
+  ],
+  "inventory": { "x": 8, "y": 84, "label": [8, 72] }
+}

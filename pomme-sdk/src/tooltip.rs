@@ -2,10 +2,11 @@
 //! `ItemTooltipCallback`, Fabric style. Needs the `item_tooltip` hook.
 
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 
 use crate::bindings::exports::pomme::mods::tooltip::{Block, Line, Span};
-use crate::bindings::pomme::mods::draw::{Op, Rect, Sprite, Text};
 pub use crate::bindings::pomme::mods::item::{Food, FoodEffect, ItemStack};
+use crate::canvas::Canvas;
 use crate::events;
 
 const HOOK_ITEM_TOOLTIP: &str = "item_tooltip";
@@ -78,59 +79,34 @@ impl TooltipLines {
     /// A `width` by `height` area of gui units, filled by `draw` the way a
     /// HUD element is.
     pub fn add_block(&mut self, width: i32, height: i32, draw: impl FnOnce(&mut BlockContext)) {
-        let mut context = BlockContext { ops: Vec::new() };
+        let mut context = BlockContext::default();
         draw(&mut context);
         self.0.push(Line::Block(Block {
             width,
             height,
-            ops: context.ops,
+            ops: context.canvas.into_ops(),
         }));
     }
 }
 
-/// Draws inside a tooltip block; `(0, 0)` is the block's top left.
+/// Draws inside a tooltip block; `(0, 0)` is the block's top left. Text is at
+/// the tooltip's font size, and its width is not known to the mod.
+#[derive(Debug, Default)]
 pub struct BlockContext {
-    ops: Vec<Op>,
+    canvas: Canvas,
 }
 
-impl BlockContext {
-    pub fn fill(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
-        self.ops.push(Op::Rect(Rect {
-            x,
-            y,
-            w: width,
-            h: height,
-            color,
-        }));
-    }
+impl Deref for BlockContext {
+    type Target = Canvas;
 
-    /// Text at the tooltip's font size; its width is not known to the mod.
-    pub fn draw_text(&mut self, text: &str, x: i32, y: i32, color: u32, shadow: bool) {
-        self.ops.push(Op::Text(Text {
-            x,
-            y,
-            text: text.to_owned(),
-            color,
-            shadow,
-        }));
+    fn deref(&self) -> &Canvas {
+        &self.canvas
     }
+}
 
-    /// The part `uv` of `texture` (see `DrawContext::blit_region`) over `rect`.
-    pub fn blit_region(&mut self, texture: &str, rect: [i32; 4], uv: [f32; 4], tint: u32) {
-        let [x, y, w, h] = rect;
-        let [u0, v0, u1, v1] = uv;
-        self.ops.push(Op::Sprite(Sprite {
-            texture: texture.to_owned(),
-            x,
-            y,
-            w,
-            h,
-            u0,
-            v0,
-            u1,
-            v1,
-            tint,
-        }));
+impl DerefMut for BlockContext {
+    fn deref_mut(&mut self) -> &mut Canvas {
+        &mut self.canvas
     }
 }
 

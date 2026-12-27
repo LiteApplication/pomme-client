@@ -83,6 +83,7 @@ struct StepFile {
     hold_packets: Option<bool>,
     chunk_arenas: Option<protocol::ChunkArenas>,
     mod_block: Option<protocol::ModBlock>,
+    mod_menu: Option<protocol::ModMenu>,
     hover: Option<protocol::Hover>,
     cursor: Option<[f32; 2]>,
     cursor_to_button: Option<String>,
@@ -474,6 +475,9 @@ impl StepFile {
         }
         if let Some(block) = self.mod_block {
             steps.push(Step::Run(Command::ModBlock(block)));
+        }
+        if let Some(menu) = self.mod_menu {
+            steps.push(Step::Run(Command::ModMenu(menu)));
         }
         if let Some(arenas) = self.chunk_arenas {
             steps.push(Step::Run(Command::ChunkArenas(arenas)));
@@ -1147,7 +1151,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             search,
         }) => {
             let seen = protocol::inventory(game);
-            let open = seen.menu_type.unwrap_or(&seen.menu);
+            let open = seen.menu_type.as_deref().unwrap_or(&seen.menu);
             let creative = seen.creative.as_ref();
             ensure(
                 open == menu

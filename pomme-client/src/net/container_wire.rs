@@ -11,9 +11,9 @@ use pomme_protocol::{ClientRegistry, item};
 use pomme_registry::Registry;
 use pomme_registry::builtin::MenuKind;
 
-use super::NetworkEvent;
 use super::handler::send_ordered;
 use super::translate::native_id;
+use super::{MenuId, NetworkEvent};
 use crate::chat_component::ComponentText;
 
 /// Decodes a container packet; `None` for any other packet.
@@ -39,12 +39,6 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
             menu,
             title,
         } => {
-            let Some(menu_type) =
-                native_id(ClientRegistry::Menu, menu).and_then(MenuKind::from_u32)
-            else {
-                tracing::debug!("Ignoring a screen with unknown menu {menu}");
-                return None;
-            };
             let title = match super::chat::read_component(&title, &mut 0) {
                 Ok(title) => title.plain_text(),
                 Err(e) => {
@@ -54,7 +48,7 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
             };
             NetworkEvent::OpenScreen {
                 container_id,
-                menu_type,
+                menu: menu_id(menu, |id| native_id(ClientRegistry::Menu, id)),
                 title,
             }
         }
@@ -124,6 +118,14 @@ fn event(packet: ContainerPacket) -> Option<NetworkEvent> {
                 .collect::<Option<_>>()?,
         },
     })
+}
+
+/// The menu a wire id names, given how the wire version's menu ids map to the
+/// native ones.
+pub(super) fn menu_id(wire: u32, to_native: impl FnOnce(u32) -> Option<u32>) -> MenuId {
+    to_native(wire)
+        .and_then(MenuKind::from_u32)
+        .map_or(MenuId::Wire(wire), MenuId::Vanilla)
 }
 
 /// A wire stack as the client's, empty when its item has no native

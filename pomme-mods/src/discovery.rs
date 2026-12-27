@@ -10,6 +10,7 @@ use zip::result::ZipError;
 
 use crate::blocks::{BLOCKS_DIR, BlockError, BlockSet, MAX_BLOCK_FILE_BYTES};
 use crate::manifest::{Manifest, ManifestError};
+use crate::screens::{MAX_SCREEN_FILE_BYTES, SCREENS_DIR, ScreenError, ScreenSet};
 
 pub const MANIFEST_FILE: &str = "pomme.mod.json";
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
@@ -29,6 +30,7 @@ pub struct ModPackage {
     pub manifest: Manifest,
     pub source: ModSource,
     pub blocks: BlockSet,
+    pub screens: ScreenSet,
 }
 
 impl ModPackage {
@@ -250,29 +252,60 @@ fn load(source: ModSource) -> Result<ModPackage, LoadError> {
         ModSource::Zip(path) => load_zip(path)?,
     };
     let blocks = read_blocks(&source);
+    let screens = read_screens(&source, &manifest.id);
     Ok(ModPackage {
         manifest,
         source,
         blocks,
+        screens,
     })
 }
 
-fn read_limited(reader: impl Read, name: &str) -> Result<String, BlockError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_BLOCK_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| BlockError::Json(error.to_string()))?;
-    if bytes.len() as u64 > MAX_BLOCK_FILE_BYTES {
-        return Err(BlockError::TooLarge(name.to_owned()));
-    }
-    String::from_utf8(bytes).map_err(|_| BlockError::Json("not valid UTF-8".to_owned()))
+/// Why a package file could not be read as text.
+enum ReadFailure {
+    Io(String),
+    TooLarge(String),
 }
 
-/// The `blocks/*.json` files of a package, in name order.
-fn read_blocks(source: &ModSource) -> BlockSet {
-    let mut files: Vec<(String, Result<String, BlockError>)> = match source {
-        ModSource::Folder(dir) => fs::read_dir(dir.join(BLOCKS_DIR))
+impl From<ReadFailure> for BlockError {
+    fn from(failure: ReadFailure) -> Self {
+        match failure {
+            ReadFailure::Io(message) => Self::Json(message),
+            ReadFailure::TooLarge(name) => Self::TooLarge(name),
+        }
+    }
+}
+
+impl From<ReadFailure> for ScreenError {
+    fn from(failure: ReadFailure) -> Self {
+        match failure {
+            ReadFailure::Io(message) => Self::Json(message),
+            ReadFailure::TooLarge(name) => Self::TooLarge(name),
+        }
+    }
+}
+
+fn read_limited(reader: impl Read, name: &str, limit: u64) -> Result<String, ReadFailure> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ReadFailure::Io(error.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(ReadFailure::TooLarge(name.to_owned()));
+    }
+    String::from_utf8(bytes).map_err(|_| ReadFailure::Io("not valid UTF-8".to_owned()))
+}
+
+/// The `<dir>/*.json` files of a package, in name order, each as text of at
+/// most `limit` bytes.
+fn read_json_files(
+    source: &ModSource,
+    dir: &str,
+    limit: u64,
+) -> Vec<(String, Result<String, ReadFailure>)> {
+    let mut files: Vec<(String, Result<String, ReadFailure>)> = match source {
+        ModSource::Folder(root) => fs::read_dir(root.join(dir))
             .into_iter()
             .flatten()
             .filter_map(|entry| {
@@ -280,8 +313,8 @@ fn read_blocks(source: &ModSource) -> BlockSet {
                 let name = path.file_name()?.to_str()?.to_owned();
                 (name.ends_with(".json") && path.is_file()).then(|| {
                     let text = File::open(&path)
-                        .map_err(|error| BlockError::Json(error.to_string()))
-                        .and_then(|file| read_limited(file, &name));
+                        .map_err(|error| ReadFailure::Io(error.to_string()))
+                        .and_then(|file| read_limited(file, &name, limit));
                     (name, text)
                 })
             })
@@ -294,7 +327,7 @@ fn read_blocks(source: &ModSource) -> BlockSet {
                     .file_names()
                     .filter_map(Result::ok)
                     .filter(|name| {
-                        name.strip_prefix(BLOCKS_DIR)
+                        name.strip_prefix(dir)
                             .and_then(|rest| rest.strip_prefix('/'))
                             .is_some_and(|rest| rest.ends_with(".json") && !rest.contains('/'))
                     })
@@ -305,16 +338,40 @@ fn read_blocks(source: &ModSource) -> BlockSet {
                     .map(|name| {
                         let text = archive
                             .by_name(&name)
-                            .map_err(|error| BlockError::Json(error.to_string()))
-                            .and_then(|file| read_limited(file, &name));
-                        (name[BLOCKS_DIR.len() + 1..].to_owned(), text)
+                            .map_err(|error| ReadFailure::Io(error.to_string()))
+                            .and_then(|file| read_limited(file, &name, limit));
+                        (name[dir.len() + 1..].to_owned(), text)
                     })
                     .collect()
             })
             .unwrap_or_default(),
     };
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn convert_failures<E: From<ReadFailure>>(
+    files: Vec<(String, Result<String, ReadFailure>)>,
+) -> Vec<(String, Result<String, E>)> {
+    files
+        .into_iter()
+        .map(|(name, text)| (name, text.map_err(E::from)))
+        .collect()
+}
+
+fn read_blocks(source: &ModSource) -> BlockSet {
+    let files = convert_failures(read_json_files(source, BLOCKS_DIR, MAX_BLOCK_FILE_BYTES));
     BlockSet::from_files(
+        files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.clone())),
+    )
+}
+
+fn read_screens(source: &ModSource, mod_id: &str) -> ScreenSet {
+    let files = convert_failures(read_json_files(source, SCREENS_DIR, MAX_SCREEN_FILE_BYTES));
+    ScreenSet::from_files(
+        mod_id,
         files
             .iter()
             .map(|(name, text)| (name.as_str(), text.clone())),

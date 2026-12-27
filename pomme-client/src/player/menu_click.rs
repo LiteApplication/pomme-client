@@ -7,6 +7,7 @@
 use pomme_item::components::{BundleContents, EquipmentSlot, Equippable};
 use pomme_item::defaults::ItemKindExt;
 use pomme_item::{ItemStack, ItemStackData};
+use pomme_mods::SlotRule;
 use pomme_registry::builtin::ItemKind;
 
 use crate::player::click::{
@@ -189,6 +190,8 @@ pub enum ContainerKind<'a> {
     Stonecutter(Option<&'a RecipeBookState>),
     /// The trading menu: two payments, the result, then the inventory.
     Merchant,
+    /// A mod's container: the rules of its slots, then the inventory.
+    Mod(&'a [SlotRule]),
 }
 
 impl ContainerKind<'_> {
@@ -205,6 +208,7 @@ impl ContainerKind<'_> {
             Self::Smithing(_) => 40,
             Self::Stonecutter(_) => 38,
             Self::Merchant => 39,
+            Self::Mod(rules) => rules.len() + 36,
         }
     }
 
@@ -222,6 +226,7 @@ impl ContainerKind<'_> {
             Self::Smithing(_) => 4,
             Self::Stonecutter(_) => 2,
             Self::Merchant => 3,
+            Self::Mod(rules) => rules.len(),
         }
     }
 
@@ -238,7 +243,13 @@ impl ContainerKind<'_> {
     pub fn can_take_for_pick_all(self, slot: u16) -> bool {
         !(matches!(self, Self::Player | Self::CraftingTable) && slot == 0
             || matches!(self, Self::Stonecutter(_)) && usize::from(slot) == STONECUTTER_RESULT_SLOT
-            || matches!(self, Self::Merchant))
+            || matches!(self, Self::Merchant)
+            || self.take_only(usize::from(slot)))
+    }
+
+    /// Whether slot `s` is a mod slot that nothing can be placed in.
+    fn take_only(self, s: usize) -> bool {
+        matches!(self, Self::Mod(rules) if rules.get(s).is_some_and(|rule| rule.take_only))
     }
 
     /// The result slot a double click never gathers from, if this menu has
@@ -263,7 +274,8 @@ impl ContainerKind<'_> {
             | Self::Enchantment
             | Self::Hopper
             | Self::Dispenser
-            | Self::BrewingStand(_) => None,
+            | Self::BrewingStand(_)
+            | Self::Mod(_) => None,
         }
     }
 
@@ -322,6 +334,12 @@ impl ContainerKind<'_> {
             (Self::Player, ARMOR_START..ARMOR_END)
             | (Self::Enchantment, 0)
             | (Self::BrewingStand(_), 0..BREWING_INGREDIENT_SLOT) => 1,
+            (Self::Mod(rules), _) => rules
+                .get(s)
+                .and_then(|rule| rule.max_stack)
+                .map_or(item.kind.max_stack_size(), |limit| {
+                    item.kind.max_stack_size().min(i32::from(limit))
+                }),
             _ => item.kind.max_stack_size(),
         }
     }
@@ -354,6 +372,7 @@ impl ContainerKind<'_> {
             (Self::Smithing(_), SMITHING_RESULT_SLOT) => false,
             (Self::Stonecutter(_), STONECUTTER_RESULT_SLOT) => false,
             (Self::Merchant, MERCHANT_RESULT_SLOT) => false,
+            (Self::Mod(_), _) if self.take_only(s) => false,
             (Self::Player, ARMOR_START..ARMOR_END) => {
                 worn_slot(item) == Some(ARMOR_EQUIPMENT[s - ARMOR_START])
             }
@@ -976,6 +995,7 @@ fn quick_move(kind: ContainerKind, menu: &mut Menu, s: usize) {
             | ContainerKind::ShulkerBox
             | ContainerKind::Hopper
             | ContainerKind::Dispenser
+            | ContainerKind::Mod(_)
             | ContainerKind::Crafter { .. } => {
                 let split = kind.inv_start();
                 if s < split {
@@ -1332,7 +1352,7 @@ fn pickup_all(kind: ContainerKind, menu: &mut Menu, cursor: &mut ItemStack, slot
     let max = carried.kind.max_stack_size();
     for pass in 0..2 {
         for s in 0..menu.len() {
-            if Some(s) == kind.crafting_result_slot() {
+            if Some(s) == kind.crafting_result_slot() || kind.take_only(s) {
                 continue;
             }
             if cursor.count() >= max {
@@ -1636,6 +1656,72 @@ mod quick_move_tests {
             filled(&shift_clicked(kind, &from_hotbar, 37))[9],
             (10, ItemKind::Stone, 5)
         );
+    }
+
+    const VAULT_RULES: [SlotRule; 3] = [
+        SlotRule {
+            take_only: false,
+            max_stack: None,
+        },
+        SlotRule {
+            take_only: false,
+            max_stack: Some(16),
+        },
+        SlotRule {
+            take_only: true,
+            max_stack: None,
+        },
+    ];
+
+    #[test]
+    fn a_mod_container_routes_clicks_by_its_slot_rules() {
+        let kind = ContainerKind::Mod(&VAULT_RULES);
+        let stone = |count| ItemStack::new(ItemKind::Stone, count);
+        assert_eq!(kind.slot_count(), 39);
+        assert_eq!(kind.inv_start(), 3);
+        assert_eq!(kind.hotbar_menu_slot(0), 30);
+
+        // Contents go to the inventory from its end, the inventory to the
+        // contents from the first slot, past the slot that takes nothing and
+        // within the slot that clamps its stacks.
+        let menu = shift_clicked(kind, &[(0, stone(5))], 0);
+        assert_eq!(filled(&menu), [(38, ItemKind::Stone, 5)]);
+        let full = [(0, stone(64)), (3, stone(40))];
+        let menu = shift_clicked(kind, &full, 3);
+        assert_eq!(
+            filled(&menu),
+            [
+                (0, ItemKind::Stone, 64),
+                (1, ItemKind::Stone, 16),
+                (3, ItemKind::Stone, 24)
+            ]
+        );
+
+        // A take-only slot gives its stack and takes none back.
+        let mut slots = menu_with(kind, &[(2, stone(3))]);
+        let mut cursor = ItemStack::Empty;
+        assert_eq!(
+            left_click(kind, &slots, &mut cursor, 2),
+            [(2, ItemStack::Empty)]
+        );
+        assert_eq!(cursor.count(), 3);
+        slots[2] = ItemStack::Empty;
+        assert!(left_click(kind, &slots, &mut cursor, 2).is_empty());
+        assert_eq!(cursor.count(), 3);
+
+        // A clamped slot keeps what fits and leaves the rest in the hand.
+        let mut cursor = stone(40);
+        assert_eq!(left_click(kind, &slots, &mut cursor, 1), [(1, stone(16))]);
+        assert_eq!(cursor.count(), 24);
+
+        // A double click gathers from every slot but the take-only one.
+        let mut menu = menu_with(kind, &[(2, stone(3)), (3, stone(4))]);
+        let mut cursor = stone(1);
+        pickup_all(kind, &mut menu, &mut cursor, 0);
+        assert_eq!(cursor.count(), 5);
+        assert_eq!(filled(&menu), [(2, ItemKind::Stone, 3)]);
+        assert!(!kind.can_take_for_pick_all(2));
+        assert!(kind.can_take_for_pick_all(0));
     }
 
     /// A predicted left click on `slot`.
